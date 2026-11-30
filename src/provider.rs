@@ -1,4 +1,4 @@
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{collections::BTreeMap, path::Path, process::Stdio, time::Duration};
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -98,6 +98,26 @@ const CLI_PRESETS: &[CliPreset] = &[
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProviderTool {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProviderStep {
+    pub text: String,
+    pub tool_calls: Vec<ToolCall>,
 }
 
 pub fn endpoint(base: &str, suffix: &str) -> Result<String> {
@@ -226,6 +246,150 @@ pub async fn stream_chat(
         }
         ProviderKind::Cli => stream_cli_chat(provider, messages, cwd, on_delta).await,
     }
+}
+
+pub async fn stream_agent_step(
+    client: &reqwest::Client,
+    provider: &Provider,
+    model: &str,
+    messages: &[Value],
+    tools: &[ProviderTool],
+    mut on_delta: impl FnMut(String),
+) -> Result<ProviderStep> {
+    let base = provider
+        .base_url
+        .as_deref()
+        .ok_or_else(|| Error::Invalid("Provider base URL is required.".into()))?;
+    let host = provider_host(base);
+    let openai_tools: Vec<_> = tools
+        .iter()
+        .map(|tool| {
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.input_schema,
+                }
+            })
+        })
+        .collect();
+    let anthropic_tools: Vec<_> = tools
+        .iter()
+        .map(|tool| {
+            serde_json::json!({
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": tool.input_schema,
+            })
+        })
+        .collect();
+    let (url, mut body) = match provider.kind {
+        ProviderKind::Openai => (
+            endpoint(base, "chat/completions")?,
+            serde_json::json!({
+                "model": model,
+                "messages": messages,
+                "stream": true,
+                "tools": openai_tools,
+            }),
+        ),
+        ProviderKind::Anthropic => {
+            let system = messages
+                .iter()
+                .filter(|message| message.get("role").and_then(Value::as_str) == Some("system"))
+                .filter_map(|message| message.get("content").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let messages: Vec<_> = messages
+                .iter()
+                .filter(|message| message.get("role").and_then(Value::as_str) != Some("system"))
+                .cloned()
+                .collect();
+            let mut body = serde_json::json!({
+                "model": model,
+                "max_tokens": 8192,
+                "messages": messages,
+                "stream": true,
+                "tools": anthropic_tools,
+            });
+            if !system.is_empty() {
+                body["system"] = Value::String(system);
+            }
+            (endpoint(base, "v1/messages")?, body)
+        }
+        ProviderKind::Cli => return Err(Error::Invalid("Invalid HTTP provider.".into())),
+    };
+    if tools.is_empty()
+        && let Some(body) = body.as_object_mut()
+    {
+        let _ = body.remove("tools");
+    }
+    let mut request = client.post(url).json(&body);
+    if let Some(key) = provider.api_key.as_deref() {
+        request = match provider.kind {
+            ProviderKind::Openai => request.bearer_auth(key),
+            ProviderKind::Anthropic => request.header("x-api-key", key),
+            ProviderKind::Cli => request,
+        };
+    }
+    if provider.kind == ProviderKind::Anthropic {
+        request = request.header("anthropic-version", ANTHROPIC_VERSION);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| request_error(&error, &host))?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response
+            .text()
+            .await
+            .map_err(|error| request_error(&error, &host))?;
+        return Err(upstream_error(
+            status.as_u16(),
+            &body,
+            provider.api_key.as_deref(),
+        ));
+    }
+
+    let mut stream = response.bytes_stream();
+    let mut parser = SseParser::default();
+    let mut redactor = SecretRedactor::new(provider.api_key.as_deref());
+    let mut assembler = ToolCallAssembler::default();
+    let mut output = String::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| request_error(&error, &host))?;
+        for data in parser.push(&chunk) {
+            assembler.push(provider.kind, &data)?;
+            if let Some(text) = parse_delta(provider.kind, &data, provider.api_key.as_deref())? {
+                let text = redactor.push(&text);
+                if !text.is_empty() {
+                    output.push_str(&text);
+                    on_delta(text);
+                }
+            }
+        }
+    }
+    for data in parser.finish() {
+        assembler.push(provider.kind, &data)?;
+        if let Some(text) = parse_delta(provider.kind, &data, provider.api_key.as_deref())? {
+            let text = redactor.push(&text);
+            if !text.is_empty() {
+                output.push_str(&text);
+                on_delta(text);
+            }
+        }
+    }
+    let remaining = redactor.finish();
+    output.push_str(&remaining);
+    if !remaining.is_empty() {
+        on_delta(remaining);
+    }
+    Ok(ProviderStep {
+        text: output,
+        tool_calls: assembler.finish()?,
+    })
 }
 
 async fn stream_http_chat(
@@ -367,6 +531,144 @@ fn parse_delta(kind: ProviderKind, data: &str, api_key: Option<&str>) -> Result<
         ProviderKind::Cli => None,
     };
     Ok(text.map(str::to_owned))
+}
+
+#[derive(Default)]
+struct ToolCallAssembler {
+    calls: BTreeMap<usize, PartialToolCall>,
+}
+
+#[derive(Default)]
+struct PartialToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+    anthropic: bool,
+    closed: bool,
+}
+
+impl ToolCallAssembler {
+    fn push(&mut self, kind: ProviderKind, data: &str) -> Result<()> {
+        if kind == ProviderKind::Openai && data == "[DONE]" {
+            return Ok(());
+        }
+        let value: Value = serde_json::from_str(data)
+            .map_err(|_| Error::Upstream("Provider returned an invalid streaming response.".into()))?;
+        match kind {
+            ProviderKind::Openai => {
+                if let Some(calls) = value
+                    .pointer("/choices/0/delta/tool_calls")
+                    .and_then(Value::as_array)
+                {
+                    for call in calls {
+                        let Some(index) = call.get("index").and_then(Value::as_u64) else {
+                            continue;
+                        };
+                        let partial = self.calls.entry(index as usize).or_default();
+                        if let Some(id) = call.get("id").and_then(Value::as_str) {
+                            partial.id.push_str(id);
+                        }
+                        if let Some(function) = call.get("function") {
+                            if let Some(name) = function.get("name").and_then(Value::as_str) {
+                                partial.name.push_str(name);
+                            }
+                            if let Some(arguments) =
+                                function.get("arguments").and_then(Value::as_str)
+                            {
+                                partial.arguments.push_str(arguments);
+                            }
+                        }
+                    }
+                }
+            }
+            ProviderKind::Anthropic => {
+                let Some(index) = value.get("index").and_then(Value::as_u64) else {
+                    return Ok(());
+                };
+                match value.get("type").and_then(Value::as_str) {
+                    Some("content_block_start")
+                        if value.pointer("/content_block/type").and_then(Value::as_str)
+                            == Some("tool_use") =>
+                    {
+                        let block = &value["content_block"];
+                        let partial = self.calls.entry(index as usize).or_default();
+                        partial.id = block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        partial.anthropic = true;
+                        partial.name = block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        partial.arguments = block
+                            .get("input")
+                            .filter(|input| !input.is_null())
+                            .filter(|input| input.as_object().is_none_or(|object| !object.is_empty()))
+                            .map_or_else(String::new, Value::to_string);
+                    }
+                    Some("content_block_delta")
+                        if value.pointer("/delta/type").and_then(Value::as_str)
+                            == Some("input_json_delta") =>
+                    {
+                        if let Some(fragment) =
+                            value.pointer("/delta/partial_json").and_then(Value::as_str)
+                        {
+                            self.calls
+                                .entry(index as usize)
+                                .or_default()
+                                .arguments
+                                .push_str(fragment);
+                        }
+                    }
+                    Some("content_block_stop") => {
+                        if let Some(partial) = self.calls.get_mut(&(index as usize)) {
+                            partial.closed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ProviderKind::Cli => {}
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Vec<ToolCall>> {
+        self.calls
+            .into_iter()
+            .map(|(index, partial)| {
+                if partial.name.is_empty() {
+                    return Err(Error::Upstream(
+                        "Provider returned a tool call without a name.".into(),
+                    ));
+                }
+                if partial.anthropic && !partial.closed {
+                    return Err(Error::Upstream(
+                        "Provider returned an incomplete tool call.".into(),
+                    ));
+                }
+                let arguments = if partial.arguments.is_empty() {
+                    serde_json::json!({})
+                } else {
+                    serde_json::from_str(&partial.arguments).map_err(|_| {
+                        Error::Upstream("Provider returned invalid tool arguments.".into())
+                    })?
+                };
+                Ok(ToolCall {
+                    id: if partial.id.is_empty() {
+                        format!("tool-{index}")
+                    } else {
+                        partial.id
+                    },
+                    name: partial.name,
+                    arguments,
+                })
+            })
+            .collect()
+    }
 }
 
 fn redact_message(message: &str, api_key: Option<&str>) -> String {
@@ -802,6 +1104,62 @@ mod tests {
             error,
             Error::Upstream(message) if message == "Anthropic failed with [redacted]"
         ));
+    }
+
+    #[test]
+    fn assembles_openai_tool_call_fragments() {
+        let mut assembler = ToolCallAssembler::default();
+        assembler
+            .push(
+                ProviderKind::Openai,
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"list_","arguments":"{\"path\":"}}]}}]}"#,
+            )
+            .expect("first chunk");
+        assembler
+            .push(
+                ProviderKind::Openai,
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"dir","arguments":"\".\"}"}}]}}]}"#,
+            )
+            .expect("second chunk");
+        assert_eq!(
+            assembler.finish().expect("assembled call"),
+            [ToolCall {
+                id: "call-1".into(),
+                name: "list_dir".into(),
+                arguments: serde_json::json!({"path":"."}),
+            }]
+        );
+    }
+
+    #[test]
+    fn assembles_anthropic_tool_use_and_json_deltas() {
+        let mut assembler = ToolCallAssembler::default();
+        assembler
+            .push(
+                ProviderKind::Anthropic,
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call-2","name":"list_dir","input":{}}}"#,
+            )
+            .expect("tool start");
+        assembler
+            .push(
+                ProviderKind::Anthropic,
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\".\"}"}}"#,
+            )
+            .expect("tool input");
+        assembler
+            .push(
+                ProviderKind::Anthropic,
+                r#"{"type":"content_block_stop","index":0}"#,
+            )
+            .expect("tool stop");
+        assert_eq!(
+            assembler.finish().expect("assembled call"),
+            [ToolCall {
+                id: "call-2".into(),
+                name: "list_dir".into(),
+                arguments: serde_json::json!({"path":"."}),
+            }]
+        );
     }
 
     #[test]

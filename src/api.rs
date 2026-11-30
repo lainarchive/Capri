@@ -1,7 +1,8 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     convert::Infallible,
-    path::Path,
+    path::{Path, PathBuf},
+    process::Stdio,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -17,23 +18,31 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::{io::AsyncReadExt, process::Command};
 use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::sync::oneshot;
 use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
 use uuid::Uuid;
 
 use crate::{
-    Error, Result,
+    Error, Result, mcp,
     provider::{self, ChatMessage, ProviderKind, ProviderView},
-    store::{ChatMessage as StoredMessage, Provider, RouteEntry, Store, Thread, now_ms},
+    store::{
+        ChatMessage as StoredMessage, McpServer, McpTransport, Provider, RouteEntry, Store, Thread,
+        ToolRun, now_ms,
+    },
 };
 
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
+type ApprovalKey = (String, String);
+type ApprovalMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sender<bool>>>>;
 
 #[derive(Clone)]
 struct AppState {
     store: Store,
     client: reqwest::Client,
     running: Arc<Mutex<HashSet<String>>>,
+    approvals: ApprovalMap,
 }
 
 struct RunningGuard {
@@ -64,6 +73,7 @@ pub fn router(store: Store, allowed_hosts: Vec<String>) -> Result<Router> {
         store,
         client,
         running: Arc::new(Mutex::new(HashSet::new())),
+        approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
     };
     let allowed_hosts = allowed_hosts
         .into_iter()
@@ -79,6 +89,12 @@ pub fn router(store: Store, allowed_hosts: Vec<String>) -> Result<Router> {
         .route("/api/health", get(health))
         .route("/api/providers", get(list_providers).post(create_provider))
         .route("/api/providers/test", post(test_provider))
+        .route("/api/mcp", get(list_mcp_servers).post(create_mcp_server))
+        .route(
+            "/api/mcp/{id}",
+            patch(patch_mcp_server).delete(delete_mcp_server),
+        )
+        .route("/api/mcp/{id}/tools", post(list_mcp_tools))
         .route(
             "/api/providers/{id}",
             patch(patch_provider).delete(delete_provider),
@@ -90,6 +106,10 @@ pub fn router(store: Store, allowed_hosts: Vec<String>) -> Result<Router> {
             get(get_thread).patch(patch_thread).delete(delete_thread),
         )
         .route("/api/threads/{id}/messages", post(post_message))
+        .route(
+            "/api/threads/{id}/approvals/{call_id}",
+            post(resolve_approval),
+        )
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(allowed_hosts, host_guard))
         .with_state(state))
@@ -318,6 +338,174 @@ async fn test_provider(
     Ok(Json(json!({ "ok": true, "models": models })))
 }
 
+#[derive(Deserialize)]
+struct CreateMcpServer {
+    name: String,
+    #[serde(default = "enabled_by_default")]
+    enabled: bool,
+    transport: McpTransport,
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct PatchMcpServer {
+    name: Option<String>,
+    enabled: Option<bool>,
+    transport: Option<PatchMcpTransport>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum PatchMcpTransport {
+    Stdio {
+        command: Option<String>,
+        args: Option<Vec<String>>,
+        env: Option<std::collections::BTreeMap<String, String>>,
+    },
+    Http {
+        url: Option<String>,
+        headers: Option<std::collections::BTreeMap<String, String>>,
+    },
+}
+
+fn patch_mcp_transport(
+    current: &McpTransport,
+    patch: PatchMcpTransport,
+) -> Result<McpTransport> {
+    let transport = match (current, patch) {
+        (
+            McpTransport::Stdio {
+                command,
+                args,
+                env,
+            },
+            PatchMcpTransport::Stdio {
+                command: next_command,
+                args: next_args,
+                env: next_env,
+            },
+        ) => McpTransport::Stdio {
+            command: next_command.unwrap_or_else(|| command.clone()),
+            args: next_args.unwrap_or_else(|| args.clone()),
+            env: next_env.unwrap_or_else(|| env.clone()),
+        },
+        (
+            McpTransport::Http { url, headers },
+            PatchMcpTransport::Http {
+                url: next_url,
+                headers: next_headers,
+            },
+        ) => McpTransport::Http {
+            url: next_url.unwrap_or_else(|| url.clone()),
+            headers: next_headers.unwrap_or_else(|| headers.clone()),
+        },
+        (_, PatchMcpTransport::Stdio { command, args, env }) => McpTransport::Stdio {
+            command: command
+                .ok_or_else(|| Error::Invalid("MCP command is required.".into()))?,
+            args: args.unwrap_or_default(),
+            env: env.unwrap_or_default(),
+        },
+        (_, PatchMcpTransport::Http { url, headers }) => McpTransport::Http {
+            url: url.ok_or_else(|| Error::Invalid("MCP server URL is required.".into()))?,
+            headers: headers.unwrap_or_default(),
+        },
+    };
+    Ok(transport)
+}
+
+async fn list_mcp_servers(State(state): State<AppState>) -> Json<Vec<mcp::McpServerView>> {
+    Json(
+        state
+            .store
+            .state
+            .lock()
+            .await
+            .mcp_servers
+            .iter()
+            .map(McpServer::view)
+            .collect(),
+    )
+}
+
+async fn create_mcp_server(
+    State(state): State<AppState>,
+    Json(input): Json<CreateMcpServer>,
+) -> std::result::Result<(StatusCode, Json<mcp::McpServerView>), ApiError> {
+    let mut server = McpServer {
+        id: Uuid::new_v4().to_string(),
+        name: input.name,
+        enabled: input.enabled,
+        transport: input.transport,
+    };
+    mcp::validate_server(&mut server)?;
+    let view = server.view();
+    let mut stored = state.store.state.lock().await;
+    stored.mcp_servers.push(server);
+    state.store.save(&stored).await?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+async fn patch_mcp_server(
+    State(state): State<AppState>,
+    PathParam(id): PathParam<String>,
+    Json(input): Json<PatchMcpServer>,
+) -> std::result::Result<Json<mcp::McpServerView>, ApiError> {
+    let mut stored = state.store.state.lock().await;
+    let server = stored
+        .mcp_servers
+        .iter_mut()
+        .find(|server| server.id == id)
+        .ok_or_else(|| Error::NotFound("MCP server not found.".into()))?;
+    if let Some(name) = input.name {
+        server.name = name;
+    }
+    if let Some(enabled) = input.enabled {
+        server.enabled = enabled;
+    }
+    if let Some(transport) = input.transport {
+        server.transport = patch_mcp_transport(&server.transport, transport)?;
+    }
+    mcp::validate_server(server)?;
+    let view = server.view();
+    state.store.save(&stored).await?;
+    Ok(Json(view))
+}
+
+async fn delete_mcp_server(
+    State(state): State<AppState>,
+    PathParam(id): PathParam<String>,
+) -> std::result::Result<StatusCode, ApiError> {
+    let mut stored = state.store.state.lock().await;
+    let original_len = stored.mcp_servers.len();
+    stored.mcp_servers.retain(|server| server.id != id);
+    if stored.mcp_servers.len() == original_len {
+        return Err(Error::NotFound("MCP server not found.".into()).into());
+    }
+    state.store.save(&stored).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_mcp_tools(
+    State(state): State<AppState>,
+    PathParam(id): PathParam<String>,
+) -> std::result::Result<Json<Vec<mcp::McpToolView>>, ApiError> {
+    let server = state
+        .store
+        .state
+        .lock()
+        .await
+        .mcp_servers
+        .iter()
+        .find(|server| server.id == id)
+        .cloned()
+        .ok_or_else(|| Error::NotFound("MCP server not found.".into()))?;
+    let tools = mcp::connect_and_list(&server).await?;
+    Ok(Json(tools))
+}
+
 #[derive(Serialize)]
 struct ThreadSummary {
     id: String,
@@ -399,6 +587,7 @@ async fn get_thread(
 struct PatchThread {
     title: Option<String>,
     project_dir: Option<String>,
+    auto_approve: Option<bool>,
     route: Option<Vec<RouteEntry>>,
 }
 
@@ -418,6 +607,9 @@ async fn patch_thread(
     }
     if let Some(project_dir) = input.project_dir {
         thread.project_dir = normalize_project_dir(project_dir);
+    }
+    if let Some(auto_approve) = input.auto_approve {
+        thread.auto_approve = auto_approve;
     }
     if let Some(route) = input.route {
         thread.route = route;
@@ -489,6 +681,7 @@ async fn post_message(
             model: None,
             duration_ms: None,
             notes: Vec::new(),
+            tools: Vec::new(),
             created_at: now,
         });
         let thread = thread.clone();
@@ -520,6 +713,28 @@ async fn post_message(
     Ok(response)
 }
 
+#[derive(Deserialize)]
+struct ResolveApproval {
+    allow: bool,
+}
+
+async fn resolve_approval(
+    State(state): State<AppState>,
+    PathParam((id, call_id)): PathParam<(String, String)>,
+    Json(input): Json<ResolveApproval>,
+) -> std::result::Result<StatusCode, ApiError> {
+    let sender = state
+        .approvals
+        .lock()
+        .await
+        .remove(&(id, call_id))
+        .ok_or_else(|| Error::NotFound("Approval not found.".into()))?;
+    sender
+        .send(input.allow)
+        .map_err(|_| Error::NotFound("Approval not found.".into()))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 fn validate_project_dir(kind: ProviderKind, project_dir: Option<&str>) -> Result<()> {
     if kind == ProviderKind::Cli
         && let Some(dir) = project_dir
@@ -528,6 +743,580 @@ fn validate_project_dir(kind: ProviderKind, project_dir: Option<&str>) -> Result
         return Err(Error::Invalid(format!("Project folder {dir} not found.")));
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum BuiltinTool {
+    ReadFile,
+    ListDir,
+    WriteFile,
+    RunCommand,
+}
+
+#[derive(Clone)]
+enum ToolTarget {
+    Builtin(BuiltinTool),
+    Mcp { server_id: String, tool_name: String },
+}
+
+struct AgentToolset {
+    definitions: Vec<provider::ProviderTool>,
+    targets: HashMap<String, ToolTarget>,
+    connections: HashMap<String, mcp::Connection>,
+    servers: HashMap<String, McpServer>,
+}
+
+struct AgentOutcome {
+    content: String,
+    tools: Vec<ToolRun>,
+}
+
+struct AgentFailure {
+    error: Error,
+    content: String,
+    tools: Vec<ToolRun>,
+    tools_ran: bool,
+}
+
+fn builtin_definitions() -> [(BuiltinTool, provider::ProviderTool); 4] {
+    [
+        (
+            BuiltinTool::ReadFile,
+            provider::ProviderTool {
+                name: "read_file".into(),
+                description: "Read a file in the project.".into(),
+                input_schema: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
+            },
+        ),
+        (
+            BuiltinTool::ListDir,
+            provider::ProviderTool {
+                name: "list_dir".into(),
+                description: "List a directory in the project.".into(),
+                input_schema: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
+            },
+        ),
+        (
+            BuiltinTool::WriteFile,
+            provider::ProviderTool {
+                name: "write_file".into(),
+                description: "Write a file in the project.".into(),
+                input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}),
+            },
+        ),
+        (
+            BuiltinTool::RunCommand,
+            provider::ProviderTool {
+                name: "run_command".into(),
+                description: "Run a shell command in the project.".into(),
+                input_schema: json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}),
+            },
+        ),
+    ]
+}
+
+async fn agent_toolset(
+    state: &AppState,
+    project_dir: Option<&str>,
+    notes: &mut Vec<String>,
+) -> AgentToolset {
+    let mut toolset = AgentToolset {
+        definitions: Vec::new(),
+        targets: HashMap::new(),
+        connections: HashMap::new(),
+        servers: HashMap::new(),
+    };
+    if project_dir.is_some() {
+        for (target, definition) in builtin_definitions() {
+            toolset
+                .targets
+                .insert(definition.name.clone(), ToolTarget::Builtin(target));
+            toolset.definitions.push(definition);
+        }
+    }
+    let servers = state.store.state.lock().await.mcp_servers.clone();
+    // shortcut: connect per run; pool only if startup latency becomes measurable.
+    for server in servers.into_iter().filter(|server| server.enabled) {
+        let connection = match mcp::connect(&server).await {
+            Ok(connection) => connection,
+            Err(error) => {
+                notes.push(format!(
+                    "{}: {}",
+                    server.name,
+                    mcp::redact_error(&server, &error.to_string())
+                ));
+                continue;
+            }
+        };
+        let remote_tools = match mcp::list_tools(&connection).await {
+            Ok(tools) => tools,
+            Err(error) => {
+                notes.push(format!(
+                    "{}: {}",
+                    server.name,
+                    mcp::redact_error(&server, &error.to_string())
+                ));
+                continue;
+            }
+        };
+        for tool in remote_tools {
+            let name = tool.name.to_string();
+            let alias = mcp::tool_alias(&server.id, &name);
+            if toolset.targets.contains_key(&alias) {
+                continue;
+            }
+            let schema = Value::Object(tool.input_schema.as_ref().clone());
+            toolset.targets.insert(
+                alias.clone(),
+                ToolTarget::Mcp {
+                    server_id: server.id.clone(),
+                    tool_name: name,
+                },
+            );
+            toolset.definitions.push(provider::ProviderTool {
+                name: alias,
+                description: tool.description.map_or_else(String::new, |text| text.to_string()),
+                input_schema: schema,
+            });
+        }
+        toolset.servers.insert(server.id.clone(), server.clone());
+        toolset.connections.insert(server.id.clone(), connection);
+    }
+    toolset
+}
+
+async fn request_tool_approval(
+    state: &AppState,
+    thread_id: &str,
+    call_id: &str,
+    name: &str,
+    args: &Value,
+    sender: &UnboundedSender<String>,
+) -> bool {
+    let key = (thread_id.to_owned(), call_id.to_owned());
+    let (reply, receiver) = oneshot::channel();
+    state.approvals.lock().await.insert(key.clone(), reply);
+    emit(
+        sender,
+        json!({"type":"approval","id":call_id,"name":name,"args":args}),
+    );
+    let allowed = tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(600), receiver) => matches!(result, Ok(Ok(true))),
+        _ = sender.closed() => false,
+    };
+    state.approvals.lock().await.remove(&key);
+    allowed
+}
+
+fn truncate_output(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let mut end = max_bytes;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}
+
+async fn canonical_project_path(project_dir: &str, input: &str) -> Result<(PathBuf, PathBuf)> {
+    let path = Path::new(input);
+    if path.is_absolute() {
+        return Err(Error::Invalid("Tool paths must be relative to the project.".into()));
+    }
+    let root = tokio::fs::canonicalize(project_dir)
+        .await
+        .map_err(|_| Error::Invalid("Project folder not found.".into()))?;
+    let target = root.join(path);
+    Ok((root, target))
+}
+
+async fn run_builtin(
+    tool: BuiltinTool,
+    args: &Value,
+    project_dir: &str,
+) -> mcp::ToolResult {
+    let result = async {
+        match tool {
+            BuiltinTool::ReadFile => {
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Error::Invalid("A relative path is required.".into()))?;
+                let (root, target) = canonical_project_path(project_dir, path).await?;
+                let resolved = tokio::fs::canonicalize(target)
+                    .await
+                    .map_err(|_| Error::Invalid("File not found.".into()))?;
+                if !resolved.starts_with(&root) {
+                    return Err(Error::Invalid("Tool path escapes the project.".into()));
+                }
+                tokio::fs::read_to_string(resolved)
+                    .await
+                    .map_err(|_| Error::Invalid("Could not read file.".into()))
+            }
+            BuiltinTool::ListDir => {
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Error::Invalid("A relative path is required.".into()))?;
+                let (root, target) = canonical_project_path(project_dir, path).await?;
+                let resolved = tokio::fs::canonicalize(target)
+                    .await
+                    .map_err(|_| Error::Invalid("Directory not found.".into()))?;
+                if !resolved.starts_with(&root) || !resolved.is_dir() {
+                    return Err(Error::Invalid("Tool path escapes the project.".into()));
+                }
+                let mut directory = tokio::fs::read_dir(resolved)
+                    .await
+                    .map_err(|_| Error::Invalid("Could not list directory.".into()))?;
+                let mut entries = Vec::new();
+                while let Some(entry) = directory
+                    .next_entry()
+                    .await
+                    .map_err(|_| Error::Invalid("Could not list directory.".into()))?
+                {
+                    entries.push(entry.file_name().to_string_lossy().into_owned());
+                }
+                entries.sort();
+                Ok(entries.join("\n"))
+            }
+            BuiltinTool::WriteFile => {
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Error::Invalid("A relative path is required.".into()))?;
+                let content = args
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Error::Invalid("File content is required.".into()))?;
+                let (root, target) = canonical_project_path(project_dir, path).await?;
+                let parent = target
+                    .parent()
+                    .ok_or_else(|| Error::Invalid("Invalid file path.".into()))?;
+                let parent = tokio::fs::canonicalize(parent)
+                    .await
+                    .map_err(|_| Error::Invalid("Parent directory not found.".into()))?;
+                if !parent.starts_with(&root) {
+                    return Err(Error::Invalid("Tool path escapes the project.".into()));
+                }
+                let name = target
+                    .file_name()
+                    .ok_or_else(|| Error::Invalid("Invalid file path.".into()))?;
+                let destination = parent.join(name);
+                if tokio::fs::symlink_metadata(&destination).await.is_ok() {
+                    let resolved = tokio::fs::canonicalize(&destination)
+                        .await
+                        .map_err(|_| Error::Invalid("Invalid file path.".into()))?;
+                    if !resolved.starts_with(&root) {
+                        return Err(Error::Invalid("Tool path escapes the project.".into()));
+                    }
+                }
+                tokio::fs::write(destination, content)
+                    .await
+                    .map_err(|_| Error::Invalid("Could not write file.".into()))?;
+                Ok("File written.".into())
+            }
+            BuiltinTool::RunCommand => {
+                let command = args
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Error::Invalid("A command is required.".into()))?;
+                run_project_command(project_dir, command).await
+            }
+        }
+    }
+    .await;
+    match result {
+        Ok(output) => mcp::ToolResult { ok: true, output },
+        Err(error) => mcp::ToolResult {
+            ok: false,
+            output: error.to_string(),
+        },
+    }
+}
+
+async fn run_project_command(project_dir: &str, command: &str) -> Result<String> {
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(project_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| Error::Upstream("Could not start project command.".into()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::Upstream("Could not capture command output.".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| Error::Upstream("Could not capture command output.".into()))?;
+    let execution = async {
+        let (stdout, stderr, status) = tokio::join!(
+            read_capped(stdout, 32 * 1024),
+            read_capped(stderr, 32 * 1024),
+            child.wait()
+        );
+        let status =
+            status.map_err(|_| Error::Upstream("Project command failed.".into()))?;
+        let output = format!("{}{}", stdout?, stderr?);
+        let output = truncate_output(&output, 32 * 1024);
+        if status.success() {
+            Ok(output)
+        } else {
+            Err(Error::Upstream(if output.is_empty() {
+                "Project command failed.".into()
+            } else {
+                output
+            }))
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(120), execution)
+        .await
+        .map_err(|_| Error::Upstream("Project command timed out.".into()))?
+}
+
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> Result<String> {
+    let mut kept = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let count = reader
+            .read(&mut buffer)
+            .await
+            .map_err(|_| Error::Upstream("Could not read command output.".into()))?;
+        if count == 0 {
+            break;
+        }
+        let remaining = max_bytes.saturating_sub(kept.len());
+        kept.extend_from_slice(&buffer[..count.min(remaining)]);
+    }
+    Ok(String::from_utf8_lossy(&kept).into_owned())
+}
+
+async fn execute_agent_tool(
+    state: &AppState,
+    thread: &Thread,
+    call: &provider::ToolCall,
+    toolset: &AgentToolset,
+    sender: &UnboundedSender<String>,
+    tools: &mut Vec<ToolRun>,
+    tools_ran: &mut bool,
+) -> (bool, String) {
+    let target = toolset.targets.get(&call.name);
+    let requires_approval = match target {
+        Some(ToolTarget::Builtin(BuiltinTool::ReadFile | BuiltinTool::ListDir)) => false,
+        Some(_) => true,
+        None => false,
+    };
+    if requires_approval
+        && !thread.auto_approve
+        && !request_tool_approval(
+            state,
+            &thread.id,
+            &call.id,
+            &call.name,
+            &call.arguments,
+            sender,
+        )
+        .await
+    {
+        let output = "The user declined this tool call.".to_owned();
+        emit(
+            sender,
+            json!({"type":"tool_result","id":call.id,"ok":false,"output":output}),
+        );
+        tools.push(ToolRun {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            args: call.arguments.clone(),
+            ok: false,
+            output: output.clone(),
+        });
+        return (false, output);
+    }
+
+    emit(
+        sender,
+        json!({"type":"tool","id":call.id,"name":call.name,"args":call.arguments}),
+    );
+    let result = match target {
+        Some(ToolTarget::Builtin(tool)) => {
+            if let Some(project_dir) = thread.project_dir.as_deref() {
+                *tools_ran = true;
+                run_builtin(*tool, &call.arguments, project_dir).await
+            } else {
+                mcp::ToolResult {
+                    ok: false,
+                    output: "Project folder is required.".into(),
+                }
+            }
+        }
+        Some(ToolTarget::Mcp {
+            server_id,
+            tool_name,
+        }) => {
+            *tools_ran = true;
+            match (
+                toolset.connections.get(server_id),
+                toolset.servers.get(server_id),
+            ) {
+                (Some(connection), Some(server)) => match mcp::call_tool(
+                    connection,
+                    tool_name,
+                    &call.arguments,
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(error) => mcp::ToolResult {
+                        ok: false,
+                        output: mcp::redact_error(server, &error.to_string()),
+                    },
+                },
+                _ => mcp::ToolResult {
+                    ok: false,
+                    output: "MCP server connection is unavailable.".into(),
+                },
+            }
+        }
+        None => mcp::ToolResult {
+            ok: false,
+            output: "Unknown tool.".into(),
+        },
+    };
+    let visible_output = truncate_output(&result.output, 4 * 1024);
+    emit(
+        sender,
+        json!({"type":"tool_result","id":call.id,"ok":result.ok,"output":visible_output}),
+    );
+    tools.push(ToolRun {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        args: call.arguments.clone(),
+        ok: result.ok,
+        output: visible_output,
+    });
+    (result.ok, result.output)
+}
+
+async fn run_agent_attempt(
+    state: &AppState,
+    provider: &Provider,
+    model: &str,
+    thread: &Thread,
+    toolset: &AgentToolset,
+    sender: &UnboundedSender<String>,
+) -> std::result::Result<AgentOutcome, AgentFailure> {
+    let mut conversation: Vec<Value> = thread
+        .messages
+        .iter()
+        .map(|message| json!({"role":message.role,"content":message.content}))
+        .collect();
+    let mut content = String::new();
+    let mut tools = Vec::new();
+    let mut tools_ran = false;
+
+    for step_index in 0..=25 {
+        let sender_for_delta = sender.clone();
+        let step = match provider::stream_agent_step(
+            &state.client,
+            provider,
+            model,
+            &conversation,
+            &toolset.definitions,
+            move |text| emit(&sender_for_delta, json!({"type":"delta","text":text})),
+        )
+        .await
+        {
+            Ok(step) => step,
+            Err(error) => {
+                return Err(AgentFailure {
+                    error,
+                    content,
+                    tools,
+                    tools_ran,
+                });
+            }
+        };
+        content.push_str(&step.text);
+        if step.tool_calls.is_empty() {
+            return Ok(AgentOutcome { content, tools });
+        }
+        if step_index == 25 {
+            return Err(AgentFailure {
+                error: Error::Upstream("Stopped after 25 tool steps.".into()),
+                content,
+                tools,
+                tools_ran,
+            });
+        }
+        match provider.kind {
+            ProviderKind::Openai => conversation.push(json!({
+                "role":"assistant",
+                "content": if step.text.is_empty() { Value::Null } else { Value::String(step.text) },
+                "tool_calls": step.tool_calls.iter().map(|call| json!({
+                    "id":call.id,
+                    "type":"function",
+                    "function":{"name":call.name,"arguments":call.arguments.to_string()},
+                })).collect::<Vec<_>>(),
+            })),
+            ProviderKind::Anthropic => {
+                let mut blocks = Vec::new();
+                if !step.text.is_empty() {
+                    blocks.push(json!({"type":"text","text":step.text}));
+                }
+                blocks.extend(step.tool_calls.iter().map(|call| json!({
+                    "type":"tool_use",
+                    "id":call.id,
+                    "name":call.name,
+                    "input":call.arguments,
+                })));
+                conversation.push(json!({"role":"assistant","content":blocks}));
+            }
+            ProviderKind::Cli => {}
+        }
+        let mut anthropic_results = Vec::new();
+        for call in step.tool_calls {
+            let (ok, output) = execute_agent_tool(
+                state,
+                thread,
+                &call,
+                toolset,
+                sender,
+                &mut tools,
+                &mut tools_ran,
+            )
+            .await;
+            match provider.kind {
+                ProviderKind::Openai => conversation.push(json!({
+                    "role":"tool",
+                    "tool_call_id":call.id,
+                    "content":output,
+                })),
+                ProviderKind::Anthropic => anthropic_results.push(json!({
+                    "type":"tool_result",
+                    "tool_use_id":call.id,
+                    "content":output,
+                    "is_error":!ok,
+                })),
+                ProviderKind::Cli => {}
+            }
+        }
+        if provider.kind == ProviderKind::Anthropic && !anthropic_results.is_empty() {
+            conversation.push(json!({"role":"user","content":anthropic_results}));
+        }
+    }
+    Err(AgentFailure {
+        error: Error::Upstream("Stopped after 25 tool steps.".into()),
+        content,
+        tools,
+        tools_ran,
+    })
 }
 
 async fn run_route(
@@ -564,6 +1353,7 @@ async fn run_route(
         .map(Path::new)
         .filter(|directory| directory.is_dir());
     let mut notes = Vec::new();
+    let mut toolset: Option<Arc<AgentToolset>> = None;
 
     for (index, entry) in route.iter().enumerate() {
         if sender.is_closed() {
@@ -632,28 +1422,74 @@ async fn run_route(
                 "model": entry.model,
             }),
         );
+        if candidate.kind != ProviderKind::Cli && toolset.is_none() {
+            toolset = tokio::select! {
+                tools = agent_toolset(&state, thread.project_dir.as_deref(), &mut notes) => {
+                    Some(Arc::new(tools))
+                },
+                _ = sender.closed() => return,
+            };
+        }
+        let attempt_toolset = toolset.clone();
 
         let started = Instant::now();
         let sender_for_delta = sender.clone();
-        let request = provider::stream_chat(
-            &state.client,
-            &candidate,
-            &entry.model,
-            &messages,
-            cwd,
-            move |text| emit(&sender_for_delta, json!({ "type": "delta", "text": text })),
-        );
+        let request = async {
+            if candidate.kind == ProviderKind::Cli {
+                provider::stream_chat(
+                    &state.client,
+                    &candidate,
+                    &entry.model,
+                    &messages,
+                    cwd,
+                    move |text| {
+                        emit(&sender_for_delta, json!({ "type": "delta", "text": text }))
+                    },
+                )
+                .await
+                .map(|content| AgentOutcome {
+                    content,
+                    tools: Vec::new(),
+                })
+                .map_err(|error| AgentFailure {
+                    error,
+                    content: String::new(),
+                    tools: Vec::new(),
+                    tools_ran: false,
+                })
+            } else {
+                match attempt_toolset.as_deref() {
+                    Some(toolset) => {
+                        run_agent_attempt(
+                            &state,
+                            &candidate,
+                            &entry.model,
+                            &thread,
+                            toolset,
+                            &sender,
+                        )
+                        .await
+                    }
+                    None => Err(AgentFailure {
+                        error: Error::Upstream("Agent tools are unavailable.".into()),
+                        content: String::new(),
+                        tools: Vec::new(),
+                        tools_ran: false,
+                    }),
+                }
+            }
+        };
         let result = tokio::select! {
             result = request => result,
             _ = sender.closed() => return,
         };
         match result {
-            Ok(content) => {
+            Ok(outcome) => {
                 let now = now_ms();
                 let assistant = StoredMessage {
                     id: Uuid::new_v4().to_string(),
                     role: "assistant".into(),
-                    content,
+                    content: outcome.content,
                     provider_id: Some(candidate.id),
                     provider_name: Some(candidate.name),
                     model: Some(entry.model.clone()),
@@ -661,6 +1497,7 @@ async fn run_route(
                         started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
                     ),
                     notes,
+                    tools: outcome.tools,
                     created_at: now,
                 };
                 let mut stored = state.store.state.lock().await;
@@ -687,9 +1524,44 @@ async fn run_route(
                 }
                 return;
             }
-            Err(error) => {
-                let error = error.to_string();
+            Err(failure) => {
+                let error = failure.error.to_string();
                 notes.push(format!("{}: {error}", candidate.name));
+                if failure.tools_ran {
+                    let now = now_ms();
+                    let assistant = StoredMessage {
+                        id: Uuid::new_v4().to_string(),
+                        role: "assistant".into(),
+                        content: failure.content,
+                        provider_id: Some(candidate.id),
+                        provider_name: Some(candidate.name),
+                        model: Some(entry.model.clone()),
+                        duration_ms: Some(
+                            started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                        ),
+                        notes,
+                        tools: failure.tools,
+                        created_at: now,
+                    };
+                    let mut stored = state.store.state.lock().await;
+                    if let Some(current) = stored
+                        .threads
+                        .iter_mut()
+                        .find(|current| current.id == thread.id)
+                    {
+                        current.messages.push(assistant);
+                        current.updated_at = now;
+                        if state.store.save(&stored).await.is_err() {
+                            emit(
+                                &sender,
+                                json!({"type":"error","error":"Could not save the assistant response."}),
+                            );
+                            return;
+                        }
+                    }
+                    emit(&sender, json!({"type":"error","error":error}));
+                    return;
+                }
                 if index + 1 < route.len() {
                     emit(
                         &sender,
@@ -839,6 +1711,7 @@ mod tests {
                 store: store.clone(),
                 client: reqwest::Client::new(),
                 running,
+                approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             });
         let response = app
             .oneshot(
@@ -890,6 +1763,84 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn built_in_file_tools_reject_project_path_escapes() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let project = directory.path().join("project");
+        tokio::fs::create_dir(&project).await.expect("project directory");
+        tokio::fs::write(directory.path().join("secret.txt"), "secret")
+            .await
+            .expect("outside file");
+        let result = run_builtin(
+            BuiltinTool::ReadFile,
+            &serde_json::json!({"path":"../secret.txt"}),
+            project.to_str().expect("project path"),
+        )
+        .await;
+        assert!(!result.ok);
+        assert_eq!(result.output, "Invalid request: Tool path escapes the project.");
+    }
+
+    #[tokio::test]
+    async fn mcp_stdio_server_lists_tools_and_calls_one() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let server = McpServer {
+            id: "fixture".into(),
+            name: "Fixture".into(),
+            enabled: true,
+            transport: McpTransport::Stdio {
+                command: "python3".into(),
+                args: vec![format!(
+                    "{}/tests/fixtures/mcp_echo.py",
+                    env!("CARGO_MANIFEST_DIR")
+                )],
+                env: Default::default(),
+            },
+        };
+        store
+            .state
+            .lock()
+            .await
+            .mcp_servers
+            .push(server.clone());
+        let app = Router::new()
+            .route("/api/mcp/{id}/tools", post(list_mcp_tools))
+            .with_state(AppState {
+                store: store.clone(),
+                client: reqwest::Client::new(),
+                running: Arc::new(Mutex::new(HashSet::new())),
+                approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            });
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mcp/fixture/tools")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        let tools: Value = serde_json::from_slice(&body).expect("tools JSON");
+        assert_eq!(tools[0]["name"], "echo");
+
+        let connection = mcp::connect(&server).await.expect("MCP connection");
+        let result = mcp::call_tool(
+            &connection,
+            "echo",
+            &serde_json::json!({"text":"hello from MCP"}),
+        )
+        .await
+        .expect("MCP tool call");
+        assert!(result.ok);
+        assert_eq!(result.output, "hello from MCP");
+    }
+
     async fn request_health(app: Router, host: Option<&str>) -> StatusCode {
         let mut request = Request::builder().uri("/api/health");
         if let Some(host) = host {
@@ -899,6 +1850,108 @@ mod tests {
             .await
             .expect("response")
             .status()
+    }
+
+    #[tokio::test]
+    async fn agent_loop_runs_list_dir_and_saves_tool_run() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let project = directory.path().join("project");
+        tokio::fs::create_dir(&project).await.expect("project directory");
+        tokio::fs::write(project.join("sample.txt"), "sample")
+            .await
+            .expect("sample file");
+        let store = Store::open(&directory.path().join("data"))
+            .await
+            .expect("store");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let fake = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let has_tool_result = body["messages"]
+                    .as_array()
+                    .is_some_and(|messages| messages.iter().any(|message| message["role"] == "tool"));
+                let stream = if has_tool_result {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Found sample.txt\"}}]}\n\ndata: [DONE]\n\n"
+                } else {
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"list_dir\",\"arguments\":\"{\\\"path\\\":\\\".\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n"
+                };
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(stream))
+                    .expect("fake response")
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, fake).await.expect("fake server");
+        });
+        let mut thread = Thread::new(
+            String::new(),
+            Some(project.to_string_lossy().into_owned()),
+            vec![RouteEntry {
+                provider_id: "mock".into(),
+                model: "m".into(),
+            }],
+        );
+        thread.id = "thread".into();
+        thread.messages.push(StoredMessage {
+            id: "user".into(),
+            role: "user".into(),
+            content: "List project files".into(),
+            provider_id: None,
+            provider_name: None,
+            model: None,
+            duration_ms: None,
+            notes: Vec::new(),
+            tools: Vec::new(),
+            created_at: now_ms(),
+        });
+        {
+            let mut stored = store.state.lock().await;
+            stored.providers.push(Provider {
+                id: "mock".into(),
+                kind: ProviderKind::Openai,
+                name: "Mock".into(),
+                base_url: Some(format!("http://{address}/v1")),
+                api_key: None,
+                models: vec!["m".into()],
+                cli: None,
+            });
+            stored.threads.push(thread.clone());
+            store.save(&stored).await.expect("save fixture");
+        }
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        run_route(
+            AppState {
+                store: store.clone(),
+                client: reqwest::Client::new(),
+                running: Arc::new(Mutex::new(HashSet::new())),
+                approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            },
+            thread,
+            vec![RouteEntry {
+                provider_id: "mock".into(),
+                model: "m".into(),
+            }],
+            sender,
+        )
+        .await;
+        let stored = store.state.lock().await;
+        let saved = stored
+            .threads
+            .iter()
+            .find(|thread| thread.id == "thread")
+            .expect("saved thread");
+        let assistant = saved.messages.last().expect("assistant message");
+        assert_eq!(assistant.content, "Found sample.txt");
+        assert_eq!(assistant.tools.len(), 1);
+        assert_eq!(assistant.tools[0].name, "list_dir");
+        assert!(assistant.tools[0].ok);
+        assert!(assistant.tools[0].output.contains("sample.txt"));
+        server.abort();
     }
 
     #[tokio::test]
