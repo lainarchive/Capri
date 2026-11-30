@@ -227,33 +227,38 @@ pub async fn call_tool(
 }
 
 fn format_tool_output(content: &[ContentBlock], structured_content: Option<&Value>) -> String {
-    let output = content
-        .iter()
-        .map(|block| match block {
-            ContentBlock::Text(text) => text.text.clone(),
-            ContentBlock::Image(image) => format!("[image: {} omitted]", image.mime_type),
-            ContentBlock::Audio(audio) => format!("[audio: {} omitted]", audio.mime_type),
-            ContentBlock::Resource(resource) => {
-                let text = resource.get_text();
-                if text.is_empty() {
-                    "[resource omitted]".to_owned()
-                } else {
-                    text
+    let mut output = Vec::new();
+    if let Some(structured_content) = structured_content {
+        let structured_json = match serde_json::to_string_pretty(structured_content) {
+            Ok(json) => json,
+            Err(_) => structured_content.to_string(),
+        };
+        output.push(structured_json);
+    }
+    output.extend(
+        content
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Text(text) => text.text.clone(),
+                ContentBlock::Image(image) => format!("[image: {} omitted]", image.mime_type),
+                ContentBlock::Audio(audio) => format!("[audio: {} omitted]", audio.mime_type),
+                ContentBlock::Resource(resource) => {
+                    let text = resource.get_text();
+                    if text.is_empty() {
+                        "[resource omitted]".to_owned()
+                    } else {
+                        text
+                    }
                 }
-            }
-            ContentBlock::ResourceLink(_) => "[resource link omitted]".to_owned(),
-            _ => "[content omitted]".to_owned(),
-        })
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    if !output.is_empty() {
-        output
+                ContentBlock::ResourceLink(_) => "[resource link omitted]".to_owned(),
+                _ => "[content omitted]".to_owned(),
+            })
+            .filter(|text| !text.is_empty()),
+    );
+    if output.is_empty() {
+        "[non-text content omitted]".to_owned()
     } else {
-        structured_content.map_or_else(
-            || "[non-text content omitted]".to_owned(),
-            Value::to_string,
-        )
+        output.join("\n")
     }
 }
 
@@ -542,6 +547,18 @@ mod tests {
         assert_eq!(
             format_tool_output(&[], None),
             "[non-text content omitted]"
+        );
+    }
+
+    #[test]
+    fn structured_content_is_included_with_non_text_placeholders() {
+        let structured_content = serde_json::json!({"ok": true});
+        assert_eq!(
+            format_tool_output(
+                &[ContentBlock::image("base64", "image/png")],
+                Some(&structured_content)
+            ),
+            "{\n  \"ok\": true\n}\n[image: image/png omitted]"
         );
     }
 }
