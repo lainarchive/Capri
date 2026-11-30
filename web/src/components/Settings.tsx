@@ -1,11 +1,11 @@
 import { Check, RefreshCw, Trash2 } from 'lucide-react';
-import { useState, type FormEvent } from 'react';
-import { api, type Kind, type Provider } from '@/api';
+import { useEffect, useState, type FormEvent } from 'react';
+import { api, type Kind, type McpServer, type McpTransportInput, type Provider } from '@/api';
 import { cn } from '@/lib/utils';
 import { Button, Dialog, Field, Input } from './ui';
 import { Monogram } from './Monogram';
 
-type Tab = 'endpoints' | 'agents' | 'appearance';
+type Tab = 'endpoints' | 'agents' | 'mcp' | 'appearance';
 
 export function Settings({ open, onOpenChange, providers, onChanged, dark, onDark }: {
   open: boolean;
@@ -19,6 +19,7 @@ export function Settings({ open, onOpenChange, providers, onChanged, dark, onDar
   const tabs: [Tab, string][] = [
     ['endpoints', 'Endpoints'],
     ['agents', 'CLI agents'],
+    ['mcp', 'MCP servers'],
     ['appearance', 'Appearance'],
   ];
   return (
@@ -40,6 +41,7 @@ export function Settings({ open, onOpenChange, providers, onChanged, dark, onDar
         <div className="min-w-0 flex-1 overflow-y-auto p-5">
           {tab === 'endpoints' && <Endpoints providers={providers.filter((p) => p.kind !== 'cli')} onChanged={onChanged} />}
           {tab === 'agents' && <Agents providers={providers.filter((p) => p.kind === 'cli')} />}
+          {tab === 'mcp' && <McpServers />}
           {tab === 'appearance' && (
             <section>
               <h2 className="text-[14px] font-semibold">Theme</h2>
@@ -189,6 +191,184 @@ function Endpoints({ providers, onChanged }: { providers: Provider[]; onChanged:
       </form>
     </div>
   );
+}
+
+function McpServers() {
+  const [servers, setServers] = useState<McpServer[]>([]);
+  const [name, setName] = useState('');
+  const [transportType, setTransportType] = useState<'stdio' | 'http'>('stdio');
+  const [command, setCommand] = useState('');
+  const [args, setArgs] = useState('');
+  const [env, setEnv] = useState('');
+  const [url, setUrl] = useState('');
+  const [headers, setHeaders] = useState('');
+  const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [checks, setChecks] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
+
+  const refresh = () => api.mcpServers().then(setServers);
+  useEffect(() => {
+    refresh().catch((e) => setStatus({ ok: false, text: e instanceof Error ? e.message : String(e) }));
+  }, []);
+
+  const run = async (job: () => Promise<void>) => {
+    setBusy(true);
+    setStatus(null);
+    try {
+      await job();
+    } catch (e) {
+      setStatus({ ok: false, text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const save = (event: FormEvent) => {
+    event.preventDefault();
+    run(async () => {
+      const transport: McpTransportInput =
+        transportType === 'stdio'
+          ? {
+              type: 'stdio',
+              command: command.trim(),
+              args: args.split('\n').map((line) => line.trim()).filter(Boolean),
+              env: parseKeyValues(env, '='),
+            }
+          : { type: 'http', url: url.trim(), headers: parseKeyValues(headers, ':') };
+      await api.addMcpServer({ name: name.trim(), transport });
+      setName('');
+      setCommand('');
+      setArgs('');
+      setEnv('');
+      setUrl('');
+      setHeaders('');
+      await refresh();
+      setStatus({ ok: true, text: 'MCP server added.' });
+    });
+  };
+
+  const check = (server: McpServer) =>
+    run(async () => {
+      try {
+        const tools = await api.mcpTools(server.id);
+        setChecks((current) => ({ ...current, [server.id]: `${tools.length} tools available.` }));
+      } catch (e) {
+        setChecks((current) => ({
+          ...current,
+          [server.id]: e instanceof Error ? e.message : String(e),
+        }));
+      }
+    });
+
+  return (
+    <div className="grid gap-6">
+      <section>
+        <h2 className="text-[14px] font-semibold">Connected MCP servers</h2>
+        <p className="mt-0.5 text-[12.5px] text-muted">Secret values stay on this machine. Saved keys are shown as set, never revealed.</p>
+        <ul className="mt-3 divide-y divide-line rounded-md border border-line">
+          {servers.length === 0 && <li className="px-3 py-3 text-[12.5px] text-muted">No MCP servers yet.</li>}
+          {servers.map((server) => {
+            const keys = server.transport.type === 'stdio' ? server.transport.env_keys : server.transport.header_keys;
+            return (
+              <li key={server.id} className="flex items-start gap-3 px-3 py-2.5">
+                <input
+                  type="checkbox"
+                  role="switch"
+                  checked={server.enabled}
+                  aria-label={`Enable ${server.name}`}
+                  onChange={() =>
+                    run(async () => {
+                      const updated = await api.updateMcpServer(server.id, { enabled: !server.enabled });
+                      setServers((current) => current.map((item) => (item.id === server.id ? updated : item)));
+                    })
+                  }
+                  className="mt-1 accent-[var(--accent)]"
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[13px] font-medium">{server.name}</div>
+                  <div className="truncate font-mono text-2xs text-muted">
+                    {server.transport.type === 'stdio'
+                      ? `${server.transport.command} ${server.transport.args.join(' ')}`
+                      : server.transport.url}
+                  </div>
+                  {keys.length > 0 && (
+                    <div className="mt-1 flex flex-wrap gap-1 text-2xs text-muted">
+                      {keys.map((key) => <span key={key} className="rounded bg-raised px-1.5 py-0.5">{key} · set</span>)}
+                    </div>
+                  )}
+                  {checks[server.id] && <p role="status" className="mt-1 text-[12px] text-muted">{checks[server.id]}</p>}
+                </div>
+                <Button size="sm" variant="outline" disabled={busy} onClick={() => check(server)}>Check</Button>
+                <Button
+                  variant="danger"
+                  size="icon"
+                  aria-label={`Remove ${server.name}`}
+                  disabled={busy}
+                  onClick={() => run(async () => {
+                    await api.removeMcpServer(server.id);
+                    await refresh();
+                  })}
+                >
+                  <Trash2 size={13} />
+                </Button>
+              </li>
+            );
+          })}
+        </ul>
+      </section>
+
+      <form onSubmit={save} className="grid gap-3">
+        <h2 className="text-[14px] font-semibold">Add an MCP server</h2>
+        <Field label="Name">
+          <Input required value={name} onChange={(e) => setName(e.target.value)} placeholder="Workspace tools" />
+        </Field>
+        <Field label="Connection type">
+          <select
+            value={transportType}
+            onChange={(e) => setTransportType(e.target.value as 'stdio' | 'http')}
+            className="h-8 rounded-md border border-line bg-surface px-2 text-[13px] focus:border-accent focus:outline-none"
+          >
+            <option value="stdio">Local command</option>
+            <option value="http">URL</option>
+          </select>
+        </Field>
+        {transportType === 'stdio' ? (
+          <>
+            <Field label="Command">
+              <Input required value={command} onChange={(e) => setCommand(e.target.value)} placeholder="npx" spellCheck={false} />
+            </Field>
+            <Field label="Arguments" hint="One argument per line.">
+              <textarea value={args} onChange={(e) => setArgs(e.target.value)} rows={3} className="w-full rounded-md border border-line bg-surface px-2 py-1.5 font-mono text-[12px] focus:border-accent focus:outline-none" />
+            </Field>
+            <Field label="Environment" hint="KEY=VALUE, one per line. Existing values are never shown.">
+              <textarea value={env} onChange={(e) => setEnv(e.target.value)} rows={3} className="w-full rounded-md border border-line bg-surface px-2 py-1.5 font-mono text-[12px] focus:border-accent focus:outline-none" />
+            </Field>
+          </>
+        ) : (
+          <>
+            <Field label="Server URL">
+              <Input required type="url" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://tools.example.com/mcp" spellCheck={false} className="font-mono" />
+            </Field>
+            <Field label="Headers" hint="Name: value, one per line. Existing values are never shown.">
+              <textarea value={headers} onChange={(e) => setHeaders(e.target.value)} rows={3} className="w-full rounded-md border border-line bg-surface px-2 py-1.5 font-mono text-[12px] focus:border-accent focus:outline-none" />
+            </Field>
+          </>
+        )}
+        <div className="flex items-center gap-2">
+          <Button type="submit" variant="primary" disabled={busy}>Add server</Button>
+          {status && <span role="status" className={cn('text-[12.5px]', status.ok ? 'text-ok' : 'text-danger')}>{status.text}</span>}
+        </div>
+      </form>
+    </div>
+  );
+}
+
+function parseKeyValues(input: string, separator: '=' | ':'): Record<string, string> {
+  return input.split('\n').reduce<Record<string, string>>((values, line) => {
+    const index = line.indexOf(separator);
+    if (index > 0) values[line.slice(0, index).trim()] = line.slice(index + 1).trim();
+    return values;
+  }, {});
 }
 
 function Agents({ providers }: { providers: Provider[] }) {

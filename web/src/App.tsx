@@ -56,7 +56,7 @@ export function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.code === 'KeyN' && e.altKey && !e.ctrlKey && !e.metaKey && e.key !== 'Dead') {
+      if (e.code === 'KeyN' && e.altKey && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         startNew();
         return;
@@ -111,15 +111,35 @@ export function App() {
         setTabs((ids) => [...ids, created]);
       }
       const id = current.id;
-      setLive({ text: '', notes: [] });
+      setLive({ text: '', notes: [], tools: [], approvals: [] });
       setLiveId(id);
       await send(
         id,
         text,
         (e) => {
           if (e.type === 'user') setThread((t) => (t && t.id === id ? { ...t, messages: [...t.messages, e.message] } : t));
-          else if (e.type === 'attempt') setLive((l) => l && { ...l, text: '', provider_name: e.provider_name, model: e.model });
+          else if (e.type === 'attempt') setLive((l) => l && { ...l, text: '', tools: [], approvals: [], provider_name: e.provider_name, model: e.model });
           else if (e.type === 'delta') setLive((l) => l && { ...l, text: l.text + e.text });
+          else if (e.type === 'approval')
+            setLive((l) => l && { ...l, approvals: [...l.approvals, { id: e.id, name: e.name, args: e.args }] });
+          else if (e.type === 'tool')
+            setLive((l) => l && {
+              ...l,
+              tools: [...l.tools, { id: e.id, name: e.name, args: e.args, ok: true, output: '', pending: true }],
+            });
+          else if (e.type === 'tool_result')
+            setLive((l) => {
+              if (!l) return l;
+              const existing = l.tools.some((tool) => tool.id === e.id);
+              const approval = l.approvals.find((item) => item.id === e.id);
+              return {
+                ...l,
+                tools: existing
+                  ? l.tools.map((tool) => (tool.id === e.id ? { ...tool, ok: e.ok, output: e.output, pending: false } : tool))
+                  : [...l.tools, { id: e.id, name: approval?.name ?? 'tool', args: approval?.args ?? {}, ok: e.ok, output: e.output }],
+                approvals: l.approvals.filter((item) => item.id !== e.id),
+              };
+            });
           else if (e.type === 'fallback')
             setLive((l) => l && { ...l, notes: [...l.notes, `${e.provider_name}: ${e.error}`] });
           else if (e.type === 'done') {
@@ -149,6 +169,24 @@ export function App() {
     setTabs((ids) => ids.filter((t) => t !== id));
     setThread(null);
     loadThreads();
+  };
+
+  const resolveApproval = (callId: string, allow: boolean) => {
+    if (!thread) return;
+    api.approve(thread.id, callId, allow)
+      .then(() => setLive((current) => current && {
+        ...current,
+        approvals: current.approvals.filter((item) => item.id !== callId),
+      }))
+      .catch((e) => setError(e instanceof Error ? e.message : String(e)));
+  };
+
+  const setAutoApprove = (enabled: boolean) => {
+    if (!thread) return;
+    setThread({ ...thread, auto_approve: enabled });
+    api.updateThread(thread.id, { auto_approve: enabled })
+      .then(setThread)
+      .catch((e) => setError(e instanceof Error ? e.message : String(e)));
   };
 
   const closeTab = (id: string) => {
@@ -211,6 +249,8 @@ export function App() {
               onSend={onSend}
               onStop={() => abort.current?.abort()}
               onDelete={remove}
+              onApproval={resolveApproval}
+              onAutoApprove={setAutoApprove}
             />
           </div>
           {inspectorOpen && <Inspector route={route} providers={providers} thread={thread} live={live} folder={folder} />}

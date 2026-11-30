@@ -22,13 +22,38 @@ export interface Message {
   model?: string | null;
   duration_ms?: number | null;
   notes: string[];
+  tools?: ToolRun[];
   created_at: number;
 }
+
+export interface ToolRun {
+  id: string;
+  name: string;
+  args: unknown;
+  ok: boolean;
+  output: string;
+}
+
+export type McpTransport =
+  | { type: 'stdio'; command: string; args: string[]; env_keys: string[] }
+  | { type: 'http'; url: string; header_keys: string[] };
+
+export interface McpServer {
+  id: string;
+  name: string;
+  enabled: boolean;
+  transport: McpTransport;
+}
+
+export type McpTransportInput =
+  | { type: 'stdio'; command: string; args: string[]; env: Record<string, string> }
+  | { type: 'http'; url: string; headers: Record<string, string> };
 
 export interface Thread {
   id: string;
   title: string;
   project_dir: string | null;
+  auto_approve: boolean;
   route: Step[];
   messages: Message[];
   created_at: number;
@@ -50,6 +75,9 @@ export type StreamEvent =
   | { type: 'attempt'; provider_id: string; provider_name: string; model: string }
   | { type: 'delta'; text: string }
   | { type: 'fallback'; provider_name: string; model: string; error: string }
+  | { type: 'approval'; id: string; name: string; args: unknown }
+  | { type: 'tool'; id: string; name: string; args: unknown }
+  | { type: 'tool_result'; id: string; ok: boolean; output: string }
   | { type: 'done'; message: Message }
   | { type: 'error'; error: string };
 
@@ -88,9 +116,18 @@ export const api = {
   thread: (id: string) => call<Thread>('GET', `/api/threads/${id}`),
   createThread: (t: { title?: string; project_dir?: string; route: Step[] }) =>
     call<Thread>('POST', '/api/threads', t),
-  updateThread: (id: string, t: { title?: string; project_dir?: string; route?: Step[] }) =>
+  updateThread: (id: string, t: { title?: string; project_dir?: string; route?: Step[]; auto_approve?: boolean }) =>
     call<Thread>('PATCH', `/api/threads/${id}`, t),
   removeThread: (id: string) => call<null>('DELETE', `/api/threads/${id}`),
+  mcpServers: () => call<McpServer[]>('GET', '/api/mcp'),
+  addMcpServer: (server: { name: string; enabled?: boolean; transport: McpTransportInput }) =>
+    call<McpServer>('POST', '/api/mcp', server),
+  updateMcpServer: (id: string, server: { name?: string; enabled?: boolean; transport?: McpTransportInput }) =>
+    call<McpServer>('PATCH', `/api/mcp/${id}`, server),
+  removeMcpServer: (id: string) => call<null>('DELETE', `/api/mcp/${id}`),
+  mcpTools: (id: string) => call<{ name: string; description: string }[]>('POST', `/api/mcp/${id}/tools`, {}),
+  approve: (threadId: string, callId: string, allow: boolean) =>
+    call<null>('POST', `/api/threads/${threadId}/approvals/${callId}`, { allow }),
 };
 
 export async function send(id: string, content: string, onEvent: (e: StreamEvent) => void, signal: AbortSignal) {

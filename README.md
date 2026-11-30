@@ -8,7 +8,7 @@ It works with the CLI agents you already have logged in (Claude Code, Devin, Gem
 
 ## Running it
 
-You need Rust (1.85 or newer) and Node 20.
+You need Rust (1.88 or newer) and Node 20.
 
 ```sh
 cd web && npm ci && npm run build && cd ..
@@ -37,6 +37,12 @@ OpenAI compatible base URLs should include the version path, like `https://openr
 ## CLI agents
 
 Relay looks for each agent on your `PATH` and runs it in the thread's project folder in its non-interactive mode, so it uses whatever login and permissions that agent already has. Earlier turns of the thread are passed along in the prompt.
+
+## Tools and MCP
+
+OpenAI and Anthropic endpoints can use Relay's project tools when a thread has a project folder: read a file, list a directory, write a file, or run a command there. Reads are immediate; writes and commands ask before running. Turn on **Auto-approve** in the composer only when you're comfortable letting that thread act without asking.
+
+Add MCP servers from **Settings → MCP servers**. Local servers use a command and arguments; remote servers use a Streamable HTTP URL. Environment variables and headers are saved locally, but Relay only shows their names afterward. Use **Check** to see which tools a server offers. Enabled servers are available to endpoint providers for that thread.
 
 ## License
 
