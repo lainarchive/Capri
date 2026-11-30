@@ -485,30 +485,49 @@ async fn stream_cli_chat(
 }
 
 fn cli_prompt(messages: &[ChatMessage]) -> String {
-    let prompt = if messages.len() <= 1 {
-        messages
-            .last()
-            .map(|message| message.content.clone())
-            .unwrap_or_default()
-    } else {
-        let mut prompt = String::from("Conversation so far:\n");
-        for message in &messages[..messages.len() - 1] {
+    let Some(latest) = messages.last() else {
+        return String::new();
+    };
+    let turns: Vec<_> = messages[..messages.len() - 1]
+        .iter()
+        .map(|message| {
             let role = if message.role == "assistant" {
                 "Assistant"
             } else {
                 "User"
             };
-            prompt.push_str(role);
-            prompt.push_str(": ");
-            prompt.push_str(&message.content);
-            prompt.push('\n');
-        }
-        if let Some(message) = messages.last() {
-            prompt.push_str("\nUser: ");
-            prompt.push_str(&message.content);
-        }
-        prompt
+            format!("{role}: {}\n", message.content)
+        })
+        .collect();
+    let header = "Conversation so far:\n";
+    let latest_turn = format!("\nUser: {}", latest.content);
+    let mut history_bytes: usize = turns.iter().map(String::len).sum();
+    let mut start = 0;
+    let mut prompt_bytes = if turns.is_empty() {
+        latest.content.len() + usize::from(latest.content.starts_with('-'))
+    } else {
+        header.len() + history_bytes + latest_turn.len()
     };
+    // shortcut: Linux caps one argv string at 128 KiB; pass history over stdin if agents need longer context.
+    while prompt_bytes >= 100_000 && start < turns.len() {
+        history_bytes -= turns[start].len();
+        start += 1;
+        prompt_bytes = if start == turns.len() {
+            latest.content.len() + usize::from(latest.content.starts_with('-'))
+        } else {
+            header.len() + history_bytes + latest_turn.len()
+        };
+    }
+    let mut prompt = String::with_capacity(prompt_bytes);
+    if start == turns.len() {
+        prompt.push_str(&latest.content);
+    } else {
+        prompt.push_str(header);
+        for turn in &turns[start..] {
+            prompt.push_str(turn);
+        }
+        prompt.push_str(&latest_turn);
+    }
     if prompt.starts_with('-') {
         // Keep option-like prompts from being parsed as CLI flags.
         format!(" {prompt}")
@@ -726,6 +745,24 @@ mod tests {
             }]),
             " --help"
         );
+    }
+
+    #[test]
+    fn cli_prompt_drops_old_history_under_the_argument_limit() {
+        let mut messages: Vec<_> = (0..30)
+            .map(|_| ChatMessage {
+                role: "user".into(),
+                content: "x".repeat(10_000),
+            })
+            .collect();
+        messages.push(ChatMessage {
+            role: "user".into(),
+            content: "latest prompt".into(),
+        });
+
+        let prompt = cli_prompt(&messages);
+        assert!(prompt.len() < 100_000);
+        assert!(prompt.ends_with("latest prompt"));
     }
 
     #[test]
