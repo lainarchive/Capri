@@ -50,7 +50,7 @@ export function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.code === 'KeyN' && e.altKey && !e.ctrlKey && !e.metaKey) {
+      if (e.code === 'KeyN' && e.altKey && !e.ctrlKey && !e.metaKey && e.key !== 'Dead') {
         e.preventDefault();
         startNew();
         return;
