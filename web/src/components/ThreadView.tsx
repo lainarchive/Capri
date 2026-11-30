@@ -1,4 +1,4 @@
-import { ArrowUp, CornerDownRight, FolderOpen, Square, Trash2 } from 'lucide-react';
+import { ArrowUp, Check, Copy, CornerDownRight, FolderOpen, Square, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -59,9 +59,9 @@ export function ThreadView(props: Props) {
   const empty = messages.length === 0 && !live;
 
   return (
-    <main className="flex min-w-0 flex-1 flex-col bg-bg">
-      <header className="flex h-12 shrink-0 items-center gap-3 border-b border-line px-5">
-        <h1 className="min-w-0 max-w-[50%] shrink-0 truncate text-[13.5px] font-medium">{thread?.title || 'New thread'}</h1>
+    <main className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-line bg-surface shadow-sm">
+      <header className="flex h-11 shrink-0 items-center gap-3 px-4">
+        <h1 className="sr-only">{thread?.title || 'New thread'}</h1>
         <label className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 py-1 text-muted hover:bg-raised focus-within:bg-raised">
           <FolderOpen size={13} className="shrink-0" />
           <input
@@ -81,7 +81,7 @@ export function ThreadView(props: Props) {
       </header>
 
       <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto w-full max-w-[760px] px-6 py-8">
+        <div className="mx-auto w-full max-w-[740px] px-6 pb-8 pt-2">
           {empty && <Intro providers={providers} />}
           {messages.map((m) => (
             <Bubble key={m.id} message={m} providers={providers} />
@@ -96,7 +96,7 @@ export function ThreadView(props: Props) {
       </div>
 
       <div className="shrink-0 px-6 pb-5">
-        <div className="mx-auto w-full max-w-[760px] rounded-lg border border-line bg-surface focus-within:border-accent">
+        <div className="mx-auto w-full max-w-[740px] rounded-[16px] border border-line bg-surface shadow-[0_10px_30px_-14px_rgba(15,25,45,0.35)] focus-within:border-accent">
           <textarea
             ref={input}
             rows={Math.min(8, Math.max(2, draft.split('\n').length))}
@@ -109,13 +109,13 @@ export function ThreadView(props: Props) {
           />
           <div className="flex items-center gap-2 px-2 pb-2">
             <RoutePicker providers={providers} route={route} onChange={onRoute} />
-            <span className="ml-auto hidden text-2xs text-muted sm:inline">Shift+Enter for a new line</span>
+            <span className="ml-auto hidden text-2xs text-muted xl:inline">Shift+Enter for a new line</span>
             {live ? (
-              <Button variant="outline" size="icon" aria-label="Stop" onClick={onStop}>
+              <Button variant="outline" size="icon" className="rounded-full" aria-label="Stop" onClick={onStop}>
                 <Square size={12} fill="currentColor" />
               </Button>
             ) : (
-              <Button variant="primary" size="icon" aria-label="Send" disabled={!draft.trim() || route.length === 0} onClick={submit}>
+              <Button variant="primary" size="icon" className="rounded-full" aria-label="Send" disabled={!draft.trim() || route.length === 0} onClick={submit}>
                 <ArrowUp size={15} />
               </Button>
             )}
@@ -153,7 +153,7 @@ function Bubble({ message, providers }: { message: Message; providers: Provider[
   if (message.role === 'user') {
     return (
       <div className="mb-6 flex justify-end">
-        <div className="max-w-[85%] whitespace-pre-wrap rounded-lg bg-raised px-3.5 py-2 text-[14px]">{message.content}</div>
+        <div className="max-w-[80%] whitespace-pre-wrap rounded-[14px] bg-raised px-3.5 py-2 text-[14px]">{message.content}</div>
       </div>
     );
   }
@@ -162,9 +162,11 @@ function Bubble({ message, providers }: { message: Message; providers: Provider[
     <article className="mb-8">
       <div className="mb-1.5 flex items-center gap-2 text-2xs text-muted">
         <Monogram provider={provider} name={message.provider_name ?? '?'} size={18} />
-        <span className="text-[12px] font-medium text-fg">{message.provider_name}</span>
+        <span className="text-[12.5px]">
+          Answered by <span className="font-medium text-fg">{message.provider_name}</span>
+          {message.duration_ms != null && <> in {seconds(message.duration_ms)}</>}
+        </span>
         {message.model && message.model !== 'default' && <span className="font-mono">{message.model}</span>}
-        {message.duration_ms != null && <span className="font-mono">· {seconds(message.duration_ms)}</span>}
       </div>
       {message.notes.map((n, i) => (
         <Note key={i} text={n} />
@@ -172,6 +174,7 @@ function Bubble({ message, providers }: { message: Message; providers: Provider[
       <div className="prose-relay">
         <ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown>
       </div>
+      <Actions message={message} />
     </article>
   );
 }
@@ -198,5 +201,26 @@ function Note({ text }: { text: string }) {
       <CornerDownRight size={13} className="mt-[5px] shrink-0" />
       <span>Skipped {text}</span>
     </p>
+  );
+}
+
+function Actions({ message }: { message: Message }) {
+  const [copied, setCopied] = useState(false);
+  const copy = () =>
+    navigator.clipboard
+      ?.writeText(message.content)
+      .then(() => {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      })
+      .catch(() => undefined);
+  const time = new Date(message.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return (
+    <div className="mt-1 flex items-center gap-1 text-2xs text-muted">
+      <Button variant="quiet" size="icon" aria-label={copied ? 'Copied' : 'Copy reply'} onClick={copy}>
+        {copied ? <Check size={13} /> : <Copy size={13} />}
+      </Button>
+      <span className="font-mono">{time}</span>
+    </div>
   );
 }

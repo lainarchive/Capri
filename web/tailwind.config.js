@@ -7,6 +7,7 @@ export default {
       colors: {
         bg: 'var(--bg)',
         sidebar: 'var(--sidebar)',
+        window: 'var(--window)',
         surface: 'var(--surface)',
         raised: 'var(--raised)',
         line: 'var(--line)',
@@ -18,7 +19,7 @@ export default {
         danger: 'var(--danger)',
       },
       fontFamily: {
-        sans: ['"Geist Variable"', 'system-ui', 'sans-serif'],
+        sans: ['-apple-system', 'BlinkMacSystemFont', '"Inter Variable"', 'system-ui', 'sans-serif'],
         mono: ['"Geist Mono Variable"', 'ui-monospace', 'monospace'],
       },
       fontSize: { '2xs': ['12px', '16px'] },

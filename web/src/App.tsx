@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, send, type Provider, type Step, type Thread, type ThreadSummary } from '@/api';
 import { Settings } from '@/components/Settings';
+import { Inspector } from '@/components/Inspector';
+import { Rail } from '@/components/Rail';
 import { Sidebar } from '@/components/Sidebar';
+import { TitleBar } from '@/components/TitleBar';
 import { ThreadView, type Live } from '@/components/ThreadView';
 
 const stored = localStorage.getItem('relay.theme');
@@ -19,6 +22,9 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [tabs, setTabs] = useState<string[]>([]);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
   const abort = useRef<AbortController | null>(null);
   const search = useRef<HTMLInputElement>(null);
 
@@ -58,7 +64,8 @@ export function App() {
       if (!(e.ctrlKey || e.metaKey)) return;
       if (e.key === 'k') {
         e.preventDefault();
-        search.current?.focus();
+        setSidebarOpen(true);
+        requestAnimationFrame(() => search.current?.focus());
       } else if (e.key === ',') {
         e.preventDefault();
         setSettingsOpen(true);
@@ -73,6 +80,7 @@ export function App() {
     try {
       const t = await api.thread(id);
       setThread(t);
+      setTabs((ids) => (ids.includes(id) ? ids : [...ids, id]));
       setRoute(t.route);
       setFolder(t.project_dir ?? '');
     } catch (e) {
@@ -99,6 +107,8 @@ export function App() {
       if (!current) {
         current = await api.createThread({ route, project_dir: folder.trim() || undefined });
         setThread(current);
+        const created = current.id;
+        setTabs((ids) => [...ids, created]);
       }
       const id = current.id;
       setLive({ text: '', notes: [] });
@@ -111,7 +121,7 @@ export function App() {
           else if (e.type === 'attempt') setLive((l) => l && { ...l, text: '', provider_name: e.provider_name, model: e.model });
           else if (e.type === 'delta') setLive((l) => l && { ...l, text: l.text + e.text });
           else if (e.type === 'fallback')
-            setLive((l) => l && { ...l, notes: [...l.notes, `${e.provider_name} failed: ${e.error}`] });
+            setLive((l) => l && { ...l, notes: [...l.notes, `${e.provider_name}: ${e.error}`] });
           else if (e.type === 'done') {
             setThread((t) => (t && t.id === id ? { ...t, messages: [...t.messages, e.message] } : t));
             setLive(null);
@@ -139,35 +149,71 @@ export function App() {
     loadThreads();
   };
 
+  const closeTab = (id: string) => {
+    const rest = tabs.filter((t) => t !== id);
+    setTabs(rest);
+    if (thread?.id !== id) return;
+    if (rest.length) open(rest[rest.length - 1]);
+    else startNew();
+  };
+  const tabSummaries = tabs.flatMap((id) => threads.filter((t) => t.id === id));
+
   return (
-    <div className="flex h-full">
-      <Sidebar
-        ref={search}
-        providers={providers}
-        threads={threads}
-        activeId={thread?.id ?? null}
-        liveId={liveId}
-        query={query}
-        onQuery={setQuery}
-        onSelect={open}
-        onNew={startNew}
-        onSettings={() => setSettingsOpen(true)}
-        dark={dark}
-        onTheme={() => setDark(!dark)}
-      />
-      <ThreadView
-        thread={thread}
-        providers={providers}
-        route={route}
-        folder={folder}
-        live={live}
-        error={error}
-        onRoute={changeRoute}
-        onFolder={saveFolder}
-        onSend={onSend}
-        onStop={() => abort.current?.abort()}
-        onDelete={remove}
-      />
+    <div className="h-full p-2.5">
+      <div className="glass flex h-full flex-col overflow-hidden rounded-[14px]">
+        <TitleBar
+          tabs={tabSummaries}
+          activeId={thread?.id ?? null}
+          providers={providers}
+          onSelect={open}
+          onClose={closeTab}
+          onNew={startNew}
+          onSidebar={() => setSidebarOpen(!sidebarOpen)}
+          onInspector={() => setInspectorOpen(!inspectorOpen)}
+        />
+        <div className="flex min-h-0 flex-1">
+          <Rail
+            dark={dark}
+            onNew={startNew}
+            onSearch={() => {
+              setSidebarOpen(true);
+              requestAnimationFrame(() => search.current?.focus());
+            }}
+            onSettings={() => setSettingsOpen(true)}
+            onTheme={() => setDark(!dark)}
+          />
+          {sidebarOpen && (
+            <Sidebar
+              ref={search}
+              providers={providers}
+              threads={threads}
+              activeId={thread?.id ?? null}
+              liveId={liveId}
+              query={query}
+              onQuery={setQuery}
+              onSelect={open}
+              onNew={startNew}
+              onSettings={() => setSettingsOpen(true)}
+            />
+          )}
+          <div className="flex min-w-0 flex-1 pb-2 pr-2">
+            <ThreadView
+              thread={thread}
+              providers={providers}
+              route={route}
+              folder={folder}
+              live={live}
+              error={error}
+              onRoute={changeRoute}
+              onFolder={saveFolder}
+              onSend={onSend}
+              onStop={() => abort.current?.abort()}
+              onDelete={remove}
+            />
+          </div>
+          {inspectorOpen && <Inspector route={route} providers={providers} thread={thread} live={live} folder={folder} />}
+        </div>
+      </div>
       <Settings
         open={settingsOpen}
         onOpenChange={setSettingsOpen}

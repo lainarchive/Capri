@@ -64,11 +64,11 @@ export function Dialog({ open, onOpenChange, title, children, className }: {
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
       <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay className="fixed inset-0 z-40 bg-black/50" />
+        <DialogPrimitive.Overlay className="fixed inset-0 z-40 bg-black/30" />
         <DialogPrimitive.Content
           aria-describedby={undefined}
           className={cn(
-            'fixed left-1/2 top-1/2 z-50 flex max-h-[85vh] w-[min(860px,calc(100vw-32px))] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-lg border border-line bg-bg shadow-2xl',
+            'fixed left-1/2 top-1/2 z-50 flex max-h-[85vh] w-[min(860px,calc(100vw-32px))] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-[14px] border border-line bg-[var(--dialog)] shadow-2xl',
             className,
           )}
         >
@@ -94,7 +94,7 @@ export function PopoverContent({ className, children, ...props }: PopoverPrimiti
     <PopoverPrimitive.Portal>
       <PopoverPrimitive.Content
         sideOffset={6}
-        className={cn('z-50 rounded-lg border border-line bg-surface p-1 shadow-xl', className)}
+        className={cn('z-50 rounded-lg border border-line bg-[var(--dialog)] p-1 shadow-xl', className)}
         {...props}
       >
         {children}
@@ -103,6 +103,6 @@ export function PopoverContent({ className, children, ...props }: PopoverPrimiti
   );
 }
 
-export function Kbd({ children }: { children: ReactNode }) {
-  return <kbd className="rounded-sm border border-line px-1 font-mono text-2xs text-muted">{children}</kbd>;
+export function Kbd({ children, className }: { children: ReactNode; className?: string }) {
+  return <kbd className={cn('rounded-sm border border-line px-1 font-mono text-2xs text-muted', className)}>{children}</kbd>;
 }
