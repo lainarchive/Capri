@@ -358,13 +358,18 @@ struct CreateThread {
     route: Vec<RouteEntry>,
 }
 
+fn normalize_project_dir(project_dir: String) -> Option<String> {
+    let project_dir = project_dir.trim();
+    (!project_dir.is_empty()).then(|| project_dir.to_owned())
+}
+
 async fn create_thread(
     State(state): State<AppState>,
     Json(input): Json<CreateThread>,
 ) -> std::result::Result<(StatusCode, Json<Thread>), ApiError> {
     let thread = Thread::new(
         input.title.unwrap_or_default(),
-        input.project_dir,
+        input.project_dir.and_then(normalize_project_dir),
         input.route,
     );
     let mut stored = state.store.state.lock().await;
@@ -412,7 +417,7 @@ async fn patch_thread(
         thread.title = title;
     }
     if let Some(project_dir) = input.project_dir {
-        thread.project_dir = Some(project_dir);
+        thread.project_dir = normalize_project_dir(project_dir);
     }
     if let Some(route) = input.route {
         thread.route = route;
@@ -735,6 +740,75 @@ mod tests {
             .expect("HTTP provider ignores project directory");
         validate_project_dir(ProviderKind::Cli, Some(directory.path().to_str().expect("path")))
             .expect("existing directory");
+    }
+
+    #[tokio::test]
+    async fn thread_project_directories_are_trimmed_and_blank_values_clear_them() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let app = router(store.clone(), Vec::new()).expect("router");
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/threads")
+                    .header(header::HOST, "localhost:5173")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"project_dir":"  /workspace  ","route":[]}"#))
+                    .expect("create request"),
+            )
+            .await
+            .expect("create response");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("create response body");
+        let created: Thread = serde_json::from_slice(&body).expect("created thread");
+        assert_eq!(created.project_dir.as_deref(), Some("/workspace"));
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/threads/{}", created.id))
+                    .header(header::HOST, "localhost:5173")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"project_dir":""}"#))
+                    .expect("patch request"),
+            )
+            .await
+            .expect("patch response");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/threads")
+                    .header(header::HOST, "localhost:5173")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"project_dir":" \t ","route":[]}"#))
+                    .expect("blank create request"),
+            )
+            .await
+            .expect("blank create response");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("blank create response body");
+        let blank_created: Thread = serde_json::from_slice(&body).expect("blank thread");
+        assert_eq!(blank_created.project_dir, None);
+
+        let stored = store.state.lock().await;
+        let patched = stored
+            .threads
+            .iter()
+            .find(|thread| thread.id == created.id)
+            .expect("patched thread");
+        assert_eq!(patched.project_dir, None);
     }
 
     #[test]
