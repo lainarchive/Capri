@@ -1,0 +1,8 @@
+/target
+/web/node_modules
+/web/dist
+/desktop/target
+/desktop/gen
+.env
+.DS_Store
+*.log

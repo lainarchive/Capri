@@ -1,2 +1,40 @@
-# relay-workspace
-A local-first workspace for coding agents, custom AI endpoints, and CLI providers.
+# Relay
+
+Relay is a local workspace for coding agents. You keep threads in project folders, and each thread has a route: the CLI agents and model endpoints it should try, in order. If the first one is down or rejects the request, Relay moves on to the next and notes what happened.
+
+It works with the CLI agents you already have logged in (Claude Code, Devin, Gemini CLI, OpenCode, Codex, Droid) and with any OpenAI or Anthropic compatible endpoint at whatever base URL you give it: OpenRouter, Ollama, LM Studio, a vLLM box on your LAN, a company proxy.
+
+## Running it
+
+You need Rust (1.85 or newer) and Node 20.
+
+```sh
+cd web && npm ci && npm run build && cd ..
+cargo run --release
+```
+
+Then open http://127.0.0.1:8787.
+
+For UI work, run `cargo run` and `npm run dev` in `web/` side by side; Vite proxies `/api` to the server.
+
+## Settings
+
+| Variable | Default |
+| --- | --- |
+| `RELAY_ADDR` | `127.0.0.1:8787` |
+| `RELAY_DATA_DIR` | `$XDG_DATA_HOME/relay`, or `~/.local/share/relay` |
+| `RELAY_WEB_DIR` | `./web/dist` |
+
+Threads and endpoints live in `state.json` in the data directory. API keys are stored there too, with the file readable only by you, and they never leave the server once saved. Relay listens on localhost by default. If you bind it to another address, anyone who can reach it can use your keys and run your CLI agents, so put it behind something that checks who they are.
+
+## Endpoints
+
+OpenAI compatible base URLs should include the version path, like `https://openrouter.ai/api/v1`. Anthropic compatible ones should not, since Relay adds `/v1/messages` itself. Base URLs with credentials or query strings in them are rejected; put the key in the key field.
+
+## CLI agents
+
+Relay looks for each agent on your `PATH` and runs it in the thread's project folder in its non-interactive mode, so it uses whatever login and permissions that agent already has. Earlier turns of the thread are passed along in the prompt.
+
+## License
+
+MIT

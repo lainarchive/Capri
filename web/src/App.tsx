@@ -1,0 +1,179 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { api, send, type Provider, type Step, type Thread, type ThreadSummary } from '@/api';
+import { Settings } from '@/components/Settings';
+import { Sidebar } from '@/components/Sidebar';
+import { ThreadView, type Live } from '@/components/ThreadView';
+
+const stored = localStorage.getItem('relay.theme');
+document.documentElement.classList.toggle('dark', stored !== 'light');
+
+export function App() {
+  const [dark, setDarkState] = useState(stored !== 'light');
+  const [providers, setProviders] = useState<Provider[]>([]);
+  const [threads, setThreads] = useState<ThreadSummary[]>([]);
+  const [thread, setThread] = useState<Thread | null>(null);
+  const [route, setRoute] = useState<Step[]>([]);
+  const [folder, setFolder] = useState('');
+  const [live, setLive] = useState<Live | null>(null);
+  const [liveId, setLiveId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const abort = useRef<AbortController | null>(null);
+  const search = useRef<HTMLInputElement>(null);
+
+  const setDark = (d: boolean) => {
+    setDarkState(d);
+    document.documentElement.classList.toggle('dark', d);
+    localStorage.setItem('relay.theme', d ? 'dark' : 'light');
+  };
+
+  const loadProviders = useCallback(() => api.providers().then(setProviders).catch((e) => setError(e.message)), []);
+  const loadThreads = useCallback(() => api.threads().then(setThreads).catch((e) => setError(e.message)), []);
+
+  useEffect(() => {
+    loadProviders();
+    loadThreads();
+  }, [loadProviders, loadThreads]);
+
+  useEffect(() => {
+    if (thread || route.length) return;
+    const first = providers.find((p) => (p.kind !== 'cli' || p.available) && p.models.length);
+    if (first) setRoute([{ provider_id: first.id, model: first.models[0] }]);
+  }, [providers, thread, route.length]);
+
+  const startNew = useCallback(() => {
+    abort.current?.abort();
+    setThread(null);
+    setError(null);
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      if (e.key === 'k') {
+        e.preventDefault();
+        search.current?.focus();
+      } else if (e.key === 'n') {
+        e.preventDefault();
+        startNew();
+      } else if (e.key === ',') {
+        e.preventDefault();
+        setSettingsOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [startNew]);
+
+  const open = async (id: string) => {
+    setError(null);
+    try {
+      const t = await api.thread(id);
+      setThread(t);
+      setRoute(t.route);
+      setFolder(t.project_dir ?? '');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const changeRoute = (next: Step[]) => {
+    setRoute(next);
+    if (thread) api.updateThread(thread.id, { route: next }).then(loadThreads).catch((e) => setError(e.message));
+  };
+
+  const saveFolder = (dir: string) => {
+    setFolder(dir);
+    if (thread) api.updateThread(thread.id, { project_dir: dir }).then(loadThreads).catch((e) => setError(e.message));
+  };
+
+  const onSend = async (text: string) => {
+    setError(null);
+    const controller = new AbortController();
+    abort.current = controller;
+    let current = thread;
+    try {
+      if (!current) {
+        current = await api.createThread({ route, project_dir: folder.trim() || undefined });
+        setThread(current);
+      }
+      const id = current.id;
+      setLive({ text: '', notes: [] });
+      setLiveId(id);
+      await send(
+        id,
+        text,
+        (e) => {
+          if (e.type === 'user') setThread((t) => (t && t.id === id ? { ...t, messages: [...t.messages, e.message] } : t));
+          else if (e.type === 'attempt') setLive((l) => l && { ...l, text: '', provider_name: e.provider_name, model: e.model });
+          else if (e.type === 'delta') setLive((l) => l && { ...l, text: l.text + e.text });
+          else if (e.type === 'fallback')
+            setLive((l) => l && { ...l, notes: [...l.notes, `${e.provider_name} failed: ${e.error}`] });
+          else if (e.type === 'done') {
+            setThread((t) => (t && t.id === id ? { ...t, messages: [...t.messages, e.message] } : t));
+            setLive(null);
+          } else if (e.type === 'error') {
+            setError(e.error);
+            setLive(null);
+          }
+        },
+        controller.signal,
+      );
+    } catch (e) {
+      if (!controller.signal.aborted) setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLive(null);
+      setLiveId(null);
+      loadThreads();
+      if (current) api.thread(current.id).then((t) => setThread((now) => (now?.id === t.id ? t : now))).catch(() => undefined);
+    }
+  };
+
+  const remove = async () => {
+    if (!thread) return;
+    await api.removeThread(thread.id).catch((e) => setError(e.message));
+    setThread(null);
+    loadThreads();
+  };
+
+  return (
+    <div className="flex h-full">
+      <Sidebar
+        ref={search}
+        providers={providers}
+        threads={threads}
+        activeId={thread?.id ?? null}
+        liveId={liveId}
+        query={query}
+        onQuery={setQuery}
+        onSelect={open}
+        onNew={startNew}
+        onSettings={() => setSettingsOpen(true)}
+        dark={dark}
+        onTheme={() => setDark(!dark)}
+      />
+      <ThreadView
+        thread={thread}
+        providers={providers}
+        route={route}
+        folder={folder}
+        live={live}
+        error={error}
+        onRoute={changeRoute}
+        onFolder={saveFolder}
+        onSend={onSend}
+        onStop={() => abort.current?.abort()}
+        onDelete={remove}
+      />
+      <Settings
+        open={settingsOpen}
+        onOpenChange={setSettingsOpen}
+        providers={providers}
+        onChanged={loadProviders}
+        dark={dark}
+        onDark={setDark}
+      />
+    </div>
+  );
+}
