@@ -907,6 +907,17 @@ async fn request_tool_approval(
     allowed
 }
 
+async fn thread_auto_approve(state: &AppState, thread_id: &str) -> bool {
+    state
+        .store
+        .state
+        .lock()
+        .await
+        .threads
+        .iter()
+        .find(|thread| thread.id == thread_id)
+        .is_some_and(|thread| thread.auto_approve)
+}
 fn truncate_output(value: &str, max_bytes: usize) -> String {
     if value.len() <= max_bytes {
         return value.to_owned();
@@ -1106,6 +1117,7 @@ async fn execute_agent_tool(
     tools: &mut Vec<ToolRun>,
     tools_ran: &mut bool,
 ) -> (bool, String) {
+    let auto_approve = thread_auto_approve(state, &thread.id).await;
     let target = toolset.targets.get(&call.name);
     let requires_approval = match target {
         Some(ToolTarget::Builtin(BuiltinTool::ReadFile | BuiltinTool::ListDir)) => false,
@@ -1113,7 +1125,7 @@ async fn execute_agent_tool(
         None => false,
     };
     if requires_approval
-        && !thread.auto_approve
+        && !auto_approve
         && !request_tool_approval(
             state,
             &thread.id,
@@ -1612,6 +1624,27 @@ mod tests {
             .expect("HTTP provider ignores project directory");
         validate_project_dir(ProviderKind::Cli, Some(directory.path().to_str().expect("path")))
             .expect("existing directory");
+    }
+
+    #[tokio::test]
+    async fn auto_approve_is_read_from_the_store_for_each_tool_call() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let mut thread = Thread::new("Thread".into(), None, Vec::new());
+        thread.id = "thread".into();
+        store.state.lock().await.threads.push(thread);
+        let state = AppState {
+            store: store.clone(),
+            client: reqwest::Client::new(),
+            running: Arc::new(Mutex::new(HashSet::new())),
+            approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        };
+
+        assert!(!thread_auto_approve(&state, "thread").await);
+        let mut stored = store.state.lock().await;
+        stored.threads[0].auto_approve = true;
+        drop(stored);
+        assert!(thread_auto_approve(&state, "thread").await);
     }
 
     #[tokio::test]
