@@ -20,8 +20,15 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let web_dir = std::env::var_os("RELAY_WEB_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("./web/dist"));
+    let allowed_hosts = std::env::var("RELAY_ALLOWED_HOSTS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .map(str::to_owned)
+        .collect();
     let store = Store::open(&data_dir).await?;
-    let api = api::router(store)?;
+    let api = api::router(store, allowed_hosts)?;
     let static_files =
         ServeDir::new(&web_dir).not_found_service(ServeFile::new(web_dir.join("index.html")));
     let app = api.fallback_service(static_files);

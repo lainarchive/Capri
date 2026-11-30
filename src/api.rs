@@ -5,6 +5,7 @@ use axum::{
     body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path as PathParam, State},
     http::{StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, patch, post},
 };
@@ -28,11 +29,21 @@ struct AppState {
     client: reqwest::Client,
 }
 
-pub fn router(store: Store) -> Result<Router> {
+pub fn router(store: Store, allowed_hosts: Vec<String>) -> Result<Router> {
     let client = reqwest::Client::builder()
         .connect_timeout(provider::CONNECT_TIMEOUT)
         .build()?;
     let state = AppState { store, client };
+    let allowed_hosts = allowed_hosts
+        .into_iter()
+        .map(|host| {
+            host.trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_ascii_lowercase()
+        })
+        .filter(|host| !host.is_empty())
+        .collect();
     Ok(Router::new()
         .route("/api/health", get(health))
         .route("/api/providers", get(list_providers).post(create_provider))
@@ -49,7 +60,36 @@ pub fn router(store: Store) -> Result<Router> {
         )
         .route("/api/threads/{id}/messages", post(post_message))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(middleware::from_fn_with_state(allowed_hosts, host_guard))
         .with_state(state))
+}
+
+async fn host_guard(
+    State(allowed_hosts): State<Vec<String>>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<axum::http::uri::Authority>().ok())
+        .map(|authority| {
+            authority
+                .host()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_ascii_lowercase()
+        });
+    let allowed = host.is_some_and(|host| {
+        matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1")
+            || allowed_hosts.iter().any(|allowed| allowed == &host)
+    });
+    if allowed {
+        next.run(request).await
+    } else {
+        StatusCode::FORBIDDEN.into_response()
+    }
 }
 
 #[derive(Debug)]
@@ -608,6 +648,45 @@ mod tests {
     use crate::{provider::ProviderKind, store::Thread};
 
     #[tokio::test]
+    async fn host_guard_rejects_external_hosts_and_allows_loopback_and_configured_hosts() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let app = router(store, vec!["relay.example".into()]).expect("router");
+
+        assert_eq!(
+            request_health(app.clone(), Some("evil.example")).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            request_health(app.clone(), Some("127.0.0.1:8787")).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            request_health(app.clone(), Some("[::1]:8787")).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            request_health(app.clone(), Some("relay.example:5173")).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            request_health(app.clone(), None).await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    async fn request_health(app: Router, host: Option<&str>) -> StatusCode {
+        let mut request = Request::builder().uri("/api/health");
+        if let Some(host) = host {
+            request = request.header(header::HOST, host);
+        }
+        app.oneshot(request.body(Body::empty()).expect("request"))
+            .await
+            .expect("response")
+            .status()
+    }
+
+    #[tokio::test]
     async fn thread_route_falls_back_and_streams_openai_deltas() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let store = Store::open(directory.path()).await.expect("store");
@@ -669,12 +748,13 @@ mod tests {
         store.save(&state).await.expect("save fixture");
         drop(state);
 
-        let app = router(store.clone()).expect("router");
+        let app = router(store.clone(), Vec::new()).expect("router");
         let response = app
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/api/threads/thread/messages")
+                    .header(header::HOST, "localhost")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"content":"hello"}"#))
                     .expect("request"),
