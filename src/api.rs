@@ -1827,7 +1827,9 @@ mod tests {
             .await
             .expect("response body");
         let tools: Value = serde_json::from_slice(&body).expect("tools JSON");
+        assert_eq!(tools.as_array().map_or(0, |tools| tools.len()), 2);
         assert_eq!(tools[0]["name"], "echo");
+        assert_eq!(tools[1]["name"], "echo_again");
 
         let connection = mcp::connect(&server).await.expect("MCP connection");
         let result = mcp::call_tool(

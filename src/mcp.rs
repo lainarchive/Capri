@@ -182,11 +182,10 @@ pub async fn connect(server: &McpServer) -> Result<Connection> {
 }
 
 pub async fn list_tools(connection: &Connection) -> Result<Vec<Tool>> {
-    Ok(tokio::time::timeout(CALL_TIMEOUT, connection.0.peer().list_tools(None))
+    tokio::time::timeout(CALL_TIMEOUT, connection.0.peer().list_all_tools())
         .await
         .map_err(|_| Error::Upstream("MCP tool listing timed out.".into()))?
-        .map_err(|error| Error::Upstream(error.to_string()))?
-        .tools)
+        .map_err(|error| Error::Upstream(error.to_string()))
 }
 
 pub async fn call_tool(

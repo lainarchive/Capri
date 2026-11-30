@@ -19,21 +19,25 @@ for line in sys.stdin:
     elif method == "notifications/initialized":
         continue
     elif method == "tools/list":
+        tools = [
+            {
+                "name": "echo",
+                "description": "Echo text",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"text": {"type": "string"}},
+                },
+            }
+        ]
+        result = {"tools": tools}
+        if (request.get("params") or {}).get("cursor") == "page-2":
+            result = {"tools": [{"name": "echo_again", "inputSchema": {"type": "object"}}]}
+        else:
+            result["nextCursor"] = "page-2"
         response = {
             "jsonrpc": "2.0",
             "id": request_id,
-            "result": {
-                "tools": [
-                    {
-                        "name": "echo",
-                        "description": "Echo text",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {"text": {"type": "string"}},
-                        },
-                    }
-                ]
-            },
+            "result": result,
         }
     elif method == "tools/call":
         response = {
