@@ -202,25 +202,42 @@ pub async fn call_tool(
         .await
         .map_err(|_| Error::Upstream("MCP tool call timed out.".into()))?
         .map_err(|error| Error::Upstream(error.to_string()))?;
-    let output = result
-        .content
-        .iter()
-        .filter_map(ContentBlock::as_text)
-        .map(|content| content.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let output = if output.is_empty() {
-        result
-            .structured_content
-            .as_ref()
-            .map_or_else(String::new, Value::to_string)
-    } else {
-        output
-    };
+    let output = format_tool_output(&result.content, result.structured_content.as_ref());
     Ok(ToolResult {
         ok: result.is_error != Some(true),
         output,
     })
+}
+
+fn format_tool_output(content: &[ContentBlock], structured_content: Option<&Value>) -> String {
+    let output = content
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Text(text) => text.text.clone(),
+            ContentBlock::Image(image) => format!("[image: {} omitted]", image.mime_type),
+            ContentBlock::Audio(audio) => format!("[audio: {} omitted]", audio.mime_type),
+            ContentBlock::Resource(resource) => {
+                let text = resource.get_text();
+                if text.is_empty() {
+                    "[resource omitted]".to_owned()
+                } else {
+                    text
+                }
+            }
+            ContentBlock::ResourceLink(_) => "[resource link omitted]".to_owned(),
+            _ => "[content omitted]".to_owned(),
+        })
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !output.is_empty() {
+        output
+    } else {
+        structured_content.map_or_else(
+            || "[non-text content omitted]".to_owned(),
+            Value::to_string,
+        )
+    }
 }
 
 pub async fn connect_and_list(server: &McpServer) -> Result<Vec<McpToolView>> {
@@ -478,5 +495,21 @@ mod tests {
             "mcp__workspace__readfile"
         );
         assert!(tool_alias(&"x".repeat(100), &"y".repeat(100)).len() <= 64);
+    }
+
+    #[test]
+    fn non_text_tool_content_has_visible_placeholders() {
+        assert_eq!(
+            format_tool_output(&[ContentBlock::image("base64", "image/png")], None),
+            "[image: image/png omitted]"
+        );
+        assert_eq!(
+            format_tool_output(&[ContentBlock::audio("base64", "audio/wav")], None),
+            "[audio: audio/wav omitted]"
+        );
+        assert_eq!(
+            format_tool_output(&[], None),
+            "[non-text content omitted]"
+        );
     }
 }
