@@ -1,1 +1,0 @@
-{"root":["./src/App.tsx","./src/api.ts","./src/main.tsx","./src/components/Monogram.tsx","./src/components/RoutePicker.tsx","./src/components/Settings.tsx","./src/components/Sidebar.tsx","./src/components/ThreadView.tsx","./src/components/ui.tsx","./src/lib/format.ts","./src/lib/utils.ts","./vite.config.ts"],"version":"5.7.3"}

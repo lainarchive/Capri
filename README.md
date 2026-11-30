@@ -2,6 +2,8 @@
 
 Relay is a local workspace for coding agents. You keep threads in project folders, and each thread has a route: the CLI agents and model endpoints it should try, in order. If the first one is down or rejects the request, Relay moves on to the next and notes what happened.
 
+![Relay in dark mode](docs/screenshot-dark.png)
+
 It works with the CLI agents you already have logged in (Claude Code, Devin, Gemini CLI, OpenCode, Codex, Droid) and with any OpenAI or Anthropic compatible endpoint at whatever base URL you give it: OpenRouter, Ollama, LM Studio, a vLLM box on your LAN, a company proxy.
 
 ## Running it
