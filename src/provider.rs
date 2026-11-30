@@ -311,7 +311,7 @@ async fn stream_http_chat(
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| request_error(&error, &host))?;
         for data in parser.push(&chunk) {
-            if let Some(text) = parse_delta(provider.kind, &data)? {
+            if let Some(text) = parse_delta(provider.kind, &data, provider.api_key.as_deref())? {
                 let text = redactor.push(&text);
                 if !text.is_empty() {
                     output.push_str(&text);
@@ -321,7 +321,7 @@ async fn stream_http_chat(
         }
     }
     for data in parser.finish() {
-        if let Some(text) = parse_delta(provider.kind, &data)? {
+        if let Some(text) = parse_delta(provider.kind, &data, provider.api_key.as_deref())? {
             let text = redactor.push(&text);
             if !text.is_empty() {
                 output.push_str(&text);
@@ -337,12 +337,22 @@ async fn stream_http_chat(
     Ok(output)
 }
 
-fn parse_delta(kind: ProviderKind, data: &str) -> Result<Option<String>> {
+fn parse_delta(kind: ProviderKind, data: &str, api_key: Option<&str>) -> Result<Option<String>> {
     if kind == ProviderKind::Openai && data == "[DONE]" {
         return Ok(None);
     }
     let value: Value = serde_json::from_str(data)
         .map_err(|_| Error::Upstream("Provider returned an invalid streaming response.".into()))?;
+    let error = match kind {
+        ProviderKind::Openai => value.pointer("/error/message").and_then(Value::as_str),
+        ProviderKind::Anthropic if value.get("type").and_then(Value::as_str) == Some("error") => {
+            value.pointer("/error/message").and_then(Value::as_str)
+        }
+        ProviderKind::Anthropic | ProviderKind::Cli => None,
+    };
+    if let Some(message) = error {
+        return Err(Error::Upstream(redact_message(message, api_key)));
+    }
     let text = match kind {
         ProviderKind::Openai => value
             .pointer("/choices/0/delta/content")
@@ -357,6 +367,13 @@ fn parse_delta(kind: ProviderKind, data: &str) -> Result<Option<String>> {
         ProviderKind::Cli => None,
     };
     Ok(text.map(str::to_owned))
+}
+
+fn redact_message(message: &str, api_key: Option<&str>) -> String {
+    let mut redactor = SecretRedactor::new(api_key);
+    let mut redacted = redactor.push(message);
+    redacted.push_str(&redactor.finish());
+    redacted
 }
 
 fn upstream_error(status: u16, body: &str, api_key: Option<&str>) -> Error {
@@ -657,13 +674,13 @@ fn parse_sse_chunks(chunks: &[&[u8]], kind: ProviderKind) -> Result<String> {
     let mut output = String::new();
     for chunk in chunks {
         for data in parser.push(chunk) {
-            if let Some(text) = parse_delta(kind, &data)? {
+            if let Some(text) = parse_delta(kind, &data, None)? {
                 output.push_str(&text);
             }
         }
     }
     for data in parser.finish() {
-        if let Some(text) = parse_delta(kind, &data)? {
+        if let Some(text) = parse_delta(kind, &data, None)? {
             output.push_str(&text);
         }
     }
@@ -734,6 +751,34 @@ mod tests {
             parse_anthropic_sse_chunks(chunks).expect("Anthropic SSE"),
             "Hi there"
         );
+    }
+
+    #[test]
+    fn anthropic_stream_errors_are_redacted_upstream_errors() {
+        let error = parse_delta(
+            ProviderKind::Anthropic,
+            r#"{"type":"error","error":{"message":"Anthropic failed with sk-private"}}"#,
+            Some("sk-private"),
+        )
+        .expect_err("Anthropic error event");
+        assert!(matches!(
+            error,
+            Error::Upstream(message) if message == "Anthropic failed with [redacted]"
+        ));
+    }
+
+    #[test]
+    fn openai_stream_errors_are_redacted_upstream_errors() {
+        let error = parse_delta(
+            ProviderKind::Openai,
+            r#"{"error":{"message":"OpenAI failed with sk-private"}}"#,
+            Some("sk-private"),
+        )
+        .expect_err("OpenAI error chunk");
+        assert!(matches!(
+            error,
+            Error::Upstream(message) if message == "OpenAI failed with [redacted]"
+        ));
     }
 
     #[test]
