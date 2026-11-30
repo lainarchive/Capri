@@ -1,0 +1,26 @@
+pub mod api;
+pub mod mcp;
+pub mod provider;
+pub mod store;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("Invalid request: {0}")]
+    Invalid(String),
+    #[error("Not found: {0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Busy(String),
+    #[error("{0}")]
+    Upstream(String),
+    #[error("{message}")]
+    ProviderStatus { status: u16, message: String },
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    #[error("The provider request failed.")]
+    Http(#[from] reqwest::Error),
+    #[error("Invalid JSON.")]
+    Json(#[from] serde_json::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;

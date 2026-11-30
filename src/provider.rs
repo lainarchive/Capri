@@ -1,0 +1,1233 @@
+use std::{collections::BTreeMap, path::Path, process::Stdio, time::Duration};
+
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::{io::AsyncReadExt, process::Command};
+use url::Url;
+
+use crate::store::Provider;
+use crate::{Error, Result};
+
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProviderView {
+    pub id: String,
+    pub kind: ProviderKind,
+    pub name: String,
+    pub base_url: Option<String>,
+    pub has_key: bool,
+    pub models: Vec<String>,
+    pub cli: Option<String>,
+    pub available: bool,
+}
+
+impl ProviderView {
+    pub fn from_provider(provider: &Provider, available: bool) -> Self {
+        Self {
+            id: provider.id.clone(),
+            kind: provider.kind,
+            name: provider.name.clone(),
+            base_url: provider.base_url.clone(),
+            has_key: provider.api_key.is_some(),
+            models: provider.models.clone(),
+            cli: provider.cli.clone(),
+            available,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    Openai,
+    Anthropic,
+    Cli,
+}
+
+#[derive(Clone, Copy)]
+struct CliPreset {
+    id: &'static str,
+    name: &'static str,
+    executable: &'static str,
+    arguments: &'static [&'static str],
+}
+
+const CLI_PRESETS: &[CliPreset] = &[
+    CliPreset {
+        id: "claude",
+        name: "Claude Code",
+        executable: "claude",
+        arguments: &["-p"],
+    },
+    CliPreset {
+        id: "gemini",
+        name: "Gemini CLI",
+        executable: "gemini",
+        arguments: &["-p"],
+    },
+    CliPreset {
+        id: "opencode",
+        name: "OpenCode",
+        executable: "opencode",
+        arguments: &["run"],
+    },
+    CliPreset {
+        id: "codex",
+        name: "Codex",
+        executable: "codex",
+        arguments: &["exec"],
+    },
+    CliPreset {
+        id: "droid",
+        name: "Droid",
+        executable: "droid",
+        arguments: &["exec"],
+    },
+    CliPreset {
+        id: "devin",
+        name: "Devin",
+        executable: "devin",
+        arguments: &["-p"],
+    },
+];
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProviderTool {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProviderStep {
+    pub text: String,
+    pub tool_calls: Vec<ToolCall>,
+}
+
+pub fn endpoint(base: &str, suffix: &str) -> Result<String> {
+    let mut url =
+        Url::parse(base).map_err(|_| Error::Invalid("Invalid provider base URL.".into()))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(Error::Invalid("Invalid provider base URL.".into()));
+    }
+
+    let mut path = url.path().trim_end_matches('/').to_owned();
+    path.push('/');
+    path.push_str(suffix.trim_start_matches('/'));
+    url.set_path(&path);
+    Ok(url.to_string())
+}
+
+pub fn cli_providers() -> Vec<(Provider, bool)> {
+    CLI_PRESETS
+        .iter()
+        .map(|preset| {
+            let available = executable_on_path(preset.executable);
+            (
+                Provider {
+                    id: format!("cli:{}", preset.id),
+                    kind: ProviderKind::Cli,
+                    name: preset.name.into(),
+                    base_url: None,
+                    api_key: None,
+                    models: vec!["default".into()],
+                    cli: Some(preset.id.into()),
+                },
+                available,
+            )
+        })
+        .collect()
+}
+
+pub fn cli_provider(id: &str) -> Option<(Provider, bool)> {
+    cli_providers()
+        .into_iter()
+        .find(|(provider, _)| provider.id == id)
+}
+
+pub fn view(provider: &Provider) -> ProviderView {
+    let available = if provider.kind == ProviderKind::Cli {
+        provider
+            .cli
+            .as_deref()
+            .and_then(preset_by_id)
+            .is_some_and(|preset| executable_on_path(preset.executable))
+    } else {
+        true
+    };
+    ProviderView::from_provider(provider, available)
+}
+
+pub async fn fetch_models(client: &reqwest::Client, provider: &Provider) -> Result<Vec<String>> {
+    let base = provider
+        .base_url
+        .as_deref()
+        .ok_or_else(|| Error::Invalid("Provider base URL is required.".into()))?;
+    let path = match provider.kind {
+        ProviderKind::Openai => "models",
+        ProviderKind::Anthropic => "v1/models",
+        ProviderKind::Cli => return Ok(vec!["default".into()]),
+    };
+    let url = endpoint(base, path)?;
+    let mut request = client.get(url);
+    if let Some(key) = provider.api_key.as_deref() {
+        request = match provider.kind {
+            ProviderKind::Openai => request.bearer_auth(key),
+            ProviderKind::Anthropic => request.header("x-api-key", key),
+            ProviderKind::Cli => request,
+        };
+    }
+    if provider.kind == ProviderKind::Anthropic {
+        request = request.header("anthropic-version", ANTHROPIC_VERSION);
+    }
+
+    let host = provider_host(base);
+    let response = request
+        .send()
+        .await
+        .map_err(|error| request_error(&error, &host))?;
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .map_err(|error| request_error(&error, &host))?;
+    if !status.is_success() {
+        return Err(upstream_error(
+            status.as_u16(),
+            &body,
+            provider.api_key.as_deref(),
+        ));
+    }
+
+    let value: Value = serde_json::from_str(&body)?;
+    let models = value
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Error::Upstream("Provider returned an invalid models response.".into()))?
+        .iter()
+        .filter_map(|model| model.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    Ok(models)
+}
+
+pub async fn stream_chat(
+    client: &reqwest::Client,
+    provider: &Provider,
+    model: &str,
+    messages: &[ChatMessage],
+    cwd: Option<&Path>,
+    on_delta: impl FnMut(String),
+) -> Result<String> {
+    match provider.kind {
+        ProviderKind::Openai | ProviderKind::Anthropic => {
+            stream_http_chat(client, provider, model, messages, on_delta).await
+        }
+        ProviderKind::Cli => stream_cli_chat(provider, messages, cwd, on_delta).await,
+    }
+}
+
+pub async fn stream_agent_step(
+    client: &reqwest::Client,
+    provider: &Provider,
+    model: &str,
+    messages: &[Value],
+    tools: &[ProviderTool],
+    mut on_delta: impl FnMut(String),
+) -> Result<ProviderStep> {
+    let base = provider
+        .base_url
+        .as_deref()
+        .ok_or_else(|| Error::Invalid("Provider base URL is required.".into()))?;
+    let host = provider_host(base);
+    let openai_tools: Vec<_> = tools
+        .iter()
+        .map(|tool| {
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.input_schema,
+                }
+            })
+        })
+        .collect();
+    let anthropic_tools: Vec<_> = tools
+        .iter()
+        .map(|tool| {
+            serde_json::json!({
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": tool.input_schema,
+            })
+        })
+        .collect();
+    let (url, mut body) = match provider.kind {
+        ProviderKind::Openai => (
+            endpoint(base, "chat/completions")?,
+            serde_json::json!({
+                "model": model,
+                "messages": messages,
+                "stream": true,
+                "tools": openai_tools,
+            }),
+        ),
+        ProviderKind::Anthropic => {
+            let system = messages
+                .iter()
+                .filter(|message| message.get("role").and_then(Value::as_str) == Some("system"))
+                .filter_map(|message| message.get("content").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let messages: Vec<_> = messages
+                .iter()
+                .filter(|message| message.get("role").and_then(Value::as_str) != Some("system"))
+                .cloned()
+                .collect();
+            let mut body = serde_json::json!({
+                "model": model,
+                "max_tokens": 8192,
+                "messages": messages,
+                "stream": true,
+                "tools": anthropic_tools,
+            });
+            if !system.is_empty() {
+                body["system"] = Value::String(system);
+            }
+            (endpoint(base, "v1/messages")?, body)
+        }
+        ProviderKind::Cli => return Err(Error::Invalid("Invalid HTTP provider.".into())),
+    };
+    if tools.is_empty()
+        && let Some(body) = body.as_object_mut()
+    {
+        let _ = body.remove("tools");
+    }
+    let mut request = client.post(url).json(&body);
+    if let Some(key) = provider.api_key.as_deref() {
+        request = match provider.kind {
+            ProviderKind::Openai => request.bearer_auth(key),
+            ProviderKind::Anthropic => request.header("x-api-key", key),
+            ProviderKind::Cli => request,
+        };
+    }
+    if provider.kind == ProviderKind::Anthropic {
+        request = request.header("anthropic-version", ANTHROPIC_VERSION);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| request_error(&error, &host))?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response
+            .text()
+            .await
+            .map_err(|error| request_error(&error, &host))?;
+        return Err(provider_status_error(
+            status.as_u16(),
+            &body,
+            provider.api_key.as_deref(),
+        ));
+    }
+
+    let mut stream = response.bytes_stream();
+    let mut parser = SseParser::default();
+    let mut redactor = SecretRedactor::new(provider.api_key.as_deref());
+    let mut assembler = ToolCallAssembler::default();
+    let mut output = String::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| request_error(&error, &host))?;
+        for data in parser.push(&chunk) {
+            assembler.push(provider.kind, &data)?;
+            if let Some(text) = parse_delta(provider.kind, &data, provider.api_key.as_deref())? {
+                let text = redactor.push(&text);
+                if !text.is_empty() {
+                    output.push_str(&text);
+                    on_delta(text);
+                }
+            }
+        }
+    }
+    for data in parser.finish() {
+        assembler.push(provider.kind, &data)?;
+        if let Some(text) = parse_delta(provider.kind, &data, provider.api_key.as_deref())? {
+            let text = redactor.push(&text);
+            if !text.is_empty() {
+                output.push_str(&text);
+                on_delta(text);
+            }
+        }
+    }
+    let remaining = redactor.finish();
+    output.push_str(&remaining);
+    if !remaining.is_empty() {
+        on_delta(remaining);
+    }
+    Ok(ProviderStep {
+        text: output,
+        tool_calls: assembler.finish()?,
+    })
+}
+
+async fn stream_http_chat(
+    client: &reqwest::Client,
+    provider: &Provider,
+    model: &str,
+    messages: &[ChatMessage],
+    mut on_delta: impl FnMut(String),
+) -> Result<String> {
+    let base = provider
+        .base_url
+        .as_deref()
+        .ok_or_else(|| Error::Invalid("Provider base URL is required.".into()))?;
+    let host = provider_host(base);
+    let (url, body) = match provider.kind {
+        ProviderKind::Openai => (
+            endpoint(base, "chat/completions")?,
+            serde_json::json!({ "model": model, "messages": messages, "stream": true }),
+        ),
+        ProviderKind::Anthropic => {
+            let system = messages
+                .iter()
+                .filter(|message| message.role == "system")
+                .map(|message| message.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let chat_messages: Vec<_> = messages
+                .iter()
+                .filter(|message| message.role != "system")
+                .map(|message| {
+                    serde_json::json!({
+                        "role": message.role,
+                        "content": message.content,
+                    })
+                })
+                .collect();
+            let mut body = serde_json::json!({
+                "model": model,
+                "max_tokens": 8192,
+                "messages": chat_messages,
+                "stream": true,
+            });
+            if !system.is_empty() {
+                body["system"] = Value::String(system);
+            }
+            (endpoint(base, "v1/messages")?, body)
+        }
+        ProviderKind::Cli => return Err(Error::Invalid("Invalid HTTP provider.".into())),
+    };
+
+    let mut request = client.post(url).json(&body);
+    if let Some(key) = provider.api_key.as_deref() {
+        request = match provider.kind {
+            ProviderKind::Openai => request.bearer_auth(key),
+            ProviderKind::Anthropic => request.header("x-api-key", key),
+            ProviderKind::Cli => request,
+        };
+    }
+    if provider.kind == ProviderKind::Anthropic {
+        request = request.header("anthropic-version", ANTHROPIC_VERSION);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| request_error(&error, &host))?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response
+            .text()
+            .await
+            .map_err(|error| request_error(&error, &host))?;
+        return Err(upstream_error(
+            status.as_u16(),
+            &body,
+            provider.api_key.as_deref(),
+        ));
+    }
+
+    let mut stream = response.bytes_stream();
+    let mut parser = SseParser::default();
+    let mut redactor = SecretRedactor::new(provider.api_key.as_deref());
+    let mut output = String::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| request_error(&error, &host))?;
+        for data in parser.push(&chunk) {
+            if let Some(text) = parse_delta(provider.kind, &data, provider.api_key.as_deref())? {
+                let text = redactor.push(&text);
+                if !text.is_empty() {
+                    output.push_str(&text);
+                    on_delta(text);
+                }
+            }
+        }
+    }
+    for data in parser.finish() {
+        if let Some(text) = parse_delta(provider.kind, &data, provider.api_key.as_deref())? {
+            let text = redactor.push(&text);
+            if !text.is_empty() {
+                output.push_str(&text);
+                on_delta(text);
+            }
+        }
+    }
+    let remaining = redactor.finish();
+    output.push_str(&remaining);
+    if !remaining.is_empty() {
+        on_delta(remaining);
+    }
+    Ok(output)
+}
+
+fn parse_delta(kind: ProviderKind, data: &str, api_key: Option<&str>) -> Result<Option<String>> {
+    if kind == ProviderKind::Openai && data == "[DONE]" {
+        return Ok(None);
+    }
+    let value: Value = serde_json::from_str(data)
+        .map_err(|_| Error::Upstream("Provider returned an invalid streaming response.".into()))?;
+    let error = match kind {
+        ProviderKind::Openai => value.pointer("/error/message").and_then(Value::as_str),
+        ProviderKind::Anthropic if value.get("type").and_then(Value::as_str) == Some("error") => {
+            value.pointer("/error/message").and_then(Value::as_str)
+        }
+        ProviderKind::Anthropic | ProviderKind::Cli => None,
+    };
+    if let Some(message) = error {
+        return Err(Error::Upstream(redact_message(message, api_key)));
+    }
+    let text = match kind {
+        ProviderKind::Openai => value
+            .pointer("/choices/0/delta/content")
+            .and_then(Value::as_str),
+        ProviderKind::Anthropic => {
+            if value.get("type").and_then(Value::as_str) != Some("content_block_delta") {
+                None
+            } else {
+                value.pointer("/delta/text").and_then(Value::as_str)
+            }
+        }
+        ProviderKind::Cli => None,
+    };
+    Ok(text.map(str::to_owned))
+}
+
+#[derive(Default)]
+struct ToolCallAssembler {
+    calls: BTreeMap<usize, PartialToolCall>,
+}
+
+#[derive(Default)]
+struct PartialToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+    anthropic: bool,
+    closed: bool,
+}
+
+impl ToolCallAssembler {
+    fn push(&mut self, kind: ProviderKind, data: &str) -> Result<()> {
+        if kind == ProviderKind::Openai && data == "[DONE]" {
+            return Ok(());
+        }
+        let value: Value = serde_json::from_str(data)
+            .map_err(|_| Error::Upstream("Provider returned an invalid streaming response.".into()))?;
+        match kind {
+            ProviderKind::Openai => {
+                if let Some(calls) = value
+                    .pointer("/choices/0/delta/tool_calls")
+                    .and_then(Value::as_array)
+                {
+                    for call in calls {
+                        let Some(index) = call.get("index").and_then(Value::as_u64) else {
+                            continue;
+                        };
+                        let partial = self.calls.entry(index as usize).or_default();
+                        if let Some(id) = call.get("id").and_then(Value::as_str) {
+                            partial.id.push_str(id);
+                        }
+                        if let Some(function) = call.get("function") {
+                            if let Some(name) = function.get("name").and_then(Value::as_str) {
+                                partial.name.push_str(name);
+                            }
+                            if let Some(arguments) =
+                                function.get("arguments").and_then(Value::as_str)
+                            {
+                                partial.arguments.push_str(arguments);
+                            }
+                        }
+                    }
+                }
+            }
+            ProviderKind::Anthropic => {
+                let Some(index) = value.get("index").and_then(Value::as_u64) else {
+                    return Ok(());
+                };
+                match value.get("type").and_then(Value::as_str) {
+                    Some("content_block_start")
+                        if value.pointer("/content_block/type").and_then(Value::as_str)
+                            == Some("tool_use") =>
+                    {
+                        let block = &value["content_block"];
+                        let partial = self.calls.entry(index as usize).or_default();
+                        partial.id = block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        partial.anthropic = true;
+                        partial.name = block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        partial.arguments = block
+                            .get("input")
+                            .filter(|input| !input.is_null())
+                            .filter(|input| input.as_object().is_none_or(|object| !object.is_empty()))
+                            .map_or_else(String::new, Value::to_string);
+                    }
+                    Some("content_block_delta")
+                        if value.pointer("/delta/type").and_then(Value::as_str)
+                            == Some("input_json_delta") =>
+                    {
+                        if let Some(fragment) =
+                            value.pointer("/delta/partial_json").and_then(Value::as_str)
+                        {
+                            self.calls
+                                .entry(index as usize)
+                                .or_default()
+                                .arguments
+                                .push_str(fragment);
+                        }
+                    }
+                    Some("content_block_stop") => {
+                        if let Some(partial) = self.calls.get_mut(&(index as usize)) {
+                            partial.closed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ProviderKind::Cli => {}
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Vec<ToolCall>> {
+        self.calls
+            .into_iter()
+            .map(|(index, partial)| {
+                if partial.name.is_empty() {
+                    return Err(Error::Upstream(
+                        "Provider returned a tool call without a name.".into(),
+                    ));
+                }
+                if partial.anthropic && !partial.closed {
+                    return Err(Error::Upstream(
+                        "Provider returned an incomplete tool call.".into(),
+                    ));
+                }
+                let arguments = if partial.arguments.is_empty() {
+                    serde_json::json!({})
+                } else {
+                    serde_json::from_str(&partial.arguments).map_err(|_| {
+                        Error::Upstream("Provider returned invalid tool arguments.".into())
+                    })?
+                };
+                Ok(ToolCall {
+                    id: if partial.id.is_empty() {
+                        format!("tool-{index}")
+                    } else {
+                        partial.id
+                    },
+                    name: partial.name,
+                    arguments,
+                })
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn redact_message(message: &str, api_key: Option<&str>) -> String {
+    let mut redactor = SecretRedactor::new(api_key);
+    let mut redacted = redactor.push(message);
+    redacted.push_str(&redactor.finish());
+    redacted
+}
+
+fn upstream_error(status: u16, body: &str, api_key: Option<&str>) -> Error {
+    Error::Upstream(upstream_error_message(status, body, api_key))
+}
+
+fn provider_status_error(status: u16, body: &str, api_key: Option<&str>) -> Error {
+    Error::ProviderStatus {
+        status,
+        message: upstream_error_message(status, body, api_key),
+    }
+}
+
+fn upstream_error_message(status: u16, body: &str, api_key: Option<&str>) -> String {
+    let sanitized = api_key
+        .filter(|key| !key.is_empty())
+        .map_or_else(|| body.to_owned(), |key| body.replace(key, "[redacted]"));
+    let excerpt: String = sanitized.chars().take(300).collect();
+    format!("Provider returned HTTP {status}: {excerpt}")
+}
+
+fn provider_host(base_url: &str) -> String {
+    Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "provider".into())
+}
+
+fn request_error(error: &reqwest::Error, host: &str) -> Error {
+    let message = if error.is_connect() {
+        format!("Could not connect to {host}.")
+    } else if error.is_timeout() {
+        format!("{host} timed out.")
+    } else {
+        format!("Request to {host} failed.")
+    };
+    Error::Upstream(message)
+}
+
+struct SecretRedactor {
+    secret: Option<String>,
+    buffer: String,
+}
+
+impl SecretRedactor {
+    fn new(secret: Option<&str>) -> Self {
+        Self {
+            secret: secret
+                .filter(|secret| !secret.is_empty())
+                .map(str::to_owned),
+            buffer: String::new(),
+        }
+    }
+
+    fn push(&mut self, text: &str) -> String {
+        self.buffer.push_str(text);
+        let Some(secret) = self.secret.as_deref() else {
+            return std::mem::take(&mut self.buffer);
+        };
+        self.buffer = self.buffer.replace(secret, "[redacted]");
+        let boundary = self
+            .buffer
+            .len()
+            .saturating_sub(secret.len().saturating_sub(1));
+        let split = self
+            .buffer
+            .char_indices()
+            .map(|(index, _)| index)
+            .take_while(|index| *index <= boundary)
+            .last()
+            .unwrap_or(0);
+        let ready = self.buffer[..split].to_owned();
+        self.buffer.drain(..split);
+        ready
+    }
+
+    fn finish(&mut self) -> String {
+        if let Some(secret) = self.secret.as_deref() {
+            self.buffer = self.buffer.replace(secret, "[redacted]");
+        }
+        std::mem::take(&mut self.buffer)
+    }
+}
+
+fn preset_by_id(id: &str) -> Option<&'static CliPreset> {
+    CLI_PRESETS.iter().find(|preset| preset.id == id)
+}
+
+fn executable_on_path(executable: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|directory| {
+            let candidate = directory.join(executable);
+            candidate.is_file()
+        })
+    })
+}
+
+async fn stream_cli_chat(
+    provider: &Provider,
+    messages: &[ChatMessage],
+    cwd: Option<&Path>,
+    on_delta: impl FnMut(String),
+) -> Result<String> {
+    let preset_id = provider
+        .cli
+        .as_deref()
+        .ok_or_else(|| Error::Invalid("CLI preset is required.".into()))?;
+    let preset =
+        preset_by_id(preset_id).ok_or_else(|| Error::Invalid("Unknown CLI preset.".into()))?;
+    let prompt = cli_prompt(messages);
+    run_cli_command(
+        preset.executable,
+        preset.arguments,
+        &prompt,
+        cwd,
+        on_delta,
+        None,
+    )
+    .await
+}
+
+fn cli_prompt(messages: &[ChatMessage]) -> String {
+    let Some(latest) = messages.last() else {
+        return String::new();
+    };
+    let turns: Vec<_> = messages[..messages.len() - 1]
+        .iter()
+        .map(|message| {
+            let role = if message.role == "assistant" {
+                "Assistant"
+            } else {
+                "User"
+            };
+            format!("{role}: {}\n", message.content)
+        })
+        .collect();
+    let header = "Conversation so far:\n";
+    let latest_turn = format!("\nUser: {}", latest.content);
+    let mut history_bytes: usize = turns.iter().map(String::len).sum();
+    let mut start = 0;
+    let mut prompt_bytes = if turns.is_empty() {
+        latest.content.len() + usize::from(latest.content.starts_with('-'))
+    } else {
+        header.len() + history_bytes + latest_turn.len()
+    };
+    // shortcut: Linux caps one argv string at 128 KiB; pass history over stdin if agents need longer context.
+    while prompt_bytes >= 100_000 && start < turns.len() {
+        history_bytes -= turns[start].len();
+        start += 1;
+        prompt_bytes = if start == turns.len() {
+            latest.content.len() + usize::from(latest.content.starts_with('-'))
+        } else {
+            header.len() + history_bytes + latest_turn.len()
+        };
+    }
+    let mut prompt = String::with_capacity(prompt_bytes);
+    if start == turns.len() {
+        prompt.push_str(&latest.content);
+    } else {
+        prompt.push_str(header);
+        for turn in &turns[start..] {
+            prompt.push_str(turn);
+        }
+        prompt.push_str(&latest_turn);
+    }
+    if prompt.starts_with('-') {
+        // Keep option-like prompts from being parsed as CLI flags.
+        format!(" {prompt}")
+    } else {
+        prompt
+    }
+}
+
+async fn run_cli_command(
+    executable: &str,
+    arguments: &[&str],
+    prompt: &str,
+    cwd: Option<&Path>,
+    mut on_delta: impl FnMut(String),
+    api_key: Option<&str>,
+) -> Result<String> {
+    let mut command = Command::new(executable);
+    command
+        .args(arguments)
+        .arg(prompt)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(directory) = cwd.filter(|directory| directory.is_dir()) {
+        command.current_dir(directory);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|_| Error::Upstream("Could not start the configured CLI provider.".into()))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::Upstream("Could not read CLI provider output.".into()))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| Error::Upstream("Could not read CLI provider output.".into()))?;
+    let stderr_task = tokio::spawn(async move {
+        let mut output = Vec::new();
+        let _ = stderr.read_to_end(&mut output).await;
+        output
+    });
+
+    let mut output = Vec::new();
+    let mut pending = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let count = stdout.read(&mut buffer).await?;
+        if count == 0 {
+            break;
+        }
+        output.extend_from_slice(&buffer[..count]);
+        pending.extend_from_slice(&buffer[..count]);
+        match std::str::from_utf8(&pending) {
+            Ok(text) => {
+                if !text.is_empty() {
+                    on_delta(text.to_owned());
+                }
+                pending.clear();
+            }
+            Err(error) => {
+                let valid_length = error.valid_up_to();
+                if valid_length > 0 {
+                    if let Ok(text) = std::str::from_utf8(&pending[..valid_length]) {
+                        on_delta(text.to_owned());
+                    }
+                    pending.drain(..valid_length);
+                }
+                if error.error_len().is_some() {
+                    let replacement = String::from_utf8_lossy(&pending).into_owned();
+                    if !replacement.is_empty() {
+                        on_delta(replacement);
+                    }
+                    pending.clear();
+                }
+            }
+        }
+    }
+    if !pending.is_empty() {
+        on_delta(String::from_utf8_lossy(&pending).into_owned());
+    }
+    let status = child.wait().await?;
+    let stderr = stderr_task
+        .await
+        .map_err(|_| Error::Upstream("Could not read CLI provider output.".into()))?;
+    let output = String::from_utf8_lossy(&output).into_owned();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr);
+        let sanitized = api_key.filter(|key| !key.is_empty()).map_or_else(
+            || stderr.to_string(),
+            |key| stderr.replace(key, "[redacted]"),
+        );
+        let excerpt: String = sanitized
+            .chars()
+            .rev()
+            .take(300)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        return Err(Error::Upstream(format!(
+            "CLI provider exited with {}: {excerpt}",
+            status
+                .code()
+                .map_or_else(|| "a signal".into(), |code| code.to_string())
+        )));
+    }
+    Ok(output)
+}
+
+#[derive(Default)]
+struct SseParser {
+    buffer: Vec<u8>,
+    data: Vec<String>,
+}
+
+impl SseParser {
+    fn push(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.buffer.extend_from_slice(chunk);
+        let mut events = Vec::new();
+        while let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
+            let mut line: Vec<u8> = self.buffer.drain(..=position).collect();
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            self.line(&line, &mut events);
+        }
+        events
+    }
+
+    fn finish(&mut self) -> Vec<String> {
+        let mut events = Vec::new();
+        if !self.buffer.is_empty() {
+            let line = std::mem::take(&mut self.buffer);
+            self.line(&line, &mut events);
+        }
+        self.flush(&mut events);
+        events
+    }
+
+    fn line(&mut self, line: &[u8], events: &mut Vec<String>) {
+        if line.is_empty() {
+            self.flush(events);
+        } else if let Some(data) = line.strip_prefix(b"data:") {
+            let data = data.strip_prefix(b" ").unwrap_or(data);
+            self.data.push(String::from_utf8_lossy(data).into_owned());
+        }
+    }
+
+    fn flush(&mut self, events: &mut Vec<String>) {
+        if !self.data.is_empty() {
+            events.push(self.data.join("\n"));
+            self.data.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+fn parse_sse_chunks(chunks: &[&[u8]], kind: ProviderKind) -> Result<String> {
+    let mut parser = SseParser::default();
+    let mut output = String::new();
+    for chunk in chunks {
+        for data in parser.push(chunk) {
+            if let Some(text) = parse_delta(kind, &data, None)? {
+                output.push_str(&text);
+            }
+        }
+    }
+    for data in parser.finish() {
+        if let Some(text) = parse_delta(kind, &data, None)? {
+            output.push_str(&text);
+        }
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+fn parse_openai_sse_chunks(chunks: &[&[u8]]) -> Result<String> {
+    parse_sse_chunks(chunks, ProviderKind::Openai)
+}
+
+#[cfg(test)]
+fn parse_anthropic_sse_chunks(chunks: &[&[u8]]) -> Result<String> {
+    parse_sse_chunks(chunks, ProviderKind::Anthropic)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    #[test]
+    fn custom_endpoint_prefixes_are_preserved() {
+        assert_eq!(
+            endpoint("http://localhost:11434/v1/", "chat/completions").expect("url"),
+            "http://localhost:11434/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint("https://router.example/api/v1", "models").expect("url"),
+            "https://router.example/api/v1/models"
+        );
+        assert!(endpoint("file:///tmp/key", "models").is_err());
+        assert!(endpoint("https://user:pass@example.com/v1", "models").is_err());
+        assert!(endpoint("https://example.com/v1?key=secret", "models").is_err());
+    }
+
+    #[test]
+    fn cli_prompt_prefixes_a_flag_like_single_user_message() {
+        assert_eq!(
+            cli_prompt(&[ChatMessage {
+                role: "user".into(),
+                content: "--help".into(),
+            }]),
+            " --help"
+        );
+    }
+
+    #[test]
+    fn cli_prompt_drops_old_history_under_the_argument_limit() {
+        let mut messages: Vec<_> = (0..30)
+            .map(|_| ChatMessage {
+                role: "user".into(),
+                content: "x".repeat(10_000),
+            })
+            .collect();
+        messages.push(ChatMessage {
+            role: "user".into(),
+            content: "latest prompt".into(),
+        });
+
+        let prompt = cli_prompt(&messages);
+        assert!(prompt.len() < 100_000);
+        assert!(prompt.ends_with("latest prompt"));
+    }
+
+    #[test]
+    fn parses_openai_sse_split_mid_line() {
+        let chunks: &[&[u8]] = &[
+            b"data: {\"choices\":[{\"delta\":{\"con",
+            b"tent\":\"Hello\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\ndata: [DO",
+            b"NE]\n\n",
+        ];
+        assert_eq!(
+            parse_openai_sse_chunks(chunks).expect("OpenAI SSE"),
+            "Hello world"
+        );
+    }
+
+    #[test]
+    fn parses_anthropic_sse_split_mid_line() {
+        let chunks: &[&[u8]] = &[
+            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"Hi\"",
+            b"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\" there\"}}\n\n",
+        ];
+        assert_eq!(
+            parse_anthropic_sse_chunks(chunks).expect("Anthropic SSE"),
+            "Hi there"
+        );
+    }
+
+    #[test]
+    fn anthropic_stream_errors_are_redacted_upstream_errors() {
+        let error = parse_delta(
+            ProviderKind::Anthropic,
+            r#"{"type":"error","error":{"message":"Anthropic failed with sk-private"}}"#,
+            Some("sk-private"),
+        )
+        .expect_err("Anthropic error event");
+        assert!(matches!(
+            error,
+            Error::Upstream(message) if message == "Anthropic failed with [redacted]"
+        ));
+    }
+
+    #[test]
+    fn assembles_openai_tool_call_fragments() {
+        let mut assembler = ToolCallAssembler::default();
+        assembler
+            .push(
+                ProviderKind::Openai,
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"list_","arguments":"{\"path\":"}}]}}]}"#,
+            )
+            .expect("first chunk");
+        assembler
+            .push(
+                ProviderKind::Openai,
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"dir","arguments":"\".\"}"}}]}}]}"#,
+            )
+            .expect("second chunk");
+        assert_eq!(
+            assembler.finish().expect("assembled call"),
+            [ToolCall {
+                id: "call-1".into(),
+                name: "list_dir".into(),
+                arguments: serde_json::json!({"path":"."}),
+            }]
+        );
+    }
+
+    #[test]
+    fn assembles_anthropic_tool_use_and_json_deltas() {
+        let mut assembler = ToolCallAssembler::default();
+        assembler
+            .push(
+                ProviderKind::Anthropic,
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call-2","name":"list_dir","input":{}}}"#,
+            )
+            .expect("tool start");
+        assembler
+            .push(
+                ProviderKind::Anthropic,
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\".\"}"}}"#,
+            )
+            .expect("tool input");
+        assembler
+            .push(
+                ProviderKind::Anthropic,
+                r#"{"type":"content_block_stop","index":0}"#,
+            )
+            .expect("tool stop");
+        assert_eq!(
+            assembler.finish().expect("assembled call"),
+            [ToolCall {
+                id: "call-2".into(),
+                name: "list_dir".into(),
+                arguments: serde_json::json!({"path":"."}),
+            }]
+        );
+    }
+
+    #[test]
+    fn openai_stream_errors_are_redacted_upstream_errors() {
+        let error = parse_delta(
+            ProviderKind::Openai,
+            r#"{"error":{"message":"OpenAI failed with sk-private"}}"#,
+            Some("sk-private"),
+        )
+        .expect_err("OpenAI error chunk");
+        assert!(matches!(
+            error,
+            Error::Upstream(message) if message == "OpenAI failed with [redacted]"
+        ));
+    }
+
+    #[test]
+    fn redacts_api_keys_split_across_stream_chunks() {
+        let mut redactor = SecretRedactor::new(Some("sk-private"));
+        let output = format!(
+            "{}{}{}",
+            redactor.push("text sk-pri"),
+            redactor.push("vate answer"),
+            redactor.finish()
+        );
+        assert_eq!(output, "text [redacted] answer");
+        assert!(!output.contains("sk-private"));
+    }
+
+    #[tokio::test]
+    async fn cli_streams_stdout_and_reports_nonzero_exit() {
+        let (sender, mut receiver) = unbounded_channel();
+        let stdout = run_cli_command(
+            "sh",
+            &["-c", "printf 'streamed'; printf 'failure' >&2; exit 0"],
+            "prompt",
+            None,
+            |text| {
+                let _ = sender.send(text);
+            },
+            None,
+        )
+        .await
+        .expect("successful process");
+        assert_eq!(stdout, "streamed");
+        assert_eq!(receiver.recv().await.as_deref(), Some("streamed"));
+
+        let error = run_cli_command(
+            "sh",
+            &["-c", "printf 'failed' >&2; exit 7"],
+            "prompt",
+            None,
+            |_| {},
+            None,
+        )
+        .await
+        .expect_err("nonzero exit");
+        assert!(error.to_string().contains("failed"));
+    }
+}

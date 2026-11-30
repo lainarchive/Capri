@@ -1,0 +1,36 @@
+[package]
+name = "relay-workspace"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A local workspace for coding agents and custom model endpoints."
+
+[lib]
+name = "relay"
+
+[[bin]]
+name = "relay"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tokio-util = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+futures-util = "0.3"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+tower-http = { version = "0.6", features = ["fs", "limit"] }
+url = "2"
+rmcp = { version = "3.12", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client"] }
+sse-stream = "0.2.4"
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+
+[workspace]
+exclude = ["desktop"]
