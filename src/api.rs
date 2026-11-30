@@ -34,6 +34,8 @@ use crate::{
 };
 
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
+const READ_FILE_MAX_BYTES: usize = 256 * 1024;
+const READ_FILE_TRUNCATION: &str = "\n[truncated]";
 type ApprovalKey = (String, String);
 type ApprovalMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sender<bool>>>>;
 
@@ -949,6 +951,19 @@ fn truncate_output(value: &str, max_bytes: usize) -> String {
     value[..end].to_owned()
 }
 
+fn truncate_read_file(mut output: String) -> String {
+    if output.len() <= READ_FILE_MAX_BYTES {
+        return output;
+    }
+    let mut end = READ_FILE_MAX_BYTES - READ_FILE_TRUNCATION.len();
+    while !output.is_char_boundary(end) {
+        end -= 1;
+    }
+    output.truncate(end);
+    output.push_str(READ_FILE_TRUNCATION);
+    output
+}
+
 async fn canonical_project_path(project_dir: &str, input: &str) -> Result<(PathBuf, PathBuf)> {
     let path = Path::new(input);
     if path.is_absolute() {
@@ -980,9 +995,10 @@ async fn run_builtin(
                 if !resolved.starts_with(&root) {
                     return Err(Error::Invalid("Tool path escapes the project.".into()));
                 }
-                tokio::fs::read_to_string(resolved)
+                let content = tokio::fs::read_to_string(resolved)
                     .await
-                    .map_err(|_| Error::Invalid("Could not read file.".into()))
+                    .map_err(|_| Error::Invalid("Could not read file.".into()))?;
+                Ok(truncate_read_file(content))
             }
             BuiltinTool::ListDir => {
                 let path = args
@@ -1693,6 +1709,13 @@ mod tests {
             .expect("HTTP provider ignores project directory");
         validate_project_dir(ProviderKind::Cli, Some(directory.path().to_str().expect("path")))
             .expect("existing directory");
+    }
+
+    #[test]
+    fn read_file_output_is_limited_to_256_kb_with_marker() {
+        let output = truncate_read_file("a".repeat(READ_FILE_MAX_BYTES + 32));
+        assert_eq!(output.len(), READ_FILE_MAX_BYTES);
+        assert!(output.ends_with(READ_FILE_TRUNCATION));
     }
 
     #[tokio::test]
