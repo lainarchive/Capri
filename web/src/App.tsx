@@ -50,13 +50,15 @@ export function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.code === 'KeyN' && e.altKey && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        startNew();
+        return;
+      }
       if (!(e.ctrlKey || e.metaKey)) return;
       if (e.key === 'k') {
         e.preventDefault();
         search.current?.focus();
-      } else if (e.key === 'n') {
-        e.preventDefault();
-        startNew();
       } else if (e.key === ',') {
         e.preventDefault();
         setSettingsOpen(true);

@@ -38,7 +38,7 @@ export const Sidebar = forwardRef<HTMLInputElement, Props>(function Sidebar(prop
           <path d="M4 7h9a4 4 0 0 1 0 8H9m0 0 3-3m-3 3 3 3" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
         </svg>
         <span className="text-[14px] font-semibold tracking-tight">Relay</span>
-        <Button variant="quiet" size="icon" className="ml-auto" aria-label="New thread" title="New thread (Ctrl+N)" onClick={onNew}>
+        <Button variant="quiet" size="icon" className="ml-auto" aria-label="New thread" title="New thread (Alt+N)" onClick={onNew}>
           <Plus size={16} />
         </Button>
       </div>
