@@ -1,4 +1,5 @@
 import { Bot, MessagesSquare, Moon, Search, Settings, SquarePen, Sun } from 'lucide-react';
+import { isMac } from '@/lib/utils';
 import { Button } from './ui';
 
 export function Rail({ dark, onNew, onSearch, onSettings, onTheme }: {
@@ -11,7 +12,7 @@ export function Rail({ dark, onNew, onSearch, onSettings, onTheme }: {
   const item = 'h-9 w-9 rounded-[10px]';
   return (
     <nav className="flex w-12 shrink-0 flex-col items-center gap-1 pb-3 pt-1" aria-label="App">
-      <Button variant="quiet" size="icon" className={item} aria-label="New thread" title="New thread (Alt+N)" onClick={onNew}>
+      <Button variant="quiet" size="icon" className={item} aria-label="New thread" title={`New thread (${isMac ? '⌃⌥N' : 'Alt+N'})`} onClick={onNew}>
         <SquarePen size={17} />
       </Button>
       <Button variant="quiet" size="icon" className={item} aria-label="Search threads" title="Search (Ctrl K)" onClick={onSearch}>

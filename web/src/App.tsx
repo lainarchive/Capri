@@ -6,6 +6,7 @@ import { Rail } from '@/components/Rail';
 import { Sidebar } from '@/components/Sidebar';
 import { TitleBar } from '@/components/TitleBar';
 import { ThreadView, type Live } from '@/components/ThreadView';
+import { isMac } from '@/lib/utils';
 
 const stored = localStorage.getItem('relay.theme');
 document.documentElement.classList.toggle('dark', stored !== 'light');
@@ -62,7 +63,10 @@ export function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'n') {
+      const isNewThreadShortcut = isMac
+        ? e.code === 'KeyN' && e.ctrlKey && e.altKey && !e.metaKey
+        : e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'n';
+      if (isNewThreadShortcut) {
         e.preventDefault();
         startNew();
         return;

@@ -1,6 +1,6 @@
 import { PanelLeft, PanelRight, Plus, X } from 'lucide-react';
 import type { Provider, ThreadSummary } from '@/api';
-import { cn } from '@/lib/utils';
+import { cn, isMac } from '@/lib/utils';
 import { Button } from './ui';
 import { Monogram } from './Monogram';
 
@@ -53,7 +53,7 @@ export function TitleBar({ tabs, activeId, providers, onSelect, onClose, onNew, 
             </div>
           );
         })}
-        <Button variant="quiet" size="icon" aria-label="New thread" title="New thread (Alt+N)" onClick={onNew}>
+        <Button variant="quiet" size="icon" aria-label="New thread" title={`New thread (${isMac ? '⌃⌥N' : 'Alt+N'})`} onClick={onNew}>
           <Plus size={15} />
         </Button>
       </div>
