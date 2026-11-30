@@ -23,7 +23,7 @@ export function App() {
   const [query, setQuery] = useState('');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [tabs, setTabs] = useState<string[]>([]);
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(() => matchMedia('(min-width: 768px)').matches);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const abort = useRef<AbortController | null>(null);
   const search = useRef<HTMLInputElement>(null);
@@ -144,7 +144,9 @@ export function App() {
 
   const remove = async () => {
     if (!thread) return;
-    await api.removeThread(thread.id).catch((e) => setError(e.message));
+    const id = thread.id;
+    await api.removeThread(id).catch((e) => setError(e.message));
+    setTabs((ids) => ids.filter((t) => t !== id));
     setThread(null);
     loadThreads();
   };

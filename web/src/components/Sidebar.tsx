@@ -29,7 +29,7 @@ export const Sidebar = forwardRef<HTMLInputElement, Props>(function Sidebar(prop
   const agents = providers.filter((p) => p.kind !== 'cli' || p.available);
 
   return (
-    <aside className="flex h-full w-[256px] shrink-0 flex-col max-md:hidden">
+    <aside className="flex h-full w-[256px] shrink-0 flex-col">
       <div className="flex h-9 items-center gap-2 px-3">
         <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden className="text-accent">
           <path d="M4 7h9a4 4 0 0 1 0 8H9m0 0 3-3m-3 3 3 3" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
