@@ -13,6 +13,8 @@ pub enum Error {
     Busy(String),
     #[error("{0}")]
     Upstream(String),
+    #[error("{message}")]
+    ProviderStatus { status: u16, message: String },
     #[error("{0}")]
     Io(#[from] std::io::Error),
     #[error("The provider request failed.")]

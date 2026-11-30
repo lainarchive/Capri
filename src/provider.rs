@@ -346,7 +346,7 @@ pub async fn stream_agent_step(
             .text()
             .await
             .map_err(|error| request_error(&error, &host))?;
-        return Err(upstream_error(
+        return Err(provider_status_error(
             status.as_u16(),
             &body,
             provider.api_key.as_deref(),
@@ -679,11 +679,22 @@ pub(crate) fn redact_message(message: &str, api_key: Option<&str>) -> String {
 }
 
 fn upstream_error(status: u16, body: &str, api_key: Option<&str>) -> Error {
+    Error::Upstream(upstream_error_message(status, body, api_key))
+}
+
+fn provider_status_error(status: u16, body: &str, api_key: Option<&str>) -> Error {
+    Error::ProviderStatus {
+        status,
+        message: upstream_error_message(status, body, api_key),
+    }
+}
+
+fn upstream_error_message(status: u16, body: &str, api_key: Option<&str>) -> String {
     let sanitized = api_key
         .filter(|key| !key.is_empty())
         .map_or_else(|| body.to_owned(), |key| body.replace(key, "[redacted]"));
     let excerpt: String = sanitized.chars().take(300).collect();
-    Error::Upstream(format!("Provider returned HTTP {status}: {excerpt}"))
+    format!("Provider returned HTTP {status}: {excerpt}")
 }
 
 fn provider_host(base_url: &str) -> String {

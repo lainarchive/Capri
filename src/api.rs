@@ -159,6 +159,7 @@ impl IntoResponse for ApiError {
             Error::NotFound(message) => (StatusCode::NOT_FOUND, message),
             Error::Busy(message) => (StatusCode::CONFLICT, message),
             Error::Upstream(message) => (StatusCode::BAD_GATEWAY, message),
+            Error::ProviderStatus { message, .. } => (StatusCode::BAD_GATEWAY, message),
             Error::Http(_) => (StatusCode::BAD_GATEWAY, "Provider request failed.".into()),
             Error::Io(_) | Error::Json(_) => {
                 (StatusCode::BAD_GATEWAY, "Storage operation failed.".into())
@@ -1241,6 +1242,7 @@ async fn run_agent_attempt(
     model: &str,
     thread: &Thread,
     toolset: &AgentToolset,
+    attempt_notes: &mut Vec<String>,
     sender: &UnboundedSender<String>,
 ) -> std::result::Result<AgentOutcome, AgentFailure> {
     let mut conversation: Vec<Value> = thread
@@ -1251,19 +1253,50 @@ async fn run_agent_attempt(
         .collect();
     let mut content = String::new();
     let mut execution = AgentToolRunState::default();
+    let mut disable_tools = false;
 
     for step_index in 0..=25 {
-        let sender_for_delta = sender.clone();
-        let step = match provider::stream_agent_step(
+        let offered_tools: &[provider::ProviderTool] = if disable_tools {
+            &[]
+        } else {
+            &toolset.definitions
+        };
+        let mut step = provider::stream_agent_step(
             &state.client,
             provider,
             model,
             &conversation,
-            &toolset.definitions,
-            move |text| emit(&sender_for_delta, json!({"type":"delta","text":text})),
+            offered_tools,
+            {
+                let sender = sender.clone();
+                move |text| emit(&sender, json!({"type":"delta","text":text}))
+            },
         )
-        .await
+        .await;
+        if step_index == 0
+            && !disable_tools
+            && !toolset.definitions.is_empty()
+            && matches!(
+                &step,
+                Err(Error::ProviderStatus { status, .. }) if (400..=499).contains(status)
+            )
         {
+            attempt_notes.push("Provider rejected tool definitions; retried without tools.".into());
+            disable_tools = true;
+            step = provider::stream_agent_step(
+                &state.client,
+                provider,
+                model,
+                &conversation,
+                &[],
+                {
+                    let sender = sender.clone();
+                    move |text| emit(&sender, json!({"type":"delta","text":text}))
+                },
+            )
+            .await;
+        }
+        let step = match step {
             Ok(step) => step,
             Err(error) => {
                 return Err(AgentFailure {
@@ -1279,6 +1312,14 @@ async fn run_agent_attempt(
             return Ok(AgentOutcome {
                 content,
                 tools: execution.tools,
+            });
+        }
+        if disable_tools {
+            return Err(AgentFailure {
+                error: Error::Upstream("Provider returned tool calls after retrying without tools.".into()),
+                content,
+                tools: execution.tools,
+                tools_ran: execution.tools_ran,
             });
         }
         if step_index == 25 {
@@ -1500,6 +1541,7 @@ async fn run_route(
                             &entry.model,
                             &thread,
                             toolset,
+                            &mut notes,
                             &sender,
                         )
                         .await
@@ -1621,6 +1663,8 @@ fn emit(sender: &UnboundedSender<String>, event: Value) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
     use axum::{
         body::{Body, to_bytes},
         http::{Request, StatusCode},
@@ -1630,7 +1674,10 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::{provider::ProviderKind, store::Thread};
+    use crate::{
+        provider::ProviderKind,
+        store::{Provider, Thread},
+    };
 
     #[test]
     fn invalid_project_directory_rejects_cli_but_not_http_providers() {
@@ -2047,6 +2094,118 @@ mod tests {
         assert_eq!(assistant.tools[0].name, "list_dir");
         assert!(assistant.tools[0].ok);
         assert!(assistant.tools[0].output.contains("sample.txt"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn retries_first_tool_request_without_tools_after_a_client_error() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let project = directory.path().join("project");
+        tokio::fs::create_dir(&project).await.expect("project directory");
+        let store = Store::open(&directory.path().join("data"))
+            .await
+            .expect("store");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let retried_without_tools = Arc::new(AtomicBool::new(false));
+        let fake = Router::new().route(
+            "/v1/chat/completions",
+            {
+                let request_count = Arc::clone(&request_count);
+                let retried_without_tools = Arc::clone(&retried_without_tools);
+                post(move |Json(body): Json<Value>| {
+                    let request_count = Arc::clone(&request_count);
+                    let retried_without_tools = Arc::clone(&retried_without_tools);
+                    async move {
+                        let first = request_count.fetch_add(1, Ordering::SeqCst) == 0;
+                        let has_tools = body["tools"].as_array().is_some_and(|tools| !tools.is_empty());
+                        if first && has_tools {
+                            return Response::builder()
+                                .status(StatusCode::BAD_REQUEST)
+                                .body(Body::from(r#"{"error":{"message":"tools unsupported"}}"#))
+                                .expect("fake error response");
+                        }
+                        retried_without_tools.store(body.get("tools").is_none(), Ordering::SeqCst);
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"Retried response.\"}}]}\n\ndata: [DONE]\n\n",
+                            ))
+                            .expect("fake response")
+                    }
+                })
+            },
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, fake).await.expect("fake server");
+        });
+        let mut thread = Thread::new(
+            String::new(),
+            Some(project.to_string_lossy().into_owned()),
+            vec![RouteEntry {
+                provider_id: "mock".into(),
+                model: "m".into(),
+            }],
+        );
+        thread.id = "thread".into();
+        thread.messages.push(StoredMessage {
+            id: "user".into(),
+            role: "user".into(),
+            content: "Say hello".into(),
+            provider_id: None,
+            provider_name: None,
+            model: None,
+            duration_ms: None,
+            notes: Vec::new(),
+            tools: Vec::new(),
+            created_at: now_ms(),
+        });
+        {
+            let mut stored = store.state.lock().await;
+            stored.providers.push(Provider {
+                id: "mock".into(),
+                kind: ProviderKind::Openai,
+                name: "Mock".into(),
+                base_url: Some(format!("http://{address}/v1")),
+                api_key: None,
+                models: vec!["m".into()],
+                cli: None,
+            });
+            stored.threads.push(thread.clone());
+            store.save(&stored).await.expect("save fixture");
+        }
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        run_route(
+            AppState {
+                store: store.clone(),
+                client: reqwest::Client::new(),
+                running: Arc::new(Mutex::new(HashSet::new())),
+                approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            },
+            thread,
+            vec![RouteEntry {
+                provider_id: "mock".into(),
+                model: "m".into(),
+            }],
+            sender,
+        )
+        .await;
+
+        assert_eq!(request_count.load(Ordering::SeqCst), 2);
+        assert!(retried_without_tools.load(Ordering::SeqCst));
+        let stored = store.state.lock().await;
+        let assistant = stored.threads[0].messages.last().expect("assistant message");
+        assert_eq!(assistant.content, "Retried response.");
+        assert!(
+            assistant
+                .notes
+                .iter()
+                .any(|note| note == "Provider rejected tool definitions; retried without tools.")
+        );
         server.abort();
     }
 
