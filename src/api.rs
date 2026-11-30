@@ -1214,6 +1214,7 @@ async fn run_agent_attempt(
     let mut conversation: Vec<Value> = thread
         .messages
         .iter()
+        .filter(|message| !message.content.trim().is_empty())
         .map(|message| json!({"role":message.role,"content":message.content}))
         .collect();
     let mut content = String::new();
@@ -1871,6 +1872,19 @@ mod tests {
         let fake = Router::new().route(
             "/v1/chat/completions",
             post(|Json(body): Json<Value>| async move {
+                let has_blank_message = body["messages"].as_array().is_some_and(|messages| {
+                    messages.iter().any(|message| {
+                        message["content"]
+                            .as_str()
+                            .is_some_and(|content| content.trim().is_empty())
+                    })
+                });
+                if has_blank_message {
+                    return Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .body(Body::empty())
+                        .expect("fake response");
+                }
                 let has_tool_result = body["messages"]
                     .as_array()
                     .is_some_and(|messages| messages.iter().any(|message| message["role"] == "tool"));
@@ -1898,6 +1912,18 @@ mod tests {
             }],
         );
         thread.id = "thread".into();
+        thread.messages.push(StoredMessage {
+            id: "blank".into(),
+            role: "assistant".into(),
+            content: " \n\t".into(),
+            provider_id: None,
+            provider_name: None,
+            model: None,
+            duration_ms: None,
+            notes: Vec::new(),
+            tools: Vec::new(),
+            created_at: now_ms(),
+        });
         thread.messages.push(StoredMessage {
             id: "user".into(),
             role: "user".into(),
