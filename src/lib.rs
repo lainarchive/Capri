@@ -9,6 +9,8 @@ pub enum Error {
     #[error("Not found: {0}")]
     NotFound(String),
     #[error("{0}")]
+    Busy(String),
+    #[error("{0}")]
     Upstream(String),
     #[error("{0}")]
     Io(#[from] std::io::Error),

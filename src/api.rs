@@ -1,4 +1,10 @@
-use std::{convert::Infallible, path::Path, time::{Duration, Instant}};
+use std::{
+    collections::HashSet,
+    convert::Infallible,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use axum::{
     Json, Router,
@@ -27,6 +33,25 @@ const BODY_LIMIT: usize = 2 * 1024 * 1024;
 struct AppState {
     store: Store,
     client: reqwest::Client,
+    running: Arc<Mutex<HashSet<String>>>,
+}
+
+struct RunningGuard {
+    running: Arc<Mutex<HashSet<String>>>,
+    thread_id: String,
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        lock_running(&self.running).remove(&self.thread_id);
+    }
+}
+
+fn lock_running(running: &Mutex<HashSet<String>>) -> std::sync::MutexGuard<'_, HashSet<String>> {
+    match running.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
 }
 
 pub fn router(store: Store, allowed_hosts: Vec<String>) -> Result<Router> {
@@ -35,7 +60,11 @@ pub fn router(store: Store, allowed_hosts: Vec<String>) -> Result<Router> {
         .read_timeout(Duration::from_secs(120))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let state = AppState { store, client };
+    let state = AppState {
+        store,
+        client,
+        running: Arc::new(Mutex::new(HashSet::new())),
+    };
     let allowed_hosts = allowed_hosts
         .into_iter()
         .map(|host| {
@@ -108,6 +137,7 @@ impl IntoResponse for ApiError {
         let (status, message) = match self.0 {
             Error::Invalid(message) => (StatusCode::BAD_REQUEST, message),
             Error::NotFound(message) => (StatusCode::NOT_FOUND, message),
+            Error::Busy(message) => (StatusCode::CONFLICT, message),
             Error::Upstream(message) => (StatusCode::BAD_GATEWAY, message),
             Error::Http(_) => (StatusCode::BAD_GATEWAY, "Provider request failed.".into()),
             Error::Io(_) | Error::Json(_) => {
@@ -421,6 +451,16 @@ async fn post_message(
     if input.content.trim().is_empty() {
         return Err(Error::Invalid("Message content is required.".into()).into());
     }
+    let running_guard = {
+        let mut running = lock_running(&state.running);
+        if !running.insert(id.clone()) {
+            return Err(Error::Busy("This thread is already running.".into()).into());
+        }
+        RunningGuard {
+            running: Arc::clone(&state.running),
+            thread_id: id.clone(),
+        }
+    };
     let (thread, route) = {
         let mut stored = state.store.state.lock().await;
         let thread = stored
@@ -456,7 +496,11 @@ async fn post_message(
     if let Some(message) = user_message {
         emit(&sender, json!({ "type": "user", "message": message }));
     }
-    tokio::spawn(run_route(state.clone(), thread, route, sender.clone()));
+    let task_sender = sender.clone();
+    tokio::spawn(async move {
+        let _running_guard = running_guard;
+        run_route(state, thread, route, task_sender).await;
+    });
     let stream = UnboundedReceiverStream::new(receiver)
         .map(|event| Ok::<Bytes, Infallible>(Bytes::from(event)));
     let mut response = Response::new(Body::from_stream(stream));
@@ -691,6 +735,57 @@ mod tests {
             .expect("HTTP provider ignores project directory");
         validate_project_dir(ProviderKind::Cli, Some(directory.path().to_str().expect("path")))
             .expect("existing directory");
+    }
+
+    #[test]
+    fn running_guard_releases_thread_reservation() {
+        let running = Arc::new(Mutex::new(HashSet::from(["thread".to_owned()])));
+        drop(RunningGuard {
+            running: Arc::clone(&running),
+            thread_id: "thread".into(),
+        });
+        assert!(!lock_running(&running).contains("thread"));
+    }
+
+    #[tokio::test]
+    async fn busy_thread_conflicts_without_saving_the_user_message() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let mut thread = Thread::new("Thread".into(), None, Vec::new());
+        thread.id = "thread".into();
+        {
+            let mut stored = store.state.lock().await;
+            stored.threads.push(thread);
+            store.save(&stored).await.expect("save thread");
+        }
+        let running = Arc::new(Mutex::new(HashSet::from(["thread".to_owned()])));
+        let app = Router::new()
+            .route("/api/threads/{id}/messages", post(post_message))
+            .with_state(AppState {
+                store: store.clone(),
+                client: reqwest::Client::new(),
+                running,
+            });
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/threads/thread/messages")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"content":"hello"}"#))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        let error: Value = serde_json::from_slice(&body).expect("error JSON");
+        assert_eq!(error["error"], "This thread is already running.");
+        let stored = store.state.lock().await;
+        assert_eq!(stored.threads[0].messages.len(), 0);
     }
 
     #[tokio::test]
