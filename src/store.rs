@@ -1,10 +1,12 @@
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::{fs, sync::Mutex};
 use uuid::Uuid;
 
@@ -16,6 +18,33 @@ use crate::provider::ProviderKind;
 pub struct State {
     pub providers: Vec<Provider>,
     pub threads: Vec<Thread>,
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServer>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct McpServer {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub transport: McpTransport,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum McpTransport {
+    Stdio {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+    },
+    Http {
+        url: String,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -50,7 +79,18 @@ pub struct ChatMessage {
     pub duration_ms: Option<u64>,
     #[serde(default)]
     pub notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ToolRun>,
     pub created_at: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ToolRun {
+    pub id: String,
+    pub name: String,
+    pub args: Value,
+    pub ok: bool,
+    pub output: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -58,6 +98,8 @@ pub struct Thread {
     pub id: String,
     pub title: String,
     pub project_dir: Option<String>,
+    #[serde(default)]
+    pub auto_approve: bool,
     pub route: Vec<RouteEntry>,
     pub messages: Vec<ChatMessage>,
     pub created_at: u64,
@@ -71,6 +113,7 @@ impl Thread {
             id: Uuid::new_v4().to_string(),
             title,
             project_dir,
+            auto_approve: false,
             route,
             messages: Vec::new(),
             created_at: now,
