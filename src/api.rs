@@ -471,6 +471,16 @@ async fn post_message(
     Ok(response)
 }
 
+fn validate_project_dir(kind: ProviderKind, project_dir: Option<&str>) -> Result<()> {
+    if kind == ProviderKind::Cli
+        && let Some(dir) = project_dir
+        && !Path::new(dir).is_dir()
+    {
+        return Err(Error::Invalid(format!("Project folder {dir} not found.")));
+    }
+    Ok(())
+}
+
 async fn run_route(
     state: AppState,
     thread: Thread,
@@ -533,6 +543,24 @@ async fn run_route(
             emit(&sender, json!({ "type": "error", "error": error }));
             return;
         };
+        if let Err(error) = validate_project_dir(candidate.kind, thread.project_dir.as_deref()) {
+            let error = error.to_string();
+            notes.push(format!("{}: {error}", candidate.name));
+            if index + 1 < route.len() {
+                emit(
+                    &sender,
+                    json!({
+                        "type": "fallback",
+                        "provider_name": candidate.name,
+                        "model": entry.model,
+                        "error": error,
+                    }),
+                );
+                continue;
+            }
+            emit(&sender, json!({ "type": "error", "error": error }));
+            return;
+        }
         if candidate.kind == ProviderKind::Cli && !available {
             let error = "CLI provider is not available on PATH.".to_owned();
             notes.push(format!("{}: {error}", candidate.name));
@@ -648,6 +676,22 @@ mod tests {
 
     use super::*;
     use crate::{provider::ProviderKind, store::Thread};
+
+    #[test]
+    fn invalid_project_directory_rejects_cli_but_not_http_providers() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let missing = directory.path().join("missing");
+        let missing = missing.to_string_lossy();
+
+        assert!(matches!(
+            validate_project_dir(ProviderKind::Cli, Some(&missing)),
+            Err(Error::Invalid(message)) if message == format!("Project folder {missing} not found.")
+        ));
+        validate_project_dir(ProviderKind::Openai, Some(&missing))
+            .expect("HTTP provider ignores project directory");
+        validate_project_dir(ProviderKind::Cli, Some(directory.path().to_str().expect("path")))
+            .expect("existing directory");
+    }
 
     #[tokio::test]
     async fn host_guard_rejects_external_hosts_and_allows_loopback_and_configured_hosts() {
