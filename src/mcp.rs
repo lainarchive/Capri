@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
@@ -145,6 +145,23 @@ pub fn tool_alias(server_id: &str, tool_name: &str) -> String {
         .filter(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
         .take(64)
         .collect()
+}
+
+pub fn unique_tool_alias(server_id: &str, tool_name: &str, used: &HashSet<String>) -> String {
+    let base = tool_alias(server_id, tool_name);
+    if !used.contains(&base) {
+        return base;
+    }
+    let mut suffix_index = 2_usize;
+    loop {
+        let suffix = format!("_{suffix_index}");
+        let prefix = base.chars().take(64 - suffix.len()).collect::<String>();
+        let alias = format!("{prefix}{suffix}");
+        if !used.contains(&alias) {
+            return alias;
+        }
+        suffix_index += 1;
+    }
 }
 
 pub async fn connect(server: &McpServer) -> Result<Connection> {
@@ -495,6 +512,21 @@ mod tests {
             "mcp__workspace__readfile"
         );
         assert!(tool_alias(&"x".repeat(100), &"y".repeat(100)).len() <= 64);
+    }
+
+    #[test]
+    fn colliding_tool_aliases_get_unique_short_suffixes() {
+        let server = "server";
+        let first_tool = "x".repeat(100);
+        let second_tool = format!("{first_tool}y");
+        let first = tool_alias(server, &first_tool);
+        let used = HashSet::from([first.clone()]);
+        let second = unique_tool_alias(server, &second_tool, &used);
+
+        assert_eq!(first.len(), 64);
+        assert_eq!(second.len(), 64);
+        assert!(second.ends_with("_2"));
+        assert_ne!(first, second);
     }
 
     #[test]

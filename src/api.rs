@@ -826,6 +826,7 @@ async fn agent_toolset(
         connections: HashMap::new(),
         servers: HashMap::new(),
     };
+    let mut aliases = HashSet::new();
     if project_dir.is_some() {
         for (target, definition) in builtin_definitions() {
             toolset
@@ -861,10 +862,8 @@ async fn agent_toolset(
         };
         for tool in remote_tools {
             let name = tool.name.to_string();
-            let alias = mcp::tool_alias(&server.id, &name);
-            if toolset.targets.contains_key(&alias) {
-                continue;
-            }
+            let alias = mcp::unique_tool_alias(&server.id, &name, &aliases);
+            aliases.insert(alias.clone());
             let schema = Value::Object(tool.input_schema.as_ref().clone());
             toolset.targets.insert(
                 alias.clone(),
