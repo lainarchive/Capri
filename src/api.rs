@@ -1,4 +1,4 @@
-use std::{convert::Infallible, path::Path, time::Instant};
+use std::{convert::Infallible, path::Path, time::{Duration, Instant}};
 
 use axum::{
     Json, Router,
@@ -32,6 +32,7 @@ struct AppState {
 pub fn router(store: Store, allowed_hosts: Vec<String>) -> Result<Router> {
     let client = reqwest::Client::builder()
         .connect_timeout(provider::CONNECT_TIMEOUT)
+        .read_timeout(Duration::from_secs(120))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let state = AppState { store, client };
