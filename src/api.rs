@@ -771,6 +771,12 @@ struct AgentOutcome {
     tools: Vec<ToolRun>,
 }
 
+#[derive(Default)]
+struct AgentToolRunState {
+    tools: Vec<ToolRun>,
+    tools_ran: bool,
+}
+
 struct AgentFailure {
     error: Error,
     content: String,
@@ -918,6 +924,19 @@ async fn thread_auto_approve(state: &AppState, thread_id: &str) -> bool {
         .find(|thread| thread.id == thread_id)
         .is_some_and(|thread| thread.auto_approve)
 }
+
+fn redact_tool_args(args: &Value, api_key: Option<&str>) -> Value {
+    let serialized = match serde_json::to_string(args) {
+        Ok(serialized) => serialized,
+        Err(_) => args.to_string(),
+    };
+    let redacted = provider::redact_message(&serialized, api_key);
+    match serde_json::from_str(&redacted) {
+        Ok(args) => args,
+        Err(_) => Value::String(redacted),
+    }
+}
+
 fn truncate_output(value: &str, max_bytes: usize) -> String {
     if value.len() <= max_bytes {
         return value.to_owned();
@@ -1111,14 +1130,15 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
 async fn execute_agent_tool(
     state: &AppState,
     thread: &Thread,
+    provider: &Provider,
     call: &provider::ToolCall,
     toolset: &AgentToolset,
     sender: &UnboundedSender<String>,
-    tools: &mut Vec<ToolRun>,
-    tools_ran: &mut bool,
+    execution: &mut AgentToolRunState,
 ) -> (bool, String) {
     let auto_approve = thread_auto_approve(state, &thread.id).await;
     let target = toolset.targets.get(&call.name);
+    let safe_args = redact_tool_args(&call.arguments, provider.api_key.as_deref());
     let requires_approval = match target {
         Some(ToolTarget::Builtin(BuiltinTool::ReadFile | BuiltinTool::ListDir)) => false,
         Some(_) => true,
@@ -1131,7 +1151,7 @@ async fn execute_agent_tool(
             &thread.id,
             &call.id,
             &call.name,
-            &call.arguments,
+            &safe_args,
             sender,
         )
         .await
@@ -1141,10 +1161,10 @@ async fn execute_agent_tool(
             sender,
             json!({"type":"tool_result","id":call.id,"ok":false,"output":output}),
         );
-        tools.push(ToolRun {
+        execution.tools.push(ToolRun {
             id: call.id.clone(),
             name: call.name.clone(),
-            args: call.arguments.clone(),
+            args: safe_args,
             ok: false,
             output: output.clone(),
         });
@@ -1153,12 +1173,12 @@ async fn execute_agent_tool(
 
     emit(
         sender,
-        json!({"type":"tool","id":call.id,"name":call.name,"args":call.arguments}),
+        json!({"type":"tool","id":call.id,"name":call.name,"args":safe_args}),
     );
     let result = match target {
         Some(ToolTarget::Builtin(tool)) => {
             if let Some(project_dir) = thread.project_dir.as_deref() {
-                *tools_ran = true;
+                execution.tools_ran = true;
                 run_builtin(*tool, &call.arguments, project_dir).await
             } else {
                 mcp::ToolResult {
@@ -1171,7 +1191,7 @@ async fn execute_agent_tool(
             server_id,
             tool_name,
         }) => {
-            *tools_ran = true;
+            execution.tools_ran = true;
             match (
                 toolset.connections.get(server_id),
                 toolset.servers.get(server_id),
@@ -1205,10 +1225,10 @@ async fn execute_agent_tool(
         sender,
         json!({"type":"tool_result","id":call.id,"ok":result.ok,"output":visible_output}),
     );
-    tools.push(ToolRun {
+    execution.tools.push(ToolRun {
         id: call.id.clone(),
         name: call.name.clone(),
-        args: call.arguments.clone(),
+        args: safe_args,
         ok: result.ok,
         output: visible_output,
     });
@@ -1230,8 +1250,7 @@ async fn run_agent_attempt(
         .map(|message| json!({"role":message.role,"content":message.content}))
         .collect();
     let mut content = String::new();
-    let mut tools = Vec::new();
-    let mut tools_ran = false;
+    let mut execution = AgentToolRunState::default();
 
     for step_index in 0..=25 {
         let sender_for_delta = sender.clone();
@@ -1250,21 +1269,24 @@ async fn run_agent_attempt(
                 return Err(AgentFailure {
                     error,
                     content,
-                    tools,
-                    tools_ran,
+                    tools: execution.tools,
+                    tools_ran: execution.tools_ran,
                 });
             }
         };
         content.push_str(&step.text);
         if step.tool_calls.is_empty() {
-            return Ok(AgentOutcome { content, tools });
+            return Ok(AgentOutcome {
+                content,
+                tools: execution.tools,
+            });
         }
         if step_index == 25 {
             return Err(AgentFailure {
                 error: Error::Upstream("Stopped after 25 tool steps.".into()),
                 content,
-                tools,
-                tools_ran,
+                tools: execution.tools,
+                tools_ran: execution.tools_ran,
             });
         }
         match provider.kind {
@@ -1297,11 +1319,11 @@ async fn run_agent_attempt(
             let (ok, output) = execute_agent_tool(
                 state,
                 thread,
+                provider,
                 &call,
                 toolset,
                 sender,
-                &mut tools,
-                &mut tools_ran,
+                &mut execution,
             )
             .await;
             match provider.kind {
@@ -1326,8 +1348,8 @@ async fn run_agent_attempt(
     Err(AgentFailure {
         error: Error::Upstream("Stopped after 25 tool steps.".into()),
         content,
-        tools,
-        tools_ran,
+        tools: execution.tools,
+        tools_ran: execution.tools_ran,
     })
 }
 
@@ -1645,6 +1667,20 @@ mod tests {
         stored.threads[0].auto_approve = true;
         drop(stored);
         assert!(thread_auto_approve(&state, "thread").await);
+    }
+
+    #[test]
+    fn tool_arguments_redact_api_keys_and_fall_back_to_a_string() {
+        assert_eq!(
+            redact_tool_args(&json!({"content":"secret value"}), Some("secret")),
+            json!({"content":"[redacted] value"})
+        );
+        assert!(
+            redact_tool_args(&json!({"a":1,"b":2}), Some(","))
+                .as_str()
+                .expect("string fallback")
+                .contains("[redacted]")
+        );
     }
 
     #[tokio::test]

@@ -671,7 +671,7 @@ impl ToolCallAssembler {
     }
 }
 
-fn redact_message(message: &str, api_key: Option<&str>) -> String {
+pub(crate) fn redact_message(message: &str, api_key: Option<&str>) -> String {
     let mut redactor = SecretRedactor::new(api_key);
     let mut redacted = redactor.push(message);
     redacted.push_str(&redactor.finish());
