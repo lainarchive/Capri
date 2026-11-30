@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, send, type Provider, type Step, type Thread, type ThreadSummary } from '@/api';
+import { api, send, type McpServer, type Provider, type Step, type Thread, type ThreadSummary } from '@/api';
 import { Settings } from '@/components/Settings';
 import { Inspector } from '@/components/Inspector';
 import { Rail } from '@/components/Rail';
@@ -13,6 +13,7 @@ document.documentElement.classList.toggle('dark', stored !== 'light');
 export function App() {
   const [dark, setDarkState] = useState(stored !== 'light');
   const [providers, setProviders] = useState<Provider[]>([]);
+  const [mcpServers, setMcpServers] = useState<McpServer[]>([]);
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [thread, setThread] = useState<Thread | null>(null);
   const [route, setRoute] = useState<Step[]>([]);
@@ -35,12 +36,17 @@ export function App() {
   };
 
   const loadProviders = useCallback(() => api.providers().then(setProviders).catch((e) => setError(e.message)), []);
+  const loadMcpServers = useCallback(() => api.mcpServers().then(setMcpServers).catch((e) => setError(e.message)), []);
+  const loadSettings = useCallback(() => {
+    loadProviders();
+    loadMcpServers();
+  }, [loadMcpServers, loadProviders]);
   const loadThreads = useCallback(() => api.threads().then(setThreads).catch((e) => setError(e.message)), []);
 
   useEffect(() => {
-    loadProviders();
+    loadSettings();
     loadThreads();
-  }, [loadProviders, loadThreads]);
+  }, [loadSettings, loadThreads]);
 
   useEffect(() => {
     if (thread || route.length) return;
@@ -240,6 +246,7 @@ export function App() {
             <ThreadView
               thread={thread}
               providers={providers}
+              mcpServers={mcpServers}
               route={route}
               folder={folder}
               live={live}
@@ -260,7 +267,7 @@ export function App() {
         open={settingsOpen}
         onOpenChange={setSettingsOpen}
         providers={providers}
-        onChanged={loadProviders}
+        onChanged={loadSettings}
         dark={dark}
         onDark={setDark}
       />

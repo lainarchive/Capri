@@ -2,7 +2,7 @@ import { Check, RefreshCw, Trash2 } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import { api, type Kind, type McpServer, type McpTransportInput, type Provider } from '@/api';
 import { cn } from '@/lib/utils';
-import { Button, Dialog, Field, Input } from './ui';
+import { Button, Dialog, Field, Input, Switch } from './ui';
 import { Monogram } from './Monogram';
 
 type Tab = 'endpoints' | 'agents' | 'mcp' | 'appearance';
@@ -41,7 +41,7 @@ export function Settings({ open, onOpenChange, providers, onChanged, dark, onDar
         <div className="min-w-0 flex-1 overflow-y-auto p-5">
           {tab === 'endpoints' && <Endpoints providers={providers.filter((p) => p.kind !== 'cli')} onChanged={onChanged} />}
           {tab === 'agents' && <Agents providers={providers.filter((p) => p.kind === 'cli')} />}
-          {tab === 'mcp' && <McpServers />}
+          {tab === 'mcp' && <McpServers onChanged={onChanged} />}
           {tab === 'appearance' && (
             <section>
               <h2 className="text-[14px] font-semibold">Theme</h2>
@@ -193,7 +193,7 @@ function Endpoints({ providers, onChanged }: { providers: Provider[]; onChanged:
   );
 }
 
-function McpServers() {
+function McpServers({ onChanged }: { onChanged: () => void }) {
   const [servers, setServers] = useState<McpServer[]>([]);
   const [name, setName] = useState('');
   const [transportType, setTransportType] = useState<'stdio' | 'http'>('stdio');
@@ -243,6 +243,7 @@ function McpServers() {
       setUrl('');
       setHeaders('');
       await refresh();
+      onChanged();
       setStatus({ ok: true, text: 'MCP server added.' });
     });
   };
@@ -251,7 +252,10 @@ function McpServers() {
     run(async () => {
       try {
         const tools = await api.mcpTools(server.id);
-        setChecks((current) => ({ ...current, [server.id]: `${tools.length} tools available.` }));
+        setChecks((current) => ({
+          ...current,
+          [server.id]: `${tools.length} ${tools.length === 1 ? 'tool' : 'tools'} available.`,
+        }));
       } catch (e) {
         setChecks((current) => ({
           ...current,
@@ -271,18 +275,16 @@ function McpServers() {
             const keys = server.transport.type === 'stdio' ? server.transport.env_keys : server.transport.header_keys;
             return (
               <li key={server.id} className="flex items-start gap-3 px-3 py-2.5">
-                <input
-                  type="checkbox"
-                  role="switch"
+                <Switch
                   checked={server.enabled}
-                  aria-label={`Enable ${server.name}`}
-                  onChange={() =>
+                  label={`Enable ${server.name}`}
+                  onChange={(enabled) =>
                     run(async () => {
-                      const updated = await api.updateMcpServer(server.id, { enabled: !server.enabled });
+                      const updated = await api.updateMcpServer(server.id, { enabled });
                       setServers((current) => current.map((item) => (item.id === server.id ? updated : item)));
+                      onChanged();
                     })
                   }
-                  className="mt-1 accent-[var(--accent)]"
                 />
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-[13px] font-medium">{server.name}</div>
@@ -307,6 +309,7 @@ function McpServers() {
                   onClick={() => run(async () => {
                     await api.removeMcpServer(server.id);
                     await refresh();
+                    onChanged();
                   })}
                 >
                   <Trash2 size={13} />

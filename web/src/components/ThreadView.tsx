@@ -2,9 +2,9 @@ import { ArrowUp, Check, Copy, CornerDownRight, FileText, FolderOpen, Square, Te
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import type { Message, Provider, Step, Thread, ToolRun } from '@/api';
+import type { McpServer, Message, Provider, Step, Thread, ToolRun } from '@/api';
 import { seconds } from '@/lib/format';
-import { Button } from './ui';
+import { Button, Switch } from './ui';
 import { Monogram } from './Monogram';
 import { RoutePicker } from './RoutePicker';
 
@@ -20,6 +20,7 @@ export interface Live {
 interface Props {
   thread: Thread | null;
   providers: Provider[];
+  mcpServers: McpServer[];
   route: Step[];
   folder: string;
   live: Live | null;
@@ -34,7 +35,22 @@ interface Props {
 }
 
 export function ThreadView(props: Props) {
-  const { thread, providers, route, folder, live, error, onRoute, onFolder, onSend, onStop, onDelete, onApproval, onAutoApprove } = props;
+  const {
+    thread,
+    providers,
+    mcpServers,
+    route,
+    folder,
+    live,
+    error,
+    onRoute,
+    onFolder,
+    onSend,
+    onStop,
+    onDelete,
+    onApproval,
+    onAutoApprove,
+  } = props;
   const [draft, setDraft] = useState('');
   const scroller = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
@@ -88,9 +104,9 @@ export function ThreadView(props: Props) {
         <div className="mx-auto w-full max-w-[740px] px-6 pb-8 pt-2">
           {empty && <Intro providers={providers} />}
           {messages.map((m) => (
-            <Bubble key={m.id} message={m} providers={providers} />
+            <Bubble key={m.id} message={m} providers={providers} mcpServers={mcpServers} />
           ))}
-          {live && <LiveReply live={live} onApproval={onApproval} />}
+          {live && <LiveReply live={live} mcpServers={mcpServers} onApproval={onApproval} />}
           {error && (
             <p role="alert" className="mt-4 rounded-md border border-line bg-surface px-3 py-2 text-[13px] text-danger">
               {error}
@@ -114,17 +130,14 @@ export function ThreadView(props: Props) {
           <div className="flex items-center gap-2 px-2 pb-2">
             <RoutePicker providers={providers} route={route} onChange={onRoute} />
             {thread && (
-              <label className="flex items-center gap-1.5 text-[11px] text-muted">
-                <input
-                  type="checkbox"
-                  role="switch"
+              <div className="flex items-center gap-1.5 text-[11px] text-muted">
+                <Switch
                   checked={thread.auto_approve}
-                  onChange={(e) => onAutoApprove(e.target.checked)}
-                  aria-label="Auto-approve tools"
-                  className="accent-[var(--accent)]"
+                  onChange={onAutoApprove}
+                  label="Auto-approve tools"
                 />
                 Auto-approve
-              </label>
+              </div>
             )}
             <span className="ml-auto hidden text-2xs text-muted xl:inline">Shift+Enter for a new line</span>
             {live ? (
@@ -166,7 +179,7 @@ function Intro({ providers }: { providers: Provider[] }) {
   );
 }
 
-function Bubble({ message, providers }: { message: Message; providers: Provider[] }) {
+function Bubble({ message, providers, mcpServers }: { message: Message; providers: Provider[]; mcpServers: McpServer[] }) {
   if (message.role === 'user') {
     return (
       <div className="mb-6 flex justify-end">
@@ -188,7 +201,7 @@ function Bubble({ message, providers }: { message: Message; providers: Provider[
       {message.notes.map((n, i) => (
         <Note key={i} text={n} />
       ))}
-      {message.tools && <ToolRows tools={message.tools} />}
+      {message.tools && <ToolRows tools={message.tools} mcpServers={mcpServers} />}
       <div className="prose-relay">
         <ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown>
       </div>
@@ -199,9 +212,11 @@ function Bubble({ message, providers }: { message: Message; providers: Provider[
 
 function LiveReply({
   live,
+  mcpServers,
   onApproval,
 }: {
   live: Live;
+  mcpServers: McpServer[];
   onApproval: (callId: string, allow: boolean) => void;
 }) {
   return (
@@ -215,37 +230,57 @@ function LiveReply({
         <Note key={i} text={n} />
       ))}
       {live.approvals.map((approval) => (
-        <div key={approval.id} className="my-2 flex flex-wrap items-center gap-2 rounded-md border border-accent/30 bg-raised px-3 py-2 text-[12.5px]">
-          <span className="min-w-0 flex-1">Allow <span className="font-medium">{toolLabel(approval.name, approval.args)}</span>?</span>
-          <Button size="sm" variant="primary" onClick={() => onApproval(approval.id, true)}>Allow</Button>
-          <Button size="sm" variant="outline" onClick={() => onApproval(approval.id, false)}>Deny</Button>
+        <div key={approval.id} className="my-2 rounded-md border border-accent/30 bg-raised px-3 py-2 text-[12.5px]">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="min-w-0 flex-1 font-medium">{toolLabel(approval.name, approval.args, 'approval', mcpServers)}?</span>
+            <Button size="sm" variant="primary" onClick={() => onApproval(approval.id, true)}>Allow</Button>
+            <Button size="sm" variant="outline" onClick={() => onApproval(approval.id, false)}>Deny</Button>
+          </div>
+          <ApprovalDetails name={approval.name} args={approval.args} />
         </div>
       ))}
-      {live.tools.length > 0 && <ToolRows tools={live.tools} />}
+      {live.tools.length > 0 && <ToolRows tools={live.tools} mcpServers={mcpServers} />}
       <div className="prose-relay caret whitespace-pre-wrap">{live.text}</div>
     </article>
   );
 }
 
-function ToolRows({ tools }: { tools: (ToolRun & { pending?: boolean })[] }) {
+function ToolRows({ tools, mcpServers }: { tools: (ToolRun & { pending?: boolean })[]; mcpServers: McpServer[] }) {
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   return (
     <div className="my-2 grid gap-1">
-      {tools.map((tool) => (
-        <details key={tool.id} className="rounded-md border border-line bg-raised/60 px-2.5 py-1.5 text-[12px]">
-          <summary className="flex cursor-pointer list-none items-center gap-2">
-            <ToolIcon name={tool.name} />
-            <span className="min-w-0 flex-1 truncate">{toolLabel(tool.name, tool.args)}</span>
-            <span
-              aria-label={tool.pending ? 'Running' : tool.ok ? 'Succeeded' : 'Failed'}
-              className={`h-1.5 w-1.5 shrink-0 rounded-full ${tool.pending ? 'animate-pulse bg-muted' : tool.ok ? 'bg-ok' : 'bg-danger'}`}
-            />
-          </summary>
-          <div className="mt-2 grid gap-2 border-t border-line pt-2">
-            <pre className="overflow-x-auto whitespace-pre-wrap font-mono text-2xs text-muted">{JSON.stringify(tool.args, null, 2)}</pre>
-            {tool.output && <pre className="max-h-48 overflow-auto whitespace-pre-wrap font-mono text-2xs text-fg">{tool.output}</pre>}
+      {tools.map((tool) => {
+        const isExpanded = expanded.has(tool.id);
+        const state: ToolLabelState = tool.pending ? 'pending' : tool.ok ? 'done' : tool.output === 'The user declined this tool call.' ? 'declined' : 'failed';
+        return (
+          <div key={tool.id} className="rounded-md border border-line bg-raised/60 px-2.5 py-1.5 text-[12px]">
+            <button
+              type="button"
+              aria-expanded={isExpanded}
+              onClick={() => setExpanded((current) => {
+                const next = new Set(current);
+                if (next.has(tool.id)) next.delete(tool.id);
+                else next.add(tool.id);
+                return next;
+              })}
+              className="flex w-full items-center gap-2 text-left"
+            >
+              <ToolIcon name={tool.name} />
+              <span className="min-w-0 flex-1 truncate">{toolLabel(tool.name, tool.args, state, mcpServers)}</span>
+              <span
+                aria-label={tool.pending ? 'Running' : tool.ok ? 'Succeeded' : 'Failed'}
+                className={`h-1.5 w-1.5 shrink-0 rounded-full ${tool.pending ? 'animate-pulse bg-muted' : tool.ok ? 'bg-ok' : 'bg-danger'}`}
+              />
+            </button>
+            {isExpanded && (
+              <div className="mt-2 grid gap-2 border-t border-line pt-2">
+                <pre className="overflow-x-auto whitespace-pre-wrap font-mono text-2xs text-muted">{JSON.stringify(tool.args, null, 2)}</pre>
+                {tool.output && <pre className="max-h-48 overflow-auto whitespace-pre-wrap font-mono text-2xs text-fg">{tool.output}</pre>}
+              </div>
+            )}
           </div>
-        </details>
-      ))}
+        );
+      })}
     </div>
   );
 }
@@ -257,13 +292,64 @@ function ToolIcon({ name }: { name: string }) {
   return <Wrench size={13} className="shrink-0 text-muted" />;
 }
 
-function toolLabel(name: string, args: unknown): string {
+type ToolLabelState = 'approval' | 'pending' | 'done' | 'failed' | 'declined';
+
+function toolLabel(name: string, args: unknown, state: ToolLabelState, mcpServers: McpServer[]): string {
   const value = args && typeof args === 'object' ? (args as Record<string, unknown>) : {};
-  if (name === 'read_file') return `Read ${String(value.path ?? 'file')}`;
-  if (name === 'list_dir') return `Listed ${String(value.path ?? 'directory')}`;
-  if (name === 'write_file') return `Wrote ${String(value.path ?? 'file')}`;
-  if (name === 'run_command') return `Ran \`${String(value.command ?? 'command')}\``;
-  return name.startsWith('mcp__') ? `MCP · ${name.split('__').slice(2).join('__')}` : name;
+  let action: string;
+  let past: string;
+  let negative: string;
+  if (name === 'read_file') {
+    const path = String(value.path ?? 'file');
+    action = `Read ${path}`;
+    past = action;
+    negative = `read ${path}`;
+  } else if (name === 'list_dir') {
+    const path = String(value.path ?? 'directory');
+    action = `List ${path}`;
+    past = `Listed ${path}`;
+    negative = `list ${path}`;
+  } else if (name === 'write_file') {
+    const path = String(value.path ?? 'file');
+    action = `Write ${path}`;
+    past = `Wrote ${path}`;
+    negative = `write ${path}`;
+  } else if (name === 'run_command') {
+    const command = `\`${String(value.command ?? 'command')}\``;
+    action = `Run ${command}`;
+    past = `Ran ${command}`;
+    negative = `run ${command}`;
+  } else {
+    const match = name.match(/^mcp__(.+?)__(.+)$/);
+    if (!match) return name;
+    const server = mcpServers.find((item) => item.id === match[1])?.name ?? match[1];
+    action = `Use ${match[2]} from ${server}`;
+    past = `Used ${match[2]} from ${server}`;
+    negative = `use ${match[2]} from ${server}`;
+  }
+  if (state === 'done') return past;
+  if (state === 'failed') return `Couldn't ${negative}`;
+  if (state === 'declined') return `Declined: ${negative}`;
+  return action;
+}
+
+function ApprovalDetails({ name, args }: { name: string; args: unknown }) {
+  const value = args && typeof args === 'object' ? (args as Record<string, unknown>) : {};
+  if (name === 'write_file') {
+    return (
+      <div className="mt-2 grid gap-1 text-2xs">
+        <span>Path: <code className="font-mono">{String(value.path ?? 'file')}</code></span>
+        <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded bg-surface p-2 font-mono">{String(value.content ?? '')}</pre>
+      </div>
+    );
+  }
+  if (name === 'run_command') {
+    return <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded bg-surface p-2 font-mono text-2xs">{String(value.command ?? '')}</pre>;
+  }
+  if (name.startsWith('mcp__')) {
+    return <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded bg-surface p-2 font-mono text-2xs">{JSON.stringify(args, null, 2)}</pre>;
+  }
+  return null;
 }
 
 function Note({ text }: { text: string }) {
