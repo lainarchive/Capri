@@ -208,7 +208,7 @@ function Actions({ message }: { message: Message }) {
   const [copied, setCopied] = useState(false);
   const copy = () =>
     navigator.clipboard
-      ?.writeText(message.content)
+      .writeText(message.content)
       .then(() => {
         setCopied(true);
         setTimeout(() => setCopied(false), 1500);
@@ -217,9 +217,11 @@ function Actions({ message }: { message: Message }) {
   const time = new Date(message.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   return (
     <div className="mt-1 flex items-center gap-1 text-2xs text-muted">
-      <Button variant="quiet" size="icon" aria-label={copied ? 'Copied' : 'Copy reply'} onClick={copy}>
-        {copied ? <Check size={13} /> : <Copy size={13} />}
-      </Button>
+      {navigator.clipboard && (
+        <Button variant="quiet" size="icon" aria-label={copied ? 'Copied' : 'Copy reply'} onClick={copy}>
+          {copied ? <Check size={13} /> : <Copy size={13} />}
+        </Button>
+      )}
       <span className="font-mono">{time}</span>
     </div>
   );
