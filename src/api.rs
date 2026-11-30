@@ -32,6 +32,7 @@ struct AppState {
 pub fn router(store: Store, allowed_hosts: Vec<String>) -> Result<Router> {
     let client = reqwest::Client::builder()
         .connect_timeout(provider::CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let state = AppState { store, client };
     let allowed_hosts = allowed_hosts
