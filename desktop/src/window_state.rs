@@ -54,6 +54,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime, WebviewWindowBuilder, WindowEvent};
+use tauri::webview::NewWindowResponse;
+use tauri_plugin_opener::OpenerExt;
+use url::Url;
 
 /// The file is about a hundred bytes; anything larger is not one omher wrote.
 pub const MAX_FILE: u64 = 4096;
@@ -487,6 +490,16 @@ fn seen<R: Runtime>(w: &tauri::WebviewWindow<R>, positions: bool) -> Option<Seen
 /// Make the main window from the config, at the saved frame when there is a usable one, and start saving it.
 pub fn make_main<R: Runtime>(app: &AppHandle<R>, home: Option<PathBuf>) -> tauri::Result<()> {
     let conf = app.config().app.windows.iter().find(|w| w.label == "main").cloned().unwrap_or_default();
+    let origin = if cfg!(debug_assertions) {
+        app.config()
+            .build
+            .dev_url
+            .as_ref()
+            .map(|url| url.as_str().to_owned())
+            .unwrap_or_else(app_origin)
+    } else {
+        app_origin()
+    };
     let positions = positions_work();
     let saved = home.as_deref().and_then(read);
     let monitors = app.available_monitors().unwrap_or_default();
@@ -513,7 +526,30 @@ pub fn make_main<R: Runtime>(app: &AppHandle<R>, home: Option<PathBuf>) -> tauri
     // the page learns how the last run ended before its first script (run_mark.rs)
     let make_builder = || {
         WebviewWindowBuilder::from_config(app, &conf)
-            .map(|builder| builder.initialization_script(crate::run_mark::page_script()))
+            .map(|builder| {
+                let navigation_origin = origin.clone();
+                let navigation_opener = (*app).clone();
+                let window_origin = origin.clone();
+                let window_opener = (*app).clone();
+                builder
+                    .initialization_script(crate::run_mark::page_script())
+                    .on_navigation(move |url| {
+                        if allows_navigation(url, &navigation_origin) {
+                            true
+                        } else {
+                            open_external(&navigation_opener, url);
+                            false
+                        }
+                    })
+                    .on_new_window(move |url, _| {
+                        if allows_navigation(&url, &window_origin) {
+                            NewWindowResponse::Allow
+                        } else {
+                            open_external(&window_opener, &url);
+                            NewWindowResponse::Deny
+                        }
+                    })
+            })
     };
     let mut b = make_builder()?;
     let plan = plan(saved.as_ref(), &screens, primary, Units::HERE, min, (conf.width, conf.height), positions, RESTORE_FULLSCREEN);
@@ -604,6 +640,29 @@ pub fn flush<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
+fn app_origin() -> String {
+    if cfg!(target_os = "windows") {
+        "http://tauri.localhost".into()
+    } else {
+        "tauri://localhost".into()
+    }
+}
+
+fn allows_navigation(url: &Url, own: &str) -> bool {
+    let Ok(own) = Url::parse(own) else {
+        return false;
+    };
+    url.scheme() == own.scheme()
+        && url.host_str() == own.host_str()
+        && url.port_or_known_default() == own.port_or_known_default()
+}
+
+fn open_external<R: Runtime>(app: &AppHandle<R>, url: &Url) {
+    if app.opener().open_url(url.as_str(), None::<&str>).is_err() {
+        eprintln!("Capri: failed to open external link with the system opener.");
+    }
+}
+
 /// Moves and resizes of the main window wait for `SETTLE`; its close saves at once, before tray.rs hides it.
 pub fn window_event<R: Runtime>(window: &tauri::Window<R>, event: &WindowEvent) {
     if window.label() != "main" {
@@ -624,6 +683,23 @@ mod tests {
     const MIN: (f64, f64) = (900.0, 600.0);
     /// tauri.conf.json's window size.
     const SIZE: (f64, f64) = (1280.0, 820.0);
+
+    #[test]
+    fn navigation_allows_only_the_app_origin() {
+        let own = Url::parse("http://localhost:5207").expect("dev URL");
+        assert!(allows_navigation(
+            &Url::parse("http://localhost:5207/settings").expect("same origin"),
+            own.as_str()
+        ));
+        assert!(!allows_navigation(
+            &Url::parse("http://localhost:5208").expect("different port"),
+            own.as_str()
+        ));
+        assert!(!allows_navigation(
+            &Url::parse("https://example.com").expect("external origin"),
+            own.as_str()
+        ));
+    }
 
     fn saved(x: f64, y: f64, w: f64, h: f64, scale: f64) -> Saved {
         Saved { v: 1, x: Some(x), y: Some(y), width: w, height: h, scale, maximized: false, fullscreen: false }

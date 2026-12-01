@@ -3138,6 +3138,151 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn denied_tool_approval_is_returned_to_the_model_and_the_turn_continues() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let project = directory.path().join("project");
+        tokio::fs::create_dir(&project)
+            .await
+            .expect("project directory");
+        let store = Store::open(&directory.path().join("data"))
+            .await
+            .expect("store");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let saw_denial = Arc::new(AtomicBool::new(false));
+        let fake = Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let requests = Arc::clone(&requests);
+                let saw_denial = Arc::clone(&saw_denial);
+                move |Json(body): Json<Value>| {
+                    let request = requests.fetch_add(1, Ordering::SeqCst);
+                    let saw_denial = Arc::clone(&saw_denial);
+                    async move {
+                        let stream = if request == 0 {
+                            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-deny","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"touch denied.txt\"}"}}]}}]}
+
+data: [DONE]
+
+"#
+                        } else {
+                            let denied = body["messages"].as_array().is_some_and(|messages| {
+                                messages.iter().any(|message| {
+                                    message["role"] == "tool"
+                                        && message["content"] == "The user declined this tool call."
+                                })
+                            });
+                            saw_denial.store(denied, Ordering::SeqCst);
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"I will not run that command.\"}}]}\n\ndata: [DONE]\n\n"
+                        };
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(stream))
+                            .expect("fake response")
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, fake).await.expect("fake server");
+        });
+        let route = vec![RouteEntry {
+            provider_id: "mock".into(),
+            model: "m".into(),
+        }];
+        let mut thread = Thread::new(
+            String::new(),
+            Some(project.to_string_lossy().into_owned()),
+            route.clone(),
+        );
+        thread.id = "thread".into();
+        thread.messages.push(StoredMessage {
+            id: "user".into(),
+            role: "user".into(),
+            content: "Do not run commands".into(),
+            provider_id: None,
+            provider_name: None,
+            model: None,
+            duration_ms: None,
+            notes: Vec::new(),
+            tools: Vec::new(),
+            usage: None,
+            attachments: Vec::new(),
+            images: Vec::new(),
+            changes: Vec::new(),
+            kind: None,
+            created_at: now_ms(),
+        });
+        let approvals = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        {
+            let mut stored = store.state.lock().await;
+            stored.providers.push(Provider {
+                id: "mock".into(),
+                kind: ProviderKind::Openai,
+                name: "Mock".into(),
+                enabled: true,
+                base_url: Some(format!("http://{address}/v1")),
+                api_key: None,
+                models: vec!["m".into()],
+                cli: None,
+            });
+            stored.threads.push(thread.clone());
+            store.save(&stored).await.expect("save fixture");
+        }
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run_route(
+            AppState {
+                store: store.clone(),
+                client: reqwest::Client::new(),
+                running: Arc::new(Mutex::new(HashMap::new())),
+                approvals: Arc::clone(&approvals),
+            },
+            thread,
+            route,
+            sender,
+            CancellationToken::new(),
+        ));
+        let mut events = Vec::new();
+        while let Some(line) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), receiver.recv())
+                .await
+                .expect("event timeout")
+        {
+            let event: Value =
+                serde_json::from_str(line.trim_start_matches("data: ").trim()).expect("event");
+            if event["type"] == "approval" {
+                let id = event["id"].as_str().expect("approval id");
+                approvals
+                    .lock()
+                    .await
+                    .remove(&("thread".into(), id.into()))
+                    .expect("pending approval")
+                    .send(false)
+                    .expect("deny approval");
+            }
+            events.push(event);
+        }
+        task.await.expect("agent route");
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert!(saw_denial.load(Ordering::SeqCst));
+        assert!(events.iter().any(|event| {
+            event["type"] == "tool_result"
+                && event["ok"] == false
+                && event["output"] == "The user declined this tool call."
+        }));
+        let stored = store.state.lock().await;
+        let assistant = stored.threads[0].messages.last().expect("assistant answer");
+        assert_eq!(assistant.content, "I will not run that command.");
+        assert_eq!(assistant.tools[0].ok, false);
+        assert!(!project.join("denied.txt").exists());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn retries_first_tool_request_without_tools_after_a_client_error() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let project = directory.path().join("project");

@@ -331,21 +331,16 @@ async fn run_session<F>(
                 let response = match response {
                     Ok(response) => response,
                     Err(error) => {
-                        sink(ChatOut::Event(ev(
-                            "session.error",
-                            json!({"message":error.to_string()}),
-                        )));
-                        sink(ChatOut::Event(ev("turn.end", json!({"outcome":"error"}))));
+                        emit_turn_error(&mut sink, error.to_string());
                         clear_active_turn(&turn);
                         continue;
                     }
                 };
                 if !response.status().is_success() {
-                    sink(ChatOut::Event(ev(
-                        "session.error",
-                        json!({"message":format!("Capri API returned {}.",response.status())}),
-                    )));
-                    sink(ChatOut::Event(ev("turn.end", json!({"outcome":"error"}))));
+                    emit_turn_error(
+                        &mut sink,
+                        format!("Capri API returned {}.", response.status()),
+                    );
                     clear_active_turn(&turn);
                     continue;
                 }
@@ -398,8 +393,7 @@ async fn run_session<F>(
                             }
                             Some(Err(error)) => {
                                 translator.in_turn = false;
-                                sink(ChatOut::Event(ev("session.error", json!({"message":error.to_string()}))));
-                                sink(ChatOut::Event(ev("turn.end", json!({"outcome":"error"}))));
+                                emit_turn_error(&mut sink, error.to_string());
                                 break;
                             }
                             None => {
@@ -415,11 +409,10 @@ async fn run_session<F>(
                     }
                 }
                 if translator.in_turn {
-                    sink(ChatOut::Event(ev(
-                        "session.error",
-                        json!({"message":"Capri ended the response stream before a final event."}),
-                    )));
-                    sink(ChatOut::Event(ev("turn.end", json!({"outcome":"error"}))));
+                    emit_turn_error(
+                        &mut sink,
+                        "Capri ended the response stream before a final event.",
+                    );
                 }
                 clear_active_turn(&turn);
             }
@@ -509,6 +502,18 @@ async fn stop_thread(api: &Api, thread: &str) {
         .await;
 }
 
+fn emit_turn_error(sink: &mut impl FnMut(ChatOut), message: impl Into<String>) {
+    let message = message.into();
+    sink(ChatOut::Event(ev(
+        "session.error",
+        json!({"message":message.clone()}),
+    )));
+    sink(ChatOut::Event(ev(
+        "turn.end",
+        json!({"outcome":"error","error":message}),
+    )));
+}
+
 #[derive(Default)]
 pub(crate) struct CapriTurn {
     in_turn: bool,
@@ -569,9 +574,10 @@ impl CapriTurn {
             )],
             "error" => {
                 self.in_turn = false;
+                let error = string("error").to_owned();
                 vec![
-                    ev("session.error", json!({"message": string("error")})),
-                    ev("turn.end", json!({"outcome": "error"})),
+                    ev("session.error", json!({"message": error.clone()})),
+                    ev("turn.end", json!({"outcome": "error","error": error})),
                 ]
             }
             "done" => {
@@ -744,7 +750,7 @@ mod tests {
             translated(r#"data: {"type":"error","error":"offline"}"#),
             [
                 json!({"event":"session.error","message":"offline"}),
-                json!({"event":"turn.end","outcome":"error"})
+                json!({"event":"turn.end","outcome":"error","error":"offline"})
             ]
         );
         assert_eq!(
