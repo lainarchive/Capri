@@ -84,7 +84,23 @@ pub(crate) fn api_path_allowed(path: &str) -> bool {
         && !path
             .chars()
             .any(|character| matches!(character, '?' | '#' | '\\'))
+        && !has_parent_traversal(path)
         && !path.split('/').any(|segment| matches!(segment, "." | ".."))
+}
+
+fn has_parent_traversal(path: &str) -> bool {
+    let mut decoded = path.to_ascii_lowercase();
+    for _ in 0..3 {
+        if decoded.contains("..") {
+            return true;
+        }
+        let next = decoded.replace("%2e", ".").replace("%25", "%");
+        if next == decoded {
+            return false;
+        }
+        decoded = next;
+    }
+    decoded.contains("..")
 }
 
 fn api_segment(value: &str) -> Result<String, String> {
@@ -745,6 +761,10 @@ mod tests {
             "https://example.com/api/providers"
         ));
         assert!(!super::api_path_allowed("/api/../settings"));
+        assert!(!super::api_path_allowed("/api/providers..old"));
+        assert!(!super::api_path_allowed("/api/%2e%2e/settings"));
+        assert!(!super::api_path_allowed("/api/%2E.%2e/settings"));
+        assert!(!super::api_path_allowed("/api/%252e%252e/settings"));
         assert!(super::api_path_allowed("/api/providers"));
     }
 
