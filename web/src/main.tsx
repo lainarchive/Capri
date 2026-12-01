@@ -4,7 +4,7 @@ import { getSessions } from "./sessions/sessions";
 import { bootResume } from "./app/resumeBoot";
 import { listenSessionEnd } from "./app/sessionEnd";
 import { resolveTheme } from "./app/theme";
-import { readTheme } from "./state/store";
+import { getStore, readTheme } from "./state/store";
 import { learnThisHost } from "./terminal/host";
 
 document.documentElement.dataset.theme = resolveTheme(readTheme());
@@ -15,6 +15,7 @@ void getSessions().reset();
 void learnThisHost();
 // Quitting or a Windows logoff: save once while the terminals still run, then no automatic save (app/sessionEnd.ts)
 listenSessionEnd();
+void getStore().actions.init();
 // Restore sessions that continue after an update restart or crash.
 bootResume();
 createRoot(document.getElementById("root")!).render(<App />);
