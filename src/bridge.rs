@@ -226,17 +226,15 @@ async fn prepare_send(
             .threads
             .iter_mut()
             .find(|thread| thread.id == thread_id && thread.title == "Bot Chat")
+            && thread.route.is_empty()
+            && let Some(route) = route
         {
-            if thread.route.is_empty() {
-                if let Some(route) = route {
-                    thread.route.push(route);
-                    state
-                        .store
-                        .save(&stored)
-                        .await
-                        .map_err(|error| ("internal", error.to_string()))?;
-                }
-            }
+            thread.route.push(route);
+            state
+                .store
+                .save(&stored)
+                .await
+                .map_err(|error| ("internal", error.to_string()))?;
         }
     }
     let input_id = Uuid::new_v4().to_string();
@@ -2002,10 +2000,10 @@ async fn chat_open(state: &AppState, request: &Value) -> Result<Value, (&'static
             model: provider.models.first().cloned().unwrap_or_default(),
         }
     });
-    if stored.threads[index].route.is_empty() {
-        if let Some(route) = route {
-            stored.threads[index].route.push(route);
-        }
+    if stored.threads[index].route.is_empty()
+        && let Some(route) = route
+    {
+        stored.threads[index].route.push(route);
     }
     let thread = &stored.threads[index];
     let messages: Vec<_> = thread
