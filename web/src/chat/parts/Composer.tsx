@@ -109,6 +109,7 @@ export function Composer({
   const good = chips.filter((c) => !c.reason);
   const has = text.trim().length > 0 || good.length > 0;
   const store = useStore();
+  const chatMode = store.chats[bot.name]?.mode ?? "build";
   // where an ArrowUp/ArrowDown walk through `history` stands (promptHistory.ts)
   const recall = useRef<Recall>(null);
   // leaving this chat mid-walk keeps the text typed before the walk as the draft, not the prompt on show
@@ -120,8 +121,27 @@ export function Composer({
     setText(next);
   };
 
-  const listPlugins = store.pluginsList;
-  const readPlugins = useCallback(() => listPlugins(bot.name), [listPlugins, bot.name]);
+  const listPlugins = store.pluginManagerList;
+  const readPlugins = useCallback(
+    async () =>
+      (await listPlugins()).map((plugin) => ({
+        name: plugin.id,
+        key: plugin.id,
+        title: plugin.name,
+        version: plugin.version,
+        description: plugin.description,
+        source: "user",
+        enabled: plugin.enabled,
+        tier: "",
+        category: "",
+        catalog_name: null,
+        tools: plugin.tools.length,
+        hooks: 0,
+        update_available: false,
+        needs_env: [],
+      })),
+    [listPlugins],
+  );
   /** A plugin picked in the + menu: its name goes at the start of the message, so the bot knows which to use. */
   const addPlugin = (p: PluginRow) => {
     const lead = t("att.usePlugin", { plugin: pluginName(p) });
@@ -431,7 +451,7 @@ export function Composer({
             {err}
           </div>
         )}
-        {reply && (
+      {reply && (
           <span className="reply-chip" data-testid="reply-chip" data-session={reply.session_id}>
             <SourceIcon source={reply.source} size={12} />
             <span className="rc-t">
@@ -451,8 +471,23 @@ export function Composer({
               <CloseIcon />
             </button>
           </span>
-        )}
-        <div className="composer-row">
+      )}
+      {skillsOn && (
+        <div className="cmp-mode" role="group" aria-label="Chat mode">
+          {(["plan", "build", "creator"] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              aria-pressed={chatMode === mode}
+              disabled={offline || running}
+              onClick={() => void store.setChatMode(bot.name, mode)}
+            >
+              {mode === "creator" ? "Creator" : mode === "build" ? "Build" : "Plan"}
+            </button>
+          ))}
+        </div>
+      )}
+      <div className="composer-row">
           {onSendFiles && (
             <AttachButton
               disabled={offline || sending}

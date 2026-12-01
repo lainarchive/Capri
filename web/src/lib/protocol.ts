@@ -184,6 +184,8 @@ export interface Skill {
   description: string;
 }
 
+export type ChatMode = "build" | "plan" | "creator";
+
 /** One slash command a bot answers, from Hermes' own registry (`commands.list`): the composer's `/` menu. */
 export interface SlashCommand {
   name: string;
@@ -691,6 +693,7 @@ export interface ChatOpenResult {
   reasoning: string;
   /** As ModelCurrent's: what the route sends for `reasoning`. */
   reasoning_wire?: string;
+  mode?: ChatMode;
 }
 
 /** A Hermes chat the bridge created in a picked folder (SESSIONS > oh-my-hermes). */
@@ -772,32 +775,24 @@ export interface OpMap {
     result: CatalogResult;
   };
   "plugins.inspect": {
-    params: { bot?: string; id?: string; catalog_name?: string };
+    params: { bot?: string; id: string };
     result: { plugin: PluginManagerEntry };
   };
   "plugins.install": {
     params: { bot?: string; path: string; replace?: boolean };
-    result: { plugin: PluginManagerEntry } & Partial<PluginLoad> & {
-      name?: string;
-      enabled?: boolean;
-      restart_required?: boolean;
-      warnings?: string[];
-      missing_env?: string[];
-    };
+    result: { plugin: PluginManagerEntry };
   };
   "plugins.toggle": {
-    params: { bot?: string; id?: string; key?: string; enabled?: boolean; enable?: boolean };
-    result: { id: string; enabled: boolean } & Partial<PluginLoad> & {
-      name?: string;
-      restart_required?: boolean;
-      restart_bot?: string;
-    };
+    params: { bot?: string; id: string; enabled: boolean };
+    result: { id: string; enabled: boolean };
   };
   "plugins.update": {
     params: { bot: string; name: string };
     result: { name: string; unchanged: boolean; restart_required: boolean } & PluginLoad;
   };
+  "plugins.remove": { params: { bot?: string; id: string }; result: { id: string } };
   "plugins.reload": { params: { bot?: string; name?: string }; result: { plugins: PluginManagerEntry[] } & Partial<PluginLoad> };
+  "plugins.panel": { params: { bot?: string; id: string; panel: string }; result: { html: string } };
   /** Hermes' own `hermes -p <gateway> gateway restart` of the process that serves `bot` (`--yes` only with
    *  `interrupt`, right after a refusal); ok names every bot that went down with it. */
   "bots.restart": { params: { bot: string; interrupt?: boolean }; result: RestartResult };
@@ -808,8 +803,6 @@ export interface OpMap {
   /** The shell's link to a peer is up: its bots join bots.list as `<peer>:<name>`. */
   "peers.attach": { params: { peer: string; label: string; host: string; url: string }; result: { peer: string; bots: Bot[] } };
   "peers.detach": { params: { peer: string }; result: Record<string, never> };
-  "plugins.remove": { params: { bot?: string; id?: string; name?: string }; result: { id: string } };
-  "plugins.panel": { params: { bot?: string; id: string; panel: string }; result: { html: string } };
   /** Hermes' MCP catalog with each entry's state for `bot`, and its integration skills (files only). */
   "apps.list": { params: { bot: string }; result: { catalog: boolean; apps: AppRow[]; skills: AppSkill[] } };
   /** `hermes -p <bot> mcp install <name>`, `mcp login <name>` (Hermes' own browser sign-in) and `mcp remove <name>`:

@@ -19,7 +19,7 @@ const plugin: PluginManagerEntry = {
 };
 
 describe("Plugins page", () => {
-  it("offers local folder installation and inspects global plugin details", () => {
+  it("shows the page header and opens installation from the Add plugin action", () => {
     mocks.store = {
       conn: "open",
       pluginManagerList: vi.fn().mockResolvedValue([plugin]),
@@ -31,9 +31,9 @@ describe("Plugins page", () => {
     };
     const html = renderToStaticMarkup(<LocalPluginsPage />);
     expect(html).toContain('data-testid="plugins-page"');
-    expect(html).toContain('id="plugin-folder"');
-    expect(html).toContain('placeholder="/path/to/plugin"');
-    expect(html).toContain("Replace existing");
+    expect(html).toContain('class="head pg-head"');
+    expect(html).toContain("Add plugin");
+    expect(html).toContain("Loading installed plugins");
   });
 
   it("wires install, inspect, enable, and remove to the global bridge actions", async () => {
@@ -56,5 +56,19 @@ describe("Plugins page", () => {
     expect(store.pluginManagerInspect).toHaveBeenCalledWith("word-count");
     expect(store.pluginManagerToggle).toHaveBeenCalledWith("word-count", false);
     expect(store.pluginManagerRemove).toHaveBeenCalledWith("word-count");
+  });
+
+  it("loads the installed row when the fake bridge replies to reload", async () => {
+    const pluginManagerReload = vi.fn().mockResolvedValue([plugin]);
+    const actions = createPluginPageActions({
+      pluginManagerList: vi.fn().mockResolvedValue([]),
+      pluginManagerInspect: vi.fn().mockResolvedValue(plugin),
+      pluginManagerInstall: vi.fn().mockResolvedValue(plugin),
+      pluginManagerToggle: vi.fn().mockResolvedValue(undefined),
+      pluginManagerRemove: vi.fn().mockResolvedValue(undefined),
+      pluginManagerReload,
+    });
+    await expect(actions.reload()).resolves.toEqual([plugin]);
+    expect(pluginManagerReload).toHaveBeenCalledOnce();
   });
 });

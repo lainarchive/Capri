@@ -48,12 +48,10 @@ import type {
   AccountCli,
   AccountGroup,
   Skill,
+  ChatMode,
   SlashCommand,
   Automation,
-  CatalogResult,
-  InspectResult,
   OpMap,
-  PluginRow,
   PluginManagerEntry,
   AppRun,
   ComputerDriverRun,
@@ -530,6 +528,7 @@ export interface Chat {
   reasoning: string;
   /** What the route sends for `reasoning` when Hermes says so (`reasoning_wire`); "" when it does not. */
   reasoningWire: string;
+  mode?: ChatMode;
   loaded: boolean;
   sessionId: string | null;
   turnSeq: number;
@@ -791,6 +790,7 @@ const emptyChat = (): Chat => ({
   provider: "",
   reasoning: "",
   reasoningWire: "",
+  mode: "build",
   loaded: false,
   sessionId: null,
   turnSeq: 0,
@@ -1251,6 +1251,7 @@ function applyOpened(chat: Chat, opened: ChatOpenResult, now: number, bot: strin
     provider: res.provider,
     reasoning: res.reasoning,
     reasoningWire: res.reasoning_wire ?? "",
+    mode: res.mode ?? chat.mode ?? "build",
     loaded: true,
     sessionId: res.session_id,
     stale: false,
@@ -1297,6 +1298,7 @@ export type Action =
   | { type: "bots"; bots: Bot[] }
   | { type: "select"; bot: string; keepView?: boolean }
   | { type: "chat.opened"; bot: string; res: ChatOpenResult; now: number; since?: number }
+  | { type: "chat.mode"; bot: string; mode: ChatMode }
   /** Automation answers that came in while omher was closed (or not attached): `count` more unread. */
   | { type: "watch.missed"; bot: string; count: number }
   | {
@@ -1965,6 +1967,10 @@ export function reduce(state: AppState, a: Action): AppState {
         : state;
     case "chat.opened":
       return touchChat(state, a.bot, (c) => ({ ...applyOpened(c, a.res, a.now, a.bot, a.since), openError: null }));
+    case "chat.mode":
+      return state.chats[a.bot]
+        ? touchChat(state, a.bot, (chat) => ({ ...chat, mode: a.mode }))
+        : state;
     case "local.user":
       return touchChat(state, a.bot, (c0) => {
         // the running turn's answer stays above this message (answerSlot) when it is held (it goes out after the
@@ -2548,14 +2554,7 @@ export interface Actions {
    *  the bridge's error (Hermes' own text when it refused). */
   automationDo(bot: string, job: string, action: "pause" | "resume" | "remove"): Promise<void>;
   addAutomation(p: OpMap["automations.add"]["params"]): Promise<{ job: string; name: string }>;
-  /** Plugins: reads and the bot's own `plugins.manage` (the page keeps its own copy). */
-  pluginsList(bot: string): Promise<PluginRow[]>;
-  pluginsCatalog(bot: string, query?: string, category?: string): Promise<CatalogResult>;
-  pluginsInspect(bot: string, catalogName: string): Promise<InspectResult>;
-  pluginsInstall(bot: string, catalogName: string, sha: string): Promise<OpMap["plugins.install"]["result"]>;
-  pluginsToggle(bot: string, key: string, enable: boolean): Promise<OpMap["plugins.toggle"]["result"]>;
-  pluginsUpdate(bot: string, name: string): Promise<OpMap["plugins.update"]["result"]>;
-  pluginsRemove(bot: string, name: string): Promise<void>;
+  pluginsToggle(bot: string, id: string, enabled: boolean): Promise<OpMap["plugins.toggle"]["result"]>;
   pluginManagerList(): Promise<PluginManagerEntry[]>;
   pluginManagerInspect(id: string): Promise<PluginManagerEntry>;
   pluginManagerInstall(path: string, replace: boolean): Promise<PluginManagerEntry>;
@@ -2588,6 +2587,7 @@ export interface Actions {
   loadModels(bot?: string): Promise<void>;
   /** Change the main chat's model (the selected bot's, or `bot`'s). */
   setModel(change: { model?: string; provider?: string; reasoning?: string }, bot?: string): Promise<void>;
+  setChatMode(bot: string, mode: ChatMode): Promise<void>;
   /** Hermes' own readiness probe for a bot (`bots.ready`); never cached in the store (chat/connect/ready.ts keeps it). */
   botReady(bot: string, provider?: string): Promise<BotReady>;
   togglePanel(open?: boolean): void;
@@ -3724,40 +3724,28 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       await loadAutomations();
       return r;
     },
-    pluginsList: async (bot) => (await bridge.request("plugins.list", { bot })).plugins as unknown as PluginRow[],
-    pluginsCatalog: (bot, query, category) =>
-      bridge.request("plugins.catalog", { bot, ...(query ? { query } : {}), ...(category ? { category } : {}) }),
-    pluginsInspect: async (bot, catalogName) =>
-      (await bridge.request("plugins.inspect", { bot, catalog_name: catalogName })) as unknown as InspectResult,
-    pluginsInstall: async (bot, catalogName, sha) =>
-      (await bridge.request("plugins.install", { bot, catalog_name: catalogName, inspected_sha: sha } as never)) as unknown as OpMap["plugins.install"]["result"],
-    pluginsToggle: async (bot, key, enable) =>
-      (await bridge.request("plugins.toggle", { bot, key, enable })) as unknown as OpMap["plugins.toggle"]["result"],
-    pluginsUpdate: (bot, name) => bridge.request("plugins.update", { bot, name }),
-    async pluginsRemove(bot, name) {
-      await bridge.request("plugins.remove", { bot, name });
-    },
+    pluginsToggle: (bot, id, enabled) => bridge.request("plugins.toggle", { bot, id, enabled }),
     async pluginManagerList() {
       const result = await bridge.request("plugins.list", { bot: "" });
-      return result.plugins as unknown as PluginManagerEntry[];
+      return result.plugins;
     },
     async pluginManagerInspect(id) {
-      const result = await bridge.request("plugins.inspect", { bot: "", catalog_name: id });
-      return (result as unknown as { plugin: PluginManagerEntry }).plugin;
+      const result = await bridge.request("plugins.inspect", { bot: "", id });
+      return result.plugin;
     },
     async pluginManagerInstall(path, replace) {
-      const result = await bridge.request("plugins.install", { bot: "", path, replace } as never);
-      return (result as unknown as { plugin: PluginManagerEntry }).plugin;
+      const result = await bridge.request("plugins.install", { bot: "", path, replace });
+      return result.plugin;
     },
     async pluginManagerToggle(id, enabled) {
-      await bridge.request("plugins.toggle", { bot: "", key: id, enable: enabled });
+      await bridge.request("plugins.toggle", { bot: "", id, enabled });
     },
     async pluginManagerRemove(id) {
-      await bridge.request("plugins.remove", { bot: "", name: id });
+      await bridge.request("plugins.remove", { bot: "", id });
     },
     async pluginManagerReload() {
       const result = await bridge.request("plugins.reload", { bot: "" });
-      return (result as unknown as { plugins: PluginManagerEntry[] }).plugins;
+      return result.plugins;
     },
     async pluginManagerPanel(id, panel) {
       const result = await bridge.request("plugins.panel", { bot: "", id, panel });
@@ -3794,6 +3782,14 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       try {
         const current = await bridge.request("chat.set_model", { bot, ...change });
         dispatch({ type: "model.set", bot, current });
+      } catch (e) {
+        fail(e);
+      }
+    },
+    async setChatMode(bot, mode) {
+      try {
+        await bridge.request("chat.command", { bot, text: `/${mode}` });
+        dispatch({ type: "chat.mode", bot, mode });
       } catch (e) {
         fail(e);
       }

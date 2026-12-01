@@ -21,6 +21,9 @@ class FakeSocket {
   send(data: string) {
     this.sent.push(data);
   }
+  reply(data: unknown) {
+    this.onmessage?.({ data: JSON.stringify(data) });
+  }
   close() {
     this.readyState = 3;
   }
@@ -103,6 +106,51 @@ describe("a request the client refuses before the socket", () => {
     const err = await lost.catch((e: unknown) => e);
     expect(err).toMatchObject({ code: "disconnected" });
     expect((err as { sent?: unknown }).sent).toBeUndefined();
+    b.close();
+  });
+});
+
+describe("plugin bridge requests", () => {
+  it("settles every plugins.* operation when the bridge replies", async () => {
+    const b = new BridgeClient({ url: OLD, WebSocketImpl: FakeSocket as unknown as typeof WebSocket });
+    const opened = b.connect();
+    await vi.advanceTimersByTimeAsync(0);
+    const socket = FakeSocket.all[0];
+    socket.open();
+    await opened;
+    const requests = [
+      () => b.request("plugins.list", { bot: "" }),
+      () => b.request("plugins.catalog", { bot: "" }),
+      () => b.request("plugins.inspect", { bot: "", id: "word-count" }),
+      () => b.request("plugins.install", { bot: "", path: "/tmp/word-count" }),
+      () => b.request("plugins.toggle", { bot: "", id: "word-count", enabled: true }),
+      () => b.request("plugins.update", { bot: "Capri", name: "word-count" }),
+      () => b.request("plugins.reload", { bot: "" }),
+      () => b.request("plugins.remove", { bot: "", id: "word-count" }),
+      () => b.request("plugins.panel", { bot: "", id: "word-count", panel: "summary" }),
+    ];
+    for (const send of requests) {
+      const pending = send();
+      const frame = JSON.parse(socket.sent.at(-1) ?? "{}") as { id: string };
+      socket.reply({ id: frame.id, ok: true, result: {} });
+      await expect(pending).resolves.toEqual({});
+    }
+    b.close();
+  });
+
+  it("rejects an unanswered request after 30 seconds and cleans it up", async () => {
+    const b = new BridgeClient({ url: OLD, WebSocketImpl: FakeSocket as unknown as typeof WebSocket });
+    const opened = b.connect();
+    await vi.advanceTimersByTimeAsync(0);
+    FakeSocket.all[0].open();
+    await opened;
+    const pending = b.request("plugins.reload", { bot: "" });
+    const rejection = pending.catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await expect(rejection).resolves.toMatchObject({
+      code: "timeout",
+      message: "Bridge request timed out after 30 seconds.",
+    });
     b.close();
   });
 });

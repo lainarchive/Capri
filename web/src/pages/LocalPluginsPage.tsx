@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react
 import type { PluginManagerEntry } from "../lib/protocol";
 import { useStore } from "../state/store";
 import { getHost } from "../sessions/host";
-import { PageBack } from "../app/PageBack";
+import { Popover } from "../ui";
+import { PageHead, Toggle } from "./kit";
 
 type PluginPageStore = Pick<
   ReturnType<typeof useStore>,
@@ -50,21 +51,23 @@ export function LocalPluginsPage() {
   const [path, setPath] = useState("");
   const [replace, setReplace] = useState(false);
   const [details, setDetails] = useState<PluginManagerEntry | null>(null);
+  const [adding, setAdding] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const loadPlugins = actions.reload;
+  const [loaded, setLoaded] = useState(false);
 
   const reload = useCallback(async () => {
     setBusy(true);
     try {
-      setPlugins(await loadPlugins());
+      setPlugins(await actions.reload());
       setError("");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
+      setLoaded(true);
       setBusy(false);
     }
-  }, [loadPlugins]);
+  }, [actions]);
 
   useEffect(() => {
     if (store.conn === "open") void reload();
@@ -77,14 +80,15 @@ export function LocalPluginsPage() {
     try {
       const result = await actions.install(path.trim(), replace);
       setPlugins(result.plugins);
-      const plugin = result.plugin;
-      setDetails(plugin);
+      setDetails(result.plugin);
       setPath("");
+      setAdding(false);
       setError("");
       window.dispatchEvent(new Event("capri-plugins-change"));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
+      setLoaded(true);
       setBusy(false);
     }
   };
@@ -108,49 +112,59 @@ export function LocalPluginsPage() {
     }
   };
 
+  const toggle = async (plugin: PluginManagerEntry, enabled: boolean) => {
+    setBusy(true);
+    try {
+      setPlugins(await actions.toggle(plugin.id, enabled));
+      window.dispatchEvent(new Event("capri-plugins-change"));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async (plugin: PluginManagerEntry) => {
+    if (!window.confirm(`Remove ${plugin.name}?`)) return;
+    setBusy(true);
+    try {
+      setPlugins(await actions.remove(plugin.id));
+      setDetails((current) => current?.id === plugin.id ? null : current);
+      window.dispatchEvent(new Event("capri-plugins-change"));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <main className="pg-body plugin-manager" data-testid="plugins-page">
-      <header className="pg-head">
-        <div>
-          <PageBack />
-          <h1>Plugins</h1>
-          <p className="pg-sub">Install local Capri plugins and manage their tools, skills, MCP servers, and panels.</p>
-        </div>
-        <button className="pg-btn" type="button" onClick={() => void reload()} disabled={busy}>
-          Reload
-        </button>
-      </header>
-      <div className="pg-scroll">
-        <form className="pl-local-install" onSubmit={(event) => void install(event)}>
-          <label htmlFor="plugin-folder">Plugin folder</label>
-          <div className="pl-local-controls">
-            <input
-              id="plugin-folder"
-              value={path}
-              onChange={(event) => setPath(event.target.value)}
-              placeholder="/path/to/plugin"
-              autoComplete="off"
-            />
-            <button className="pg-btn" type="button" onClick={() => void chooseFolder()}>Choose folder</button>
-            <label className="pl-local-replace">
-              <input type="checkbox" checked={replace} onChange={(event) => setReplace(event.target.checked)} />
-              Replace existing
-            </label>
-            <button className="pg-btn pri" type="submit" disabled={busy || !path.trim()}>
-              Install
-            </button>
+      <PageHead
+        title="Plugins"
+        sub="Install and manage project tools, skills, MCP servers, and panels."
+        right={<button className="pg-btn pri" type="button" onClick={() => setAdding(true)}>Add plugin</button>}
+      />
+      <div className="pg-scroll pl-local-content">
+        {error && <p className="pg-err" role="alert" data-testid="page-error">{error}</p>}
+        {!loaded ? (
+          <div className="pg-empty" role="status">Loading installed plugins…</div>
+        ) : plugins.length === 0 ? (
+          <div className="pg-empty pl-local-empty" data-testid="plugin-empty">
+            <b>No plugins installed</b>
+            <span>Add a local plugin folder to make its tools, skills, and panels available.</span>
+            <button className="pg-btn pri" type="button" onClick={() => setAdding(true)}>Add plugin</button>
           </div>
-        </form>
-        {error && <p className="pg-err" role="alert">{error}</p>}
-        {plugins.length === 0 ? (
-          <div className="pg-empty" data-testid="plugin-empty">No plugins installed.</div>
         ) : (
-          <div className="pl-grid" data-testid="plugin-list">
+          <div className="pl-local-list" data-testid="plugin-list">
             {plugins.map((plugin) => (
-              <article className="pl-card" key={plugin.id} data-testid={`plugin-${plugin.id}`}>
-                <div className="pl-main">
-                  <div className="pl-nm"><span className="pl-nm-t">{plugin.name}</span><span className="pl-badge">{plugin.version}</span></div>
-                  <p className="pl-ds">{plugin.description}</p>
+              <article className="pl-local-row" key={plugin.id} data-testid={`plugin-${plugin.id}`}>
+                <div className="pl-local-main">
+                  <div className="pl-local-name">
+                    <strong>{plugin.name}</strong>
+                    <span className="pl-badge">{plugin.version}</span>
+                  </div>
+                  <p>{plugin.description}</p>
                   <div className="pl-adds">
                     <span>{plugin.tools.length} tools</span>
                     <span>{plugin.skills.length} skills</span>
@@ -158,54 +172,119 @@ export function LocalPluginsPage() {
                     <span>{plugin.panels.length} panels</span>
                   </div>
                 </div>
-                <div className="pl-ctl">
-                  <button className="pg-btn" type="button" onClick={() => void inspect(plugin.id)}>Inspect</button>
-                  <button
-                    className="pg-btn"
-                    type="button"
-                    onClick={() => {
-                      void actions.toggle(plugin.id, !plugin.enabled)
-                        .then((rows) => {
-                          setPlugins(rows);
-                          window.dispatchEvent(new Event("capri-plugins-change"));
-                        })
-                        .catch((reason) => setError(reason instanceof Error ? reason.message : String(reason)));
-                    }}
-                  >
-                    {plugin.enabled ? "Disable" : "Enable"}
-                  </button>
-                  <button
-                    className="pg-btn danger"
-                    type="button"
-                    onClick={() => {
-                      if (window.confirm(`Remove ${plugin.name}?`)) {
-                        void actions.remove(plugin.id)
-                          .then((rows) => {
-                            setPlugins(rows);
-                            setDetails(null);
-                            window.dispatchEvent(new Event("capri-plugins-change"));
-                          })
-                          .catch((reason) => setError(reason instanceof Error ? reason.message : String(reason)));
-                      }
-                    }}
-                  >
-                    Remove
-                  </button>
+                <div className="pl-local-actions">
+                  <Toggle
+                    on={plugin.enabled}
+                    label={`${plugin.enabled ? "Disable" : "Enable"} ${plugin.name}`}
+                    onChange={(enabled) => void toggle(plugin, enabled)}
+                    disabled={busy}
+                    testId={`plugin-toggle-${plugin.id}`}
+                  />
+                  <PluginMenu
+                    plugin={plugin}
+                    onInspect={() => void inspect(plugin.id)}
+                    onRemove={() => void remove(plugin)}
+                  />
                 </div>
-                {details?.id === plugin.id && (
-                  <div className="pl-local-details" data-testid={`plugin-details-${plugin.id}`}>
-                    <button className="pg-x" type="button" onClick={() => setDetails(null)} aria-label="Close plugin details">×</button>
-                    {details.tools.length > 0 && <section><h3>Tools</h3>{details.tools.map((tool) => <p key={tool.name}><b>{tool.name}</b> — {tool.description}</p>)}</section>}
-                    {details.skills.length > 0 && <section><h3>Skills</h3>{details.skills.map((skill) => <p key={skill.name}><b>{skill.name}</b> — {skill.description}</p>)}</section>}
-                    {details.mcp.length > 0 && <section><h3>MCP servers</h3>{details.mcp.map((server) => <p key={server.id}>{server.name} · {server.transport} · {server.enabled ? "enabled" : "disabled"}</p>)}</section>}
-                    {details.panels.length > 0 && <section><h3>Panels</h3>{details.panels.map((panel) => <p key={panel.id}>{panel.title} <span className="pl-quiet">({panel.id})</span></p>)}</section>}
-                  </div>
-                )}
               </article>
             ))}
           </div>
         )}
+        {busy && loaded && <p className="pl-local-status" role="status">Updating plugins…</p>}
       </div>
+
+      {adding && (
+        <div className="pl-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setAdding(false); }}>
+          <section className="pl-sheet" role="dialog" aria-modal="true" aria-labelledby="plugin-add-title">
+            <div className="pl-sheet-top">
+              <button className="pg-x" type="button" onClick={() => setAdding(false)} aria-label="Close">×</button>
+              <div>
+                <h2 id="plugin-add-title">Add plugin</h2>
+                <p className="pl-ds">Choose a local folder containing capri-plugin.json.</p>
+              </div>
+            </div>
+            <form onSubmit={(event) => void install(event)}>
+              <label className="pl-local-label" htmlFor="plugin-folder">Plugin folder</label>
+              <div className="pl-local-controls">
+                <input
+                  id="plugin-folder"
+                  value={path}
+                  onChange={(event) => setPath(event.target.value)}
+                  placeholder="/path/to/plugin"
+                  autoComplete="off"
+                />
+                <button className="pg-btn" type="button" onClick={() => void chooseFolder()}>Choose folder</button>
+              </div>
+              <label className="pl-local-replace">
+                <input type="checkbox" checked={replace} onChange={(event) => setReplace(event.target.checked)} />
+                Replace existing
+              </label>
+              {error && <p className="pg-err" role="alert">{error}</p>}
+              <div className="pl-sheet-btns">
+                <button className="pg-btn" type="button" onClick={() => setAdding(false)}>Cancel</button>
+                <button className="pg-btn pri" type="submit" disabled={busy || !path.trim()}>
+                  {busy ? "Installing…" : "Install"}
+                </button>
+              </div>
+            </form>
+          </section>
+        </div>
+      )}
+
+      {details && (
+        <div className="pl-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setDetails(null); }}>
+          <section className="pl-sheet pl-local-inspect" role="dialog" aria-modal="true" aria-labelledby="plugin-inspect-title">
+            <div className="pl-sheet-top">
+              <button className="pg-x" type="button" onClick={() => setDetails(null)} aria-label="Close">×</button>
+              <div>
+                <h2 id="plugin-inspect-title">{details.name} <span className="pl-badge">{details.version}</span></h2>
+                <p className="pl-ds">{details.description}</p>
+              </div>
+            </div>
+            <dl className="pl-facts">
+              <dt>Plugin ID</dt><dd className="mono">{details.id}</dd>
+              <dt>Tools</dt><dd>{details.tools.length ? details.tools.map((tool) => <p key={tool.name}><b>{tool.name}</b> — {tool.description}</p>) : <span className="pl-quiet">None</span>}</dd>
+              <dt>Skills</dt><dd>{details.skills.length ? details.skills.map((skill) => <p key={skill.name}><b>{skill.name}</b> — {skill.description}</p>) : <span className="pl-quiet">None</span>}</dd>
+              <dt>MCP servers</dt><dd>{details.mcp.length ? details.mcp.map((server) => <p key={server.id}>{server.name} · {server.transport} · {server.enabled ? "enabled" : "disabled"}</p>) : <span className="pl-quiet">None</span>}</dd>
+              <dt>Panels</dt><dd>{details.panels.length ? details.panels.map((panel) => <p key={panel.id}>{panel.title} <span className="pl-quiet">({panel.id})</span></p>) : <span className="pl-quiet">None</span>}</dd>
+            </dl>
+            <div className="pl-sheet-btns">
+              <button className="pg-btn" type="button" onClick={() => setDetails(null)}>Close</button>
+            </div>
+          </section>
+        </div>
+      )}
     </main>
+  );
+}
+
+function PluginMenu({
+  plugin,
+  onInspect,
+  onRemove,
+}: {
+  plugin: PluginManagerEntry;
+  onInspect: () => void;
+  onRemove: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <span className="pl-local-menu">
+      <button
+        className="pg-btn pl-local-dots"
+        type="button"
+        aria-label={`More options for ${plugin.name}`}
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+      >
+        ⋯
+      </button>
+      <Popover open={open} onClose={() => setOpen(false)} align="right" width={150} label={`${plugin.name} options`}>
+        <div className="pl-local-menu-items">
+          <button type="button" onClick={() => { setOpen(false); onInspect(); }}>Inspect</button>
+          <button type="button" onClick={() => { setOpen(false); onRemove(); }}>Remove</button>
+        </div>
+      </Popover>
+    </span>
   );
 }
