@@ -206,8 +206,8 @@ describe("Claude Code's own hooks (rule 66)", () => {
     expect(run({ hook: hook("permission", 5_000), list: { status: "waiting" }, listAt: NOW - 1_000 })).toEqual({ state: "waiting", wait: "permission", by: "hook" });
   });
 
-  it("a wait ends as soon as anything shows the dialog was met, measured against the relay's late stamp (review M3)", () => {
-    // P1 from the review: the person answered at once, before the relay (started by `sh`, then omher) stamped the event
+  it("a wait ends as soon as anything shows the dialog was met, measured against the capri's late stamp (review M3)", () => {
+    // P1 from the review: the person answered at once, before the capri (started by `sh`, then omher) stamped the event
     const p1: Partial<StateInput> = { hook: hook("permission", 800), keyAt: NOW - 950, list: { status: "busy" }, listAt: NOW - 3_000, tail: tail({ turn: "open" }, 1_000) };
     expect(hookState({ now: NOW, working: true, ...p1 })).toBeNull();
     expect(run({ ...p1, working: true })).toEqual({ state: "working", by: "list" });

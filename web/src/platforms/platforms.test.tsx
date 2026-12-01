@@ -17,7 +17,7 @@ const state = (over: Partial<PlatformState> = {}): PlatformState => ({
   reason_kind: "discord_privileged_intents",
   unknown_why: "",
   reason: "Shard ID None is requesting privileged intents that have not been explicitly enabled in the developer portal.",
-  guidance: "Relay is requesting: - Message Content Intent - Server Members Intent (required for DISCORD_ALLOWED_ROLES)",
+  guidance: "Capri is requesting: - Message Content Intent - Server Members Intent (required for DISCORD_ALLOWED_ROLES)",
   restart: "hermes -p default gateway restart",
   intents: ["Message Content", "Server Members"],
   ...over,

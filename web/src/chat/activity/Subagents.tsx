@@ -70,18 +70,19 @@ export function SubagentLine({
   const title = [sub.name, fewWords(sub.goal)].filter(Boolean).join(" · ") || t("sub.untitled", { n: sub.index + 1 });
   const canOpen = !!(sub.steps?.length || (ended && sub.summary));
   // a CLI session's own subagent is that CLI's; anything else Hermes ran is a Hermes child on some model
-  const who = harnessOf({ executor: sub.agent, model: sub.model ?? "hermes" });
+  const who = harnessOf({ executor: sub.agent || "generic", model: sub.model });
+  const mark = who.harness === "hermes" ? "generic" : who.harness;
   return (
     <div className={`sa-row s-${state}${open ? " open" : ""}`} data-testid="subagent-row" data-state={state} data-sub={sub.id} data-agent={sub.agent}>
       {/* who works: the harness's mark (Hermes for its own children), then a Hermes child's model maker, smaller */}
-      <span className="sa-mark" title={[harness(who.harness).label, sub.model ? modelName(sub.model) : ""].filter(Boolean).join(" · ")} data-harness={who.harness}>
+      <span className="sa-mark" title={[harness(mark).label, sub.model ? modelName(sub.model) : ""].filter(Boolean).join(" · ")} data-harness={mark}>
         {who.harness === "hermes" ? (
           <>
-            <HarnessMark id="hermes" size={12} />
+            <HarnessMark id={mark} size={12} />
             <ModelIcon model={sub.model} size={10} />
           </>
         ) : (
-          <HarnessMark id={who.harness} size={12} />
+          <HarnessMark id={mark} size={12} />
         )}
       </span>
       <span className="sa-main">

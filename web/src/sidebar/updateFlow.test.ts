@@ -60,7 +60,7 @@ describe("versions", () => {
   });
 
   it("links a version to its release page", () => {
-  expect(releaseUrl("1.2.5")).toBe("https://github.com/lainarchive/relay-workspace/releases/tag/v1.2.5");
+  expect(releaseUrl("1.2.5")).toBe("https://github.com/lainarchive/capri/releases/tag/v1.2.5");
   });
 });
 
@@ -411,7 +411,7 @@ describe("the controller", () => {
     const { ctl } = make({ failed: { version: "1.2.5", code: "permission", message: "Permission denied (os error 13)" } });
     ctl.start();
     await settle();
-    expect(ctl.get().main).toMatchObject({ k: "failed", stage: "download", error: "Relay could not install 1.2.5: Permission denied (os error 13)" });
+    expect(ctl.get().main).toMatchObject({ k: "failed", stage: "download", error: "Capri could not install 1.2.5: Permission denied (os error 13)" });
     expect(calls).toEqual(["check"]);
     ctl.download();
     await settle();

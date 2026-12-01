@@ -120,7 +120,7 @@ describe("a saved Kilo Code session", () => {
     expect(draft).toMatchObject({ status: "draft", agent: "claude", cwd: "/w/old" });
     // the one line it shows (SessionView's Ended), named as before
     expect(agentDef("kilo").label).toBe("Kilo Code");
-    expect(t("ss.gone", { agent: "Kilo Code" })).toBe("Kilo Code is no longer offered in Relay");
+    expect(t("ss.gone", { agent: "Kilo Code" })).toBe("Kilo Code is no longer offered in Capri");
     // Restart and Resume start nothing; New session here opens the usual agent in its folder
     await ss.restart("s3");
     await ss.resume("s3");

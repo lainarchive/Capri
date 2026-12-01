@@ -720,7 +720,7 @@ function GeneralPage() {
   );
 }
 
-/** Settings › General: Relay's update controller, also available in the sidebar. */
+/** Settings › General: Capri's update controller, also available in the sidebar. */
 function UpdatesRow() {
   const u = useUpdates();
   const ctl = updates();

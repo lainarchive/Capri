@@ -14,11 +14,11 @@
 import type { Lang } from "../i18n";
 
 /** The repository's new-issue page. */
-export const ISSUE_URL = "https://github.com/lainarchive/relay-workspace/issues/new";
+export const ISSUE_URL = "https://github.com/lainarchive/capri/issues/new";
 /** The label every report carries. */
-export const ISSUE_LABEL = "relay";
+export const ISSUE_LABEL = "capri";
 /** The title the page opens with; the person writes the rest there. */
-export const ISSUE_TITLE = "Relay: ";
+export const ISSUE_TITLE = "Capri: ";
 /** The longest address omher builds (GitHub answers 414 a little above 8 KB). */
 export const REPORT_URL_MAX = 8000;
 
@@ -62,7 +62,7 @@ const archOf = (v: unknown): string | null => ARCHES.find((a) => a === v) ?? nul
 export function reportLines(src: ReportSource): ReportLine[] {
   const out: ReportLine[] = [];
   const version = versionNumbers(src.version);
-  if (version) out.push({ id: "version", text: `Relay ${version}` });
+  if (version) out.push({ id: "version", text: `Capri ${version}` });
   const os = SYSTEMS.find((s) => s === src.system?.os);
   if (os) {
     const v = versionNumbers(src.system?.version);
@@ -84,7 +84,7 @@ export function reportLines(src: ReportSource): ReportLine[] {
 }
 
 const HEAD = ["**What happened:**", "", ""];
-const ENV_HEAD = "**Environment** (filled in by Relay; you saw and chose these lines before it opened):";
+const ENV_HEAD = "**Environment** (filled in by Capri; you saw and chose these lines before it opened):";
 
 /** The address for a body. */
 export function reportUrl(body: string): string {

@@ -8,7 +8,7 @@ import { replyChipFor, useStore } from "../state/store";
 import { openExternal } from "../lib/openExternal";
 import { shortTime } from "../app/time";
 import { Avatar, CloseIcon, IconButton, SourceIcon } from "../ui";
-import logo from "../assets/relay-mark.png";
+import logo from "../assets/capri-mark.png";
 import { awayTime, cadence, isFailure, nextRun, sourceList, sourceName, statusText } from "./format";
 import {
   DiffTab,

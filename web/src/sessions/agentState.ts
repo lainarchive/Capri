@@ -17,7 +17,7 @@
 //
 // On top of these, with Settings › Terminal "Claude Code hooks" on (rule 66), a Claude Code row omher started reports
 // its own turn and approval boundaries through its hooks (src-tauri/src/claude_hooks.rs): the latest of a prompt
-// submitted, a finished turn, an approval or a question opened, kept by omher's relay with its time. `hookState`
+// submitted, a finished turn, an approval or a question opened, kept by omher's capri with its time. `hookState`
 // lets it decide at the moment it happened only while nothing newer says otherwise; with no hook reading (the switch
 // off, an older Claude Code, hooks disabled by a policy, Windows) the four sources above decide exactly as before.
 //
@@ -54,9 +54,9 @@ export const ASK_STALE_MS = 30_000;
 export const LIST_BASE_MS = 4_000;
 export const LIST_MAX_MS = 60_000;
 
-/** A key or a card answer at most this long before a hook's recorded time still answers its wait: the relay stamps
+/** A key or a card answer at most this long before a hook's recorded time still answers its wait: the capri stamps
  *  an event only once `sh` and the omher binary have started, so its time trails the dialog on screen (rule 66).
- *  Measured by claude_hooks.rs `relay_lag_bench` (run: `OMHER_HOOK_LAG_BENCH=1 cargo test --lib relay_lag_bench --
+ *  Measured by claude_hooks.rs `capri_lag_bench` (run: `OMHER_HOOK_LAG_BENCH=1 cargo test --lib capri_lag_bench --
  *  --ignored --nocapture`; macOS, 14 CPUs, debug build): median 8 to 18 ms, at most 37 to 44 ms with every CPU
  *  busy; 250 ms is over five times that. The first start of a binary macOS has not checked yet (a
  *  fresh copy, as after an update) took 1.3 to 2.2 s: an answer in that window is missed and the wait lasts until the
@@ -96,7 +96,7 @@ export interface TailFacts {
   edits?: { path: string; at: number }[] | null;
 }
 
-/** A Claude Code hook event as omher's relay kept it (claude_hooks.rs `Hook`, rule 66): a prompt submitted, the turn
+/** A Claude Code hook event as omher's capri kept it (claude_hooks.rs `Hook`, rule 66): a prompt submitted, the turn
  *  finished, an approval or a question opened; when (ms since the epoch); a permission request's tool name. */
 export interface HookFacts {
   event: "prompt" | "stop" | "permission" | "question";
@@ -159,7 +159,7 @@ export function waitOf(waitingFor: string | null | undefined): WaitKind | null {
  *  - a newer list (read after the event) agrees with a prompt when busy, with a finished turn when idle, and with an
  *    approval or a question when waiting; a list whose time is unknown counts as newer;
  *  - the person's own key or a card answer from HOOK_LAG_MS before an approval or a question was recorded on (they
- *    answered it, or at least met it; the relay's stamp trails the dialog), and output after the event that means
+ *    answered it, or at least met it; the capri's stamp trails the dialog), and output after the event that means
  *    work (a dialog does not animate; the spinner that ran up to it does not count), end a wait's say; an Enter or any work signal after a finished turn (the
  *    person's own Stop hook can make Claude Code go on) end a stop's; an event from before this run of the program,
  *    and a prompt with no work signal and nothing written for QUIET_CLOSE_MS (an interrupt sends no Stop), end any.

@@ -9,7 +9,7 @@
 // with Hermes but not oh-my-hermes, the oh-my-hermes
 // row is a plain Hermes chat and shows Hermes Agent's official mark (NousResearch/hermes-agent `assets/icon-master.svg`,
 // MIT, the repo's `assets/hermes-agent-icon.png` render, unchanged).
-import logo from "../assets/relay-mark.png";
+import logo from "../assets/capri-mark.png";
 import { assetRaw, assetUrl } from "../harness/assets";
 import { AgentIcon, fileMark, ModelIcon } from "../ui";
 import { acpRow, agentDef, hermesOnly, isBuiltin, type AgentId } from "./agents";

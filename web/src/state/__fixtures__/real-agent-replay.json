@@ -9870,7 +9870,7 @@
       },
       {
         "event": "delta",
-        "text": " its first line, then relay the"
+        "text": " its first line, then capri the"
       },
       {
         "event": "delta",
@@ -9903,7 +9903,7 @@
       {
         "event": "message",
         "id": "pi-m1",
-        "text": "I read this as a delegation test - spawn one foreground child named helper-single to read a.txt and return its first line, then relay the answer. I'll stop when the child's reply is echoed back in one line. (Skipping the todo tool per your explicit instruction.)"
+        "text": "I read this as a delegation test - spawn one foreground child named helper-single to read a.txt and return its first line, then capri the answer. I'll stop when the child's reply is echoed back in one line. (Skipping the todo tool per your explicit instruction.)"
       },
       {
         "detail": "Read a.txt first line",

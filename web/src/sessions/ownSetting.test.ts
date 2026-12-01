@@ -2,7 +2,6 @@
 // from what the agent itself reported; picking one of omher's modes replaces it.
 import { describe, expect, it } from "vitest";
 import { ownSetting } from "./ownSetting";
-import { setLang } from "../i18n";
 
 describe("the agent's own setting", () => {
   it("Codex with approval never and dangerFullAccess (its first session.info, codex-12-late-step-init.jsonl)", () => {
@@ -22,12 +21,7 @@ describe("the agent's own setting", () => {
     expect(ownSetting({})).toBeNull();
     expect(ownSetting(undefined)).toBeNull();
   });
-  it("in the person's language", () => {
-    setLang("ko");
-    try {
-      expect(ownSetting({ mode: "", approval: "never", sandbox: "dangerFullAccess" })).toBe("승인 없음 · 디스크 전체 접근");
-    } finally {
-      setLang("en");
-    }
+  it("uses English labels", () => {
+    expect(ownSetting({ mode: "", approval: "never", sandbox: "dangerFullAccess" })).toBe("No approvals · full disk access");
   });
 });

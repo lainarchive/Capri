@@ -32,7 +32,7 @@ const SECRETS = [
 describe("the report's lines", () => {
   it("name only the allow-listed facts, in fixed words", () => {
     expect(reportLines(plain).map((l) => l.text)).toEqual([
-      "Relay 1.2.4",
+      "Capri 1.2.4",
       "macOS 15.6.1 (aarch64)",
       "Display language: en",
       "Runs: on this computer",
@@ -80,7 +80,7 @@ describe("the report's lines", () => {
       expect(decodeURIComponent(url)).not.toContain(s);
     }
     // what is left is exactly what passed its check
-    expect(lines.map((l) => l.text)).toEqual(["Relay 1.2.4", "macOS 15.6", "CLIs found: claude"]);
+    expect(lines.map((l) => l.text)).toEqual(["Capri 1.2.4", "macOS 15.6", "CLIs found: claude"]);
   });
 
   it("an unknown system, language or mode is left out, not guessed", () => {
@@ -93,13 +93,13 @@ describe("the body and the address", () => {
   it("holds only the ticked lines; unticking one takes it out of the address", () => {
     const lines = reportLines(plain);
     const all = reportBody(lines, ALL);
-    expect(all).toContain("- Relay 1.2.4");
+    expect(all).toContain("- Capri 1.2.4");
     expect(all).toContain("- Display language: en");
     const fewer = reportBody(lines, new Set<ReportLineId>(["version", "system", "mode", "clis"]));
     expect(fewer).not.toContain("Display language");
     expect(reportUrl(fewer)).not.toBe(reportUrl(all));
-    expect(reportUrl(all).startsWith(`${ISSUE_URL}?title=Relay%3A%20&body=`)).toBe(true);
-    expect(reportUrl(all).endsWith("&labels=relay")).toBe(true);
+    expect(reportUrl(all).startsWith(`${ISSUE_URL}?title=Capri%3A%20&body=`)).toBe(true);
+    expect(reportUrl(all).endsWith("&labels=capri")).toBe(true);
     expect(decodeURIComponent(reportUrl(all).split("&body=")[1]!.split("&labels=")[0]!)).toBe(all);
   });
 
@@ -140,7 +140,7 @@ describe("the body and the address", () => {
     // every escape is whole
     expect(() => decodeURIComponent(url)).not.toThrow();
     // the environment lines always stay
-    expect(body).toContain("- Relay 1.2.4");
+    expect(body).toContain("- Capri 1.2.4");
   });
 
   it("a cap too small for anything leaves lines out from the end, never cuts one", () => {

@@ -5,7 +5,7 @@ export default defineConfig({
   clearScreen: false,
   // scripts/e2e-shards.sh starts several dev servers at once: each gets its own dep-optimizer cache so they never
   // write one node_modules/.vite together. Unset, Vite's default applies.
-  cacheDir: process.env.RELAY_VITE_CACHE_DIR || undefined,
+  cacheDir: process.env.CAPRI_VITE_CACHE_DIR || undefined,
   server: { port: 5207, strictPort: true },
   test: { environment: "node", include: ["src/**/*.test.ts", "src/**/*.test.tsx", "scripts/**/*.test.mjs"] },
 } as never);

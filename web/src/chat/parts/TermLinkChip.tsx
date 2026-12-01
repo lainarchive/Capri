@@ -1,9 +1,9 @@
-// A Relay terminal link (`omher://terminal/<id>`) wherever Relay draws links: a Relay chip. The Relay mark, then the
+// A Capri terminal link (`omher://terminal/<id>`) wherever Capri draws links: a Capri chip. The Capri mark, then the
 // session's CLI mark, its title and a live state dot (working: output flowing; news: it rang or reported done unseen,
 // so it may have finished or be waiting; waiting: idle at its prompt; done: ended with 0; ended: ended otherwise, failed, or paused after a restart). A click opens the session. A link
 // whose session is not in this computer's TERMINALS reads "Terminal not on this computer" and opens nothing.
 import { memo, type MouseEvent } from "react";
-import logo from "../../assets/relay-mark.png";
+import logo from "../../assets/capri-mark.png";
 import { t, type Key } from "../../i18n";
 import { getStore } from "../../state/store";
 import { isNews, termFallbackName, termMarkAgent, type SessionRec, type Unseen } from "../../sessions/agents";

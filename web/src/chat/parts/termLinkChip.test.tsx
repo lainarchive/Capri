@@ -49,7 +49,7 @@ describe("the terminal link chip's state", () => {
 });
 
 describe("terminal links in messages", () => {
-  it("a bare link in agent-chat markdown is a Relay chip; one not on this computer says so", () => {
+  it("a bare link in agent-chat markdown is a Capri chip; one not on this computer says so", () => {
     const out = html("Look at omher://terminal/abcdefgh23 please.");
     expect(out).toContain('data-testid="term-link-chip"');
     expect(out).toContain('data-state="gone"');

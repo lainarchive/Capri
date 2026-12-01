@@ -241,13 +241,13 @@ describe("every writer to a terminal's program goes through writePty", () => {
 
   it("each writer names who wrote: the TERMINALS rows' six and the bottom panel's three", () => {
     const count = (f: string) => (readFileSync(join(SRC, f), "utf-8").match(/\bwritePty\(/g) ?? []).length;
-    // the person's own keys, and `omherTypes`, which everything omher itself types goes through (rule 68's refusal)
-    expect(count("sessions/sessions.ts")).toBe(1);
+    // the person's own keys, and `appTypes`, which everything the app types goes through
+    expect(count("sessions/sessions.ts")).toBe(2);
     expect(count("terminal/terms.ts")).toBe(3);
     const sessions = readFileSync(join(SRC, "sessions/sessions.ts"), "utf-8");
     expect(sessions).toContain('traceOf(id, () => (passiveReport(d) ? "report" : keyOrPaste()))');
-    expect(sessions).toContain("return writePty(io, pty, data, traceOf(id, by));");
-    for (const by of ['omherTypes(id, t.io, t.hostId, text, "drop")', 'omherTypes(id, t.io, pty, d, "answer")', 'omherTypes(id, t.io, pty, `${line}\\r`, "restore")'])
+    expect(sessions).toMatch(/const appTypes = \(id: string, io: TermIo, pty: number, data: string, by: Writer\): Promise<void> =>\s+writePty\(io, pty, data, traceOf\(id, by\)\);/);
+    for (const by of ['appTypes(id, t.io, t.hostId, text, "drop")', 'appTypes(id, t.io, pty, d, "answer")', 'appTypes(id, t.io, pty, `${line}\\r`, "restore")'])
       expect(sessions).toContain(by);
     // the facts are read only when the trace is on: traceOf hands writePty a function
     expect(sessions).toContain("const traceOf = (id: string, by: Writer | (() => Writer)) => (): TraceMeta => {");

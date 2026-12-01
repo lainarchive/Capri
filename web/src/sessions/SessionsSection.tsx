@@ -390,11 +390,11 @@ function NewSessionMenu({ onClose, trigger, initialFolder }: { onClose: () => vo
       </Popover>
     );
   return (
-    <Popover open onClose={close} align="left" side={fit?.side ?? "bottom"} width={MENU_W} label={t("term.new")} className={`ss-pop${ready && !fit ? " ss-pop-measuring" : ""}`}>
+    <Popover open onClose={close} align="left" side={fit?.side ?? "bottom"} width={MENU_W} label={t("sessions.new")} className={`ss-pop${ready && !fit ? " ss-pop-measuring" : ""}`}>
       <div
         ref={box}
         role="menu"
-        aria-label={t("term.new")}
+        aria-label={t("sessions.new")}
         data-testid="session-menu"
         onKeyDown={(e) => {
           // inside Shell ▸: Esc and ← close the list only, back on its chevron
@@ -419,7 +419,7 @@ function NewSessionMenu({ onClose, trigger, initialFolder }: { onClose: () => vo
           next?.scrollIntoView({ block: "nearest" });
         }}
       >
-        <div className="ss-h">{t("term.new")}</div>
+        <div className="ss-h">{t("sessions.new")}</div>
         {agents === null && <div className="ss-empty">{t("ss.lookingAgents")}</div>}
         <button
           type="button"
@@ -789,7 +789,7 @@ function PastList({ agent, folder, onBack, onPick }: { agent: PastAgent; folder:
   );
 }
 
-/** The coding agents the New session tooltip names: every agent the shell offers (in menu order) but oh-my-hermes,
+/** The coding agents the New session tooltip names: every agent the shell offers (in menu order),
  *  which stays in the + menu. */
 const coding = (a: AgentInfo) => a.id !== "omh";
 

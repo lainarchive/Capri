@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getRestarts } from "./restart";
 import "./sidebar.css";
-import logo from "../assets/relay-mark.png";
+import logo from "../assets/capri-mark.png";
 import { selectAsks, selectSidebarBots, useStore } from "../state/store";
 import { openNewSessionMenu, SessionList, SessionsHeader } from "../sessions/SessionsSection";
 import { CalendarIcon, GearIcon, GridIcon, IconButton, PlugIcon, PlusIcon, SearchIcon } from "../ui";

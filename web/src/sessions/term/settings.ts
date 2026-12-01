@@ -104,7 +104,7 @@ export interface TermSettings {
   /** Two TERMINALS rows' Claude Code or Codex editing the same file within 10 minutes mark both rows and list the pair
    *  in Needs you (editOverlap.ts, rule 64). Off: the shell takes no edited path from the tails at all. On by default. */
   overlapWarn: boolean;
-  /** A TERMINALS Claude Code omher starts carries hooks that report its turn and approval boundaries to omher's relay
+  /** A TERMINALS Claude Code omher starts carries hooks that report its turn and approval boundaries to omher's capri
    *  (src-tauri/src/claude_hooks.rs, rule 66; macOS and Linux outside an AppImage). Off: its `--settings` holds no
    *  hooks key and no hook record is read. Off by default: that Claude Code adds these hooks beside the person's own is
    *  from its documentation, not observed in a session (review S4). */
