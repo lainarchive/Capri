@@ -70,7 +70,7 @@ describe("Settings search: matching and ranking", () => {
   });
 
   it("offers each agent's page and its settings under the agent's name", () => {
-    expect(titles("kami")[0]).toBe("Kami · Agents");
+    expect(titles("kami")[0]).toBe("Kami · Relay");
     expect(titles("persona")).toContain("Persona · Kami");
     expect(titles("main model")).toEqual(["Main chat model · Kami"]);
     expect(titles("persona", ctx({ bots: [] }))).toEqual([]);
