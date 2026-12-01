@@ -107,23 +107,39 @@ async fn project_path(project: &Path, path: &str) -> Result<PathBuf> {
 }
 
 async fn status_entries(project: &Path) -> Result<(String, Vec<(String, String)>)> {
-    let output = checked(project, &["status", "--porcelain=v1", "-z", "--branch"]).await?;
+    let output = checked(
+        project,
+        &["status", "--porcelain=v1", "-z", "--branch", "--untracked-files=all"],
+    )
+    .await?;
     let raw = String::from_utf8_lossy(&output.stdout);
     let mut parts = raw.split('\0');
     let header = parts.next().unwrap_or_default();
     let branch = header
-        .lines()
-        .find_map(|line| line.strip_prefix("# branch.head "))
+        .strip_prefix("## ")
+        .map(|line| {
+            if line == "HEAD (no branch)" {
+                return "";
+            }
+            let line = line.strip_suffix(" (no branch)").unwrap_or(line);
+            line.strip_prefix("No commits yet on ")
+                .unwrap_or_else(|| line.split("...").next().unwrap_or(line))
+        })
         .unwrap_or("")
         .to_owned();
     let mut entries = Vec::new();
-    for entry in parts {
+    while let Some(entry) = parts.next() {
         if entry.len() < 4 {
             continue;
         }
         let state = entry[..2].to_owned();
         let path = entry[3..].to_owned();
         entries.push((state, path));
+        if entry.as_bytes().first().is_some_and(|state| matches!(*state, b'R' | b'C'))
+            || entry.as_bytes().get(1).is_some_and(|state| matches!(*state, b'R' | b'C'))
+        {
+            parts.next();
+        }
     }
     Ok((branch, entries))
 }
@@ -133,14 +149,25 @@ pub async fn status(project: &Path) -> Result<Value> {
     let output = checked(project, &["status", "--porcelain=v1", "-b"]).await?;
     let header = text(&output);
     let ahead = ahead_count(&header);
-    let numstat = checked(project, &["diff", "--numstat", "HEAD"]).await?;
+    let has_head = run(project, &["rev-parse", "--verify", "HEAD"]).await?.status.success();
+    let mut numstats = Vec::new();
+    if has_head {
+        numstats.push(checked(project, &["diff", "--numstat", "HEAD"]).await?.stdout);
+    } else {
+        numstats.push(checked(project, &["diff", "--cached", "--numstat"]).await?.stdout);
+        numstats.push(checked(project, &["diff", "--numstat"]).await?.stdout);
+    }
     let mut counts = BTreeMap::<String, (u64, u64)>::new();
-    for line in String::from_utf8_lossy(&numstat.stdout).lines() {
-        let mut fields = line.splitn(3, '\t');
-        let added = fields.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-        let removed = fields.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-        if let Some(path) = fields.next() {
-            counts.insert(path.into(), (added, removed));
+    for numstat in numstats {
+        for line in String::from_utf8_lossy(&numstat).lines() {
+            let mut fields = line.splitn(3, '\t');
+            let added = fields.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            let removed = fields.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            if let Some(path) = fields.next() {
+                let count = counts.entry(path.into()).or_default();
+                count.0 += added;
+                count.1 += removed;
+            }
         }
     }
     let mut files = Vec::new();
@@ -204,10 +231,26 @@ pub async fn revert(project: &Path, path: &str) -> Result<()> {
     let target = project_path(project, path).await?;
     let listing = run(project, &["ls-files", "--error-unmatch", "--", path]).await?;
     if listing.status.success() {
-        checked(project, &["restore", "--source=HEAD", "--staged", "--worktree", "--", path]).await?;
+        let revision = format!("HEAD:{path}");
+        if run(project, &["cat-file", "-e", &revision]).await?.status.success() {
+            checked(project, &["restore", "--source=HEAD", "--staged", "--worktree", "--", path]).await?;
+        } else {
+            checked(project, &["rm", "--cached", "--force", "--", path]).await?;
+            if let Ok(metadata) = fs::symlink_metadata(&target).await {
+                if metadata.is_dir() {
+                    fs::remove_dir_all(target).await?;
+                } else {
+                    fs::remove_file(target).await?;
+                }
+            }
+        }
     } else {
-        if fs::symlink_metadata(&target).await.is_ok() {
-            fs::remove_file(target).await?;
+        if let Ok(metadata) = fs::symlink_metadata(&target).await {
+            if metadata.is_dir() {
+                fs::remove_dir_all(target).await?;
+            } else {
+                fs::remove_file(target).await?;
+            }
         }
     }
     Ok(())
@@ -231,12 +274,30 @@ pub async fn push(project: &Path) -> Result<Option<String>> {
 
 pub async fn remove_worktree(worktree: &ThreadWorktree) -> Result<bool> {
     let path = Path::new(&worktree.path);
+    if !fs::try_exists(path).await? {
+        checked(Path::new(&worktree.repo), &["worktree", "prune"]).await?;
+        return Ok(true);
+    }
     let output = checked(path, &["status", "--porcelain=v1", "-z"]).await?;
     if !output.stdout.is_empty() {
         return Ok(false);
     }
     checked(Path::new(&worktree.repo), &["worktree", "remove", &worktree.path]).await?;
     Ok(true)
+}
+
+pub async fn remove_worktree_force(worktree: &ThreadWorktree) -> Result<()> {
+    let path = Path::new(&worktree.path);
+    if !fs::try_exists(path).await? {
+        checked(Path::new(&worktree.repo), &["worktree", "prune"]).await?;
+    } else {
+        checked(
+            Path::new(&worktree.repo),
+            &["worktree", "remove", "--force", &worktree.path],
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 pub fn github_compare_url(remote: &str, branch: &str) -> Option<String> {
@@ -254,8 +315,16 @@ pub fn github_compare_url(remote: &str, branch: &str) -> Option<String> {
     if owner.is_empty() || name.is_empty() || parts.next().is_some() {
         return None;
     }
-    let branch = url::form_urlencoded::byte_serialize(branch.as_bytes()).collect::<String>();
-    Some(format!("https://github.com/{owner}/{name}/compare/{branch}?expand=1"))
+    let mut url = url::Url::parse("https://github.com").ok()?;
+    {
+        let mut segments = url.path_segments_mut().ok()?;
+        segments.clear().push(owner).push(name).push("compare");
+        for segment in branch.split('/') {
+            segments.push(segment);
+        }
+    }
+    url.query_pairs_mut().append_pair("expand", "1");
+    Some(url.into())
 }
 
 #[cfg(test)]
@@ -265,7 +334,8 @@ mod tests {
     use tokio::{fs, process::Command};
 
     use super::{
-        create_worktree, diff, github_compare_url, remove_worktree, revert, status, commit,
+        create_worktree, diff, github_compare_url, remove_worktree, remove_worktree_force, revert,
+        status, commit,
     };
 
     async fn git(path: &Path, args: &[&str]) -> String {
@@ -330,6 +400,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn status_parses_the_v1_branch_header_and_renamed_path_once() {
+        let repository = repo().await;
+        let branch = git(repository.path(), &["branch", "--show-current"]).await;
+        git(repository.path(), &["mv", "tracked.txt", "renamed.txt"]).await;
+
+        let listed = status(repository.path()).await.expect("status");
+        assert_eq!(listed["branch"], branch);
+        let paths = listed["files"].as_array().expect("files")
+            .iter().map(|file| file["path"].as_str().expect("path").to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(paths, ["renamed.txt"]);
+    }
+
+    #[tokio::test]
+    async fn status_returns_no_branch_name_for_detached_head() {
+        let repository = repo().await;
+        git(repository.path(), &["switch", "--detach", "HEAD"]).await;
+        assert_eq!(status(repository.path()).await.expect("status")["branch"], "");
+    }
+
+    #[tokio::test]
+    async fn status_parses_the_unborn_branch_header() {
+        let repository = tempfile::tempdir().expect("repository");
+        git(repository.path(), &["init", "-q"]).await;
+        let branch = git(repository.path(), &["symbolic-ref", "--short", "HEAD"]).await;
+        assert_eq!(status(repository.path()).await.expect("status")["branch"], branch);
+    }
+
+    #[tokio::test]
+    async fn untracked_files_in_new_directories_are_listed_and_revertable() {
+        let repository = repo().await;
+        let path = repository.path().join("new-dir/nested.txt");
+        fs::create_dir_all(path.parent().expect("parent")).await.expect("directory");
+        fs::write(&path, "one\ntwo\n").await.expect("file");
+
+        let listed = status(repository.path()).await.expect("status");
+        let file = listed["files"].as_array().expect("files").iter()
+            .find(|file| file["path"] == "new-dir/nested.txt").expect("nested file");
+        assert_eq!(file["added"], 2);
+        revert(repository.path(), "new-dir/nested.txt").await.expect("revert nested file");
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn revert_removes_a_staged_file_that_is_not_in_head() {
+        let repository = repo().await;
+        let path = repository.path().join("staged-new.txt");
+        fs::write(&path, "new\n").await.expect("file");
+        git(repository.path(), &["add", "staged-new.txt"]).await;
+
+        revert(repository.path(), "staged-new.txt").await.expect("revert staged addition");
+        assert!(!path.exists());
+        assert_eq!(git(repository.path(), &["status", "--porcelain"]).await, "");
+    }
+
+    #[tokio::test]
     async fn status_counts_ahead_commits_when_the_branch_is_also_behind() {
         let repository = repo().await;
         let remote = tempfile::tempdir().expect("remote directory");
@@ -384,15 +510,43 @@ mod tests {
         assert!(Path::new(&dirty.path).exists());
     }
 
+    #[tokio::test]
+    async fn missing_worktree_is_pruned_and_reported_removed() {
+        let repository = repo().await;
+        let data = tempfile::tempdir().expect("data directory");
+        let worktree = create_worktree(data.path(), repository.path(), "thread-missing", "Missing")
+            .await.expect("worktree");
+        fs::remove_dir_all(&worktree.path).await.expect("remove worktree directory");
+
+        assert!(remove_worktree(&worktree).await.expect("pruned worktree"));
+        let listed = git(repository.path(), &["worktree", "list", "--porcelain"]).await;
+        assert!(!listed.contains(&worktree.path));
+    }
+
+    #[tokio::test]
+    async fn force_remove_discards_a_failed_compare_worktree_without_deleting_branch() {
+        let repository = repo().await;
+        let data = tempfile::tempdir().expect("data directory");
+        let worktree = create_worktree(data.path(), repository.path(), "thread-force", "Force").await.expect("worktree");
+        fs::write(Path::new(&worktree.path).join("partial.txt"), "partial").await.expect("dirty file");
+        remove_worktree_force(&worktree).await.expect("force remove");
+        assert!(!Path::new(&worktree.path).exists());
+        assert_eq!(git(repository.path(), &["branch", "--list", &worktree.branch]).await, worktree.branch);
+    }
+
     #[test]
     fn github_compare_url_supports_https_and_ssh_remotes() {
         assert_eq!(
             github_compare_url("https://github.com/owner/repo.git", "capri/topic"),
-            Some("https://github.com/owner/repo/compare/capri%2Ftopic?expand=1".into())
+            Some("https://github.com/owner/repo/compare/capri/topic?expand=1".into())
         );
         assert_eq!(
             github_compare_url("git@github.com:owner/repo.git", "capri/topic"),
-            Some("https://github.com/owner/repo/compare/capri%2Ftopic?expand=1".into())
+            Some("https://github.com/owner/repo/compare/capri/topic?expand=1".into())
+        );
+        assert_eq!(
+            github_compare_url("https://github.com/owner/repo.git", "capri/a branch#1"),
+            Some("https://github.com/owner/repo/compare/capri/a%20branch%231?expand=1".into())
         );
         assert_eq!(github_compare_url("https://gitlab.com/owner/repo.git", "topic"), None);
     }

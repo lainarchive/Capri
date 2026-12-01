@@ -35,12 +35,10 @@
   "devDependencies": {
     "@playwright/test": "^1",
     "@tauri-apps/cli": "^2",
-    "@testing-library/react": "^16.3.3",
     "@types/node": "^26.6.6",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "@vitejs/plugin-react": "^5",
-    "happy-dom": "^21.0.4",
     "typescript": "^5",
     "vite": "^7",
     "vitest": "^3"

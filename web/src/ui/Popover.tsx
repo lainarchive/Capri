@@ -1,5 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
+export function choosePopoverPlacement(
+  anchor: { top: number; bottom: number },
+  popoverHeight: number,
+  viewportHeight: number,
+): "top" | "bottom" {
+  const below = viewportHeight - anchor.bottom;
+  return below >= popoverHeight || below >= anchor.top ? "bottom" : "top";
+}
+
 /**
  * Anchored popover: render it inside a `position: relative` wrapper next to its trigger.
  * Closes on outside click and on Escape; `onClose` gets which one, so a trigger can take focus back on Escape.
@@ -37,9 +46,7 @@ export function Popover({
     if (!popover || !anchor) return;
     const anchorRect = anchor.getBoundingClientRect();
     const popoverRect = popover.getBoundingClientRect();
-    const below = window.innerHeight - anchorRect.bottom;
-    const above = anchorRect.top;
-    setPlacement(below >= popoverRect.height || below >= above ? "bottom" : "top");
+    setPlacement(choosePopoverPlacement(anchorRect, popoverRect.height, window.innerHeight));
   }, [open, side]);
   useEffect(() => {
     if (!open) return;

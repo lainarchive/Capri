@@ -17,6 +17,7 @@ import { newer, older, onFirstLine, onLastLine, type Recall, type Step } from ".
 import { useVoiceMic } from "../voice/useVoiceMic";
 import { insertTranscript } from "../voice/voice";
 import { ThreadAccess } from "./ThreadAccess";
+import { compareRouteFor } from "./compareRoute";
 
 const MAX_H = 200;
 
@@ -126,11 +127,9 @@ export function Composer({
   const [compareOpen, setCompareOpen] = useState(false);
   const [compareText, setCompareText] = useState("");
   const [secondRoute, setSecondRoute] = useState<{ provider: string; model: string } | null>(null);
-  const modelOptions = store.models[bot.name];
-  const currentRoute = {
-    provider: store.chats[bot.name]?.provider || modelOptions?.current.provider || bot.provider,
-    model: store.chats[bot.name]?.model || modelOptions?.current.model || bot.model,
-  };
+  const modelBot = threadAccess?.bot ?? bot.name;
+  const modelOptions = store.models[modelBot];
+  const currentRoute = compareRouteFor(bot.name, store.chats, modelOptions, bot);
   const compareRoutes = modelOptions?.providers.flatMap((provider) =>
     provider.models.map((model) => ({ provider: provider.slug, model })),
   ) ?? [];
@@ -140,7 +139,7 @@ export function Composer({
     setSecondRoute(modelOptions ? second : null);
     setCompareText(initialText);
     setCompareOpen(true);
-    if (!modelOptions) void store.loadModels(bot.name);
+    if (!modelOptions) void store.loadModels(modelBot);
   };
   useEffect(() => {
     if (compareOpen && modelOptions && !secondRoute) {

@@ -1,5 +1,4 @@
-// @vitest-environment happy-dom
-import { render, screen } from "@testing-library/react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { GitWorkspace, shouldWaitForWorktrees } from "./PanelTabs";
 
@@ -13,14 +12,15 @@ describe("DiffTab worktree loading", () => {
   });
 
   it("renders the workspace files returned by git.status", () => {
-    render(<GitWorkspace
+    const html = renderToStaticMarkup(<GitWorkspace
       status={{ branch: "capri/task", ahead: 0, files: [{ path: "src/main.rs", status: " M", added: 2, removed: 1 }] }}
       compareUrl={null}
       onRevert={vi.fn()}
       onCommit={vi.fn()}
       onPush={vi.fn()}
     />);
-    expect(screen.getByTestId("git-workspace-file").textContent).toContain("src/main.rs");
-    expect(screen.getByTestId("git-workspace").textContent).toContain("1 file");
+    expect(html).toContain("data-testid=\"git-workspace-file\"");
+    expect(html).toContain("src/main.rs");
+    expect(html).toContain("1 file");
   });
 });

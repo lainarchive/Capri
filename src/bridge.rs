@@ -442,7 +442,8 @@ async fn prepare_compare(
         _ => Mode::Build,
     };
     let mut rows = Vec::new();
-    let mut ids = Vec::new();
+    let mut threads = Vec::new();
+    let mut worktrees = Vec::new();
     for route in routes {
         let mut thread = Thread::new(title.clone(), project_dir.clone(), vec![route.clone()]);
         thread.agent_id = Some(agent.id.clone());
@@ -450,36 +451,82 @@ async fn prepare_compare(
         thread.mode = mode;
         if request.get("worktree").and_then(Value::as_bool) == Some(true) {
             let Some(project) = thread.project_dir.as_deref() else {
+                rollback_compare(state, &[], &worktrees).await;
                 return Err(("bad_request", "This folder isn't a git repository.".into()));
             };
-            let worktree = crate::git::create_worktree(state.store.data_dir(), std::path::Path::new(project), &thread.id, &thread.title)
-                .await.map_err(|error| ("bad_request", error.to_string()))?;
+            let worktree = match crate::git::create_worktree(
+                state.store.data_dir(),
+                std::path::Path::new(project),
+                &thread.id,
+                &thread.title,
+            )
+            .await
+            {
+                Ok(worktree) => worktree,
+                Err(error) => {
+                    rollback_compare(state, &[], &worktrees).await;
+                    let message = error.to_string();
+                    return Err((
+                        "bad_request",
+                        message
+                            .strip_prefix("Invalid request: ")
+                            .unwrap_or(&message)
+                            .to_owned(),
+                    ));
+                }
+            };
             thread.project_dir = Some(worktree.path.clone());
+            worktrees.push(worktree.clone());
             thread.worktree = Some(worktree);
         }
-        ids.push(thread.id.clone());
         rows.push(json!({
             "thread":thread.id,"title":thread.title,"cwd":thread.project_dir.as_deref().unwrap_or(""),
             "started_at":thread.created_at as f64 / 1000.0,"running":false,"needs":false,"auto_approve":false,
             "message_count":0,"preview":"","last":thread.updated_at as f64 / 1000.0,
             "provider":route.provider_id,"model":route.model,"compare_group":group,"worktree":thread.worktree
         }));
-        state.store.state.lock().await.threads.push(thread);
+        threads.push(thread);
     }
-    {
-        let stored = state.store.state.lock().await;
-        state.store.save(&stored).await.map_err(|error| ("internal", error.to_string()))?;
+    let ids = threads.iter().map(|thread| thread.id.clone()).collect::<Vec<_>>();
+    let save_result = {
+        let mut stored = state.store.state.lock().await;
+        stored.threads.extend(threads);
+        state.store.save(&stored).await
+    };
+    if let Err(error) = save_result {
+        rollback_compare(state, &ids, &worktrees).await;
+        return Err(("internal", error.to_string()));
+    }
+    let mut pending = Vec::new();
+    for id in &ids {
+        let send_request = json!({"bot":bot,"session":id,"text":text});
+        match prepare_send(state, runtime, outgoing, &send_request).await {
+            Ok((_, Some(turn))) => pending.push(turn),
+            Ok((_, None)) => {}
+            Err(error) => {
+                rollback_compare(state, &ids, &worktrees).await;
+                return Err(error);
+            }
+        }
     }
     for id in &ids {
         send_event(outgoing, json!({"event":"thread.added","bot":bot,"thread":id,"title":title}));
     }
-    let mut pending = Vec::new();
-    for id in ids {
-        let send_request = json!({"bot":bot,"session":id,"text":text});
-        let (_, turn) = prepare_send(state, runtime, outgoing, &send_request).await?;
-        if let Some(turn) = turn { pending.push(turn); }
-    }
     Ok((json!({"threads":rows}), pending))
+}
+
+async fn rollback_compare(state: &AppState, ids: &[String], worktrees: &[crate::store::ThreadWorktree]) {
+    for id in ids {
+        crate::api::interrupt_bridge_thread(state, id).await;
+    }
+    {
+        let mut stored = state.store.state.lock().await;
+        stored.threads.retain(|thread| !ids.contains(&thread.id));
+        let _ = state.store.save(&stored).await;
+    }
+    for worktree in worktrees {
+        let _ = crate::git::remove_worktree_force(worktree).await;
+    }
 }
 
 async fn take_attachments(
@@ -1782,17 +1829,19 @@ async fn thread_remove(
     if runtime.inner.lock().await.active.contains(id) {
         return Err(("busy", "Stop the thread before removing it.".into()));
     }
-    let mut stored = state.store.state.lock().await;
-    let target = stored
-        .threads
-        .iter()
-        .position(|thread| {
-            thread.id == id
-                && thread.agent_id.as_deref() == Some(agent.id.as_str())
-                && thread.title != "Bot Chat"
-        })
-        .ok_or(("not_found", "Thread not found.".into()))?;
-    let worktree = stored.threads[target].worktree.clone();
+    let worktree = {
+        let stored = state.store.state.lock().await;
+        let target = stored
+            .threads
+            .iter()
+            .position(|thread| {
+                thread.id == id
+                    && thread.agent_id.as_deref() == Some(agent.id.as_str())
+                    && thread.title != "Bot Chat"
+            })
+            .ok_or(("not_found", "Thread not found.".into()))?;
+        stored.threads[target].worktree.clone()
+    };
     let kept_worktree = if let Some(worktree) = worktree {
         if crate::git::remove_worktree(&worktree)
             .await
@@ -1805,6 +1854,16 @@ async fn thread_remove(
     } else {
         None
     };
+    let mut stored = state.store.state.lock().await;
+    let target = stored
+        .threads
+        .iter()
+        .position(|thread| {
+            thread.id == id
+                && thread.agent_id.as_deref() == Some(agent.id.as_str())
+                && thread.title != "Bot Chat"
+        })
+        .ok_or(("not_found", "Thread not found.".into()))?;
     stored.threads.remove(target);
     state
         .store
@@ -3173,6 +3232,87 @@ mod tests {
         );
         assert!(!stored.threads.iter().any(|thread| thread.id == sibling_id));
         drop(stored);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn compare_rollback_removes_created_threads_and_worktrees_but_keeps_branches() {
+        async fn git(project: &Path, args: &[&str]) -> String {
+            let output = tokio::process::Command::new("git").current_dir(project).args(args).output().await.expect("git");
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        }
+
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project repository");
+        let (state, server) = mock_chat_state(data.path(), project.path(), Vec::new()).await;
+        git(project.path(), &["init", "-q"]).await;
+        git(project.path(), &["config", "user.name", "Capri Test"]).await;
+        git(project.path(), &["config", "user.email", "capri-test@example.test"]).await;
+        tokio::fs::write(project.path().join("base.txt"), "base\n").await.expect("base file");
+        git(project.path(), &["add", "base.txt"]).await;
+        git(project.path(), &["commit", "-qm", "base"]).await;
+        let worktree = crate::git::create_worktree(data.path(), project.path(), "compare-thread", "Compare")
+            .await.expect("worktree");
+        let mut thread = Thread::new("Compare".into(), Some(worktree.path.clone()), Vec::new());
+        thread.agent_id = Some("bot".into());
+        thread.worktree = Some(worktree.clone());
+        let id = thread.id.clone();
+        state.store.state.lock().await.threads.push(thread);
+
+        rollback_compare(&state, std::slice::from_ref(&id), std::slice::from_ref(&worktree)).await;
+
+        assert!(!Path::new(&worktree.path).exists());
+        assert_eq!(git(project.path(), &["branch", "--list", &worktree.branch]).await, worktree.branch);
+        assert!(!state.store.state.lock().await.threads.iter().any(|thread| thread.id == id));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn thread_removal_archives_clean_worktrees_and_reports_dirty_ones() {
+        async fn git(project: &Path, args: &[&str]) -> String {
+            let output = tokio::process::Command::new("git").current_dir(project).args(args).output().await.expect("git");
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        }
+
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project repository");
+        let (state, server) = mock_chat_state(data.path(), project.path(), Vec::new()).await;
+        git(project.path(), &["init", "-q"]).await;
+        git(project.path(), &["config", "user.name", "Capri Test"]).await;
+        git(project.path(), &["config", "user.email", "capri-test@example.test"]).await;
+        tokio::fs::write(project.path().join("base.txt"), "base\n").await.expect("base file");
+        git(project.path(), &["add", "base.txt"]).await;
+        git(project.path(), &["commit", "-qm", "base"]).await;
+        let clean = crate::git::create_worktree(data.path(), project.path(), "clean-id", "Clean")
+            .await.expect("clean worktree");
+        let mut thread = Thread::new("Clean".into(), Some(clean.path.clone()), Vec::new());
+        thread.id = "clean-id".into();
+        thread.agent_id = Some("bot".into());
+        thread.worktree = Some(clean.clone());
+        state.store.state.lock().await.threads.push(thread);
+
+        let clean_result = thread_remove(&state, &BridgeRuntime::default(), &json!({"bot":"bot","thread":"clean-id"}))
+            .await.expect("remove clean thread");
+        assert!(clean_result.get("kept_worktree").is_none());
+        assert!(!Path::new(&clean.path).exists());
+
+        let dirty = crate::git::create_worktree(data.path(), project.path(), "dirty-id", "Dirty")
+            .await.expect("dirty worktree");
+        tokio::fs::write(Path::new(&dirty.path).join("change.txt"), "keep\n").await.expect("dirty file");
+        let mut thread = Thread::new("Dirty".into(), Some(dirty.path.clone()), Vec::new());
+        thread.id = "dirty-id".into();
+        thread.agent_id = Some("bot".into());
+        thread.worktree = Some(dirty.clone());
+        state.store.state.lock().await.threads.push(thread);
+
+        let dirty_result = thread_remove(&state, &BridgeRuntime::default(), &json!({"bot":"bot","thread":"dirty-id"}))
+            .await.expect("remove dirty thread");
+        assert_eq!(dirty_result["kept_worktree"], dirty.path);
+        assert!(Path::new(&dirty.path).exists());
+        assert!(git(project.path(), &["branch", "--list", &clean.branch]).await.contains(&clean.branch));
+        assert!(git(project.path(), &["branch", "--list", &dirty.branch]).await.contains(&dirty.branch));
         server.abort();
     }
 

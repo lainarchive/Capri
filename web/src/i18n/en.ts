@@ -1781,6 +1781,7 @@ export const en = {
   "pn.worktrees": "Worktrees",
   "pn.diff": "Diff",
   "pn.review": "Review",
+  "pn.branch": "Branch",
   "pn.turnChanges": "Turn changes",
   "pn.undoTurn": "Undo turn",
   "pn.workspaceChanges": "Workspace changes",

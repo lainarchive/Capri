@@ -281,6 +281,11 @@
   font-size: 11px;
   line-height: 1.55;
 }
+.pn-tree-indent {
+  margin-inline-start: 10px;
+  border-inline-start: 1px solid var(--line-soft);
+  padding-inline-start: 6px;
+}
 .df-f {
   display: flex;
   justify-content: space-between;

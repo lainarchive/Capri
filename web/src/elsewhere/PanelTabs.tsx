@@ -1,6 +1,6 @@
 // Right panel tabs next to Details: Terminal, Schedule, Worktrees, Diff. Everything here is read-only:
 // the bot runs things, omher shows what it ran and what it changed.
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
 import type { Bot, Routine, TerminalRun, Worktree, WorktreeDiff } from "../lib/protocol";
 import { getStore, useStore } from "../state/store";
 import { changedFiles } from "../chat/changedFiles";
@@ -698,13 +698,45 @@ export function GitWorkspace({
   onRevert,
   onCommit,
   onPush,
+  selectedPath,
+  fileDiff,
+  onSelectFile,
 }: {
   status: GitStatus;
   compareUrl: string | null;
   onRevert: (path: string) => void;
   onCommit: () => void;
   onPush: () => void;
+  selectedPath?: string | null;
+  fileDiff?: string;
+  onSelectFile?: (path: string) => void;
 }) {
+  const renderFiles = (files: GitStatus["files"]) => files.map((file) => (
+    <div key={file.path} className="pn-turn-file" data-testid="git-workspace-file">
+      {onSelectFile ? <button type="button" className="df-f" aria-expanded={selectedPath === file.path} onClick={() => onSelectFile(file.path)}>{file.path} <span>{file.status.trim() || "M"} · +{file.added} −{file.removed}</span></button> : <div className="df-f">{file.path}<span>+{file.added} −{file.removed}</span></div>}
+      <button type="button" className="ui-btn" onClick={() => onRevert(file.path)}>{t("pn.revert")}</button>
+      {selectedPath === file.path && fileDiff !== undefined && <pre className="pn-diff" data-testid="review-file-diff">{fileDiff}</pre>}
+    </div>
+  ));
+  type Directory = { folders: Map<string, Directory>; files: GitStatus["files"] };
+  const tree: Directory = { folders: new Map(), files: [] };
+  for (const file of status.files) {
+    const parts = file.path.split("/");
+    let directory = tree;
+    for (const folder of parts.slice(0, -1)) {
+      let child = directory.folders.get(folder);
+      if (!child) {
+        child = { folders: new Map(), files: [] };
+        directory.folders.set(folder, child);
+      }
+      directory = child;
+    }
+    directory.files.push(file);
+  }
+  const renderTree = (directory: Directory): ReactNode => <>
+    {Array.from(directory.folders.entries()).map(([folder, child]) => <details key={folder}><summary>{folder}</summary><div className="pn-tree-indent">{renderTree(child)}</div></details>)}
+    {renderFiles(directory.files)}
+  </>;
   return (
     <section data-testid="git-workspace">
       <div className="pn-sec">
@@ -713,12 +745,10 @@ export function GitWorkspace({
           {status.files.length === 1 ? t("pn.file1") : t("pn.files", { n: status.files.length })} · +{status.files.reduce((sum, file) => sum + file.added, 0)} −{status.files.reduce((sum, file) => sum + file.removed, 0)}
         </span>
       </div>
-      {status.files.length === 0 ? <div className="pn-empty">{t("pn.nothing")}</div> : status.files.map((file) => (
-        <div key={file.path} className="pn-turn-file" data-testid="git-workspace-file">
-          <div className="df-f">{file.path}<span>+{file.added} −{file.removed}</span></div>
-          <button type="button" className="ui-btn" onClick={() => onRevert(file.path)}>{t("pn.revert")}</button>
-        </div>
-      ))}
+      {onSelectFile && <div className="pn-sec">{t("pn.branch")}: {status.branch}</div>}
+      {status.files.length === 0 ? <div className="pn-empty">{t("pn.nothing")}</div> : onSelectFile
+        ? renderTree(tree)
+        : renderFiles(status.files)}
       <div className="pn-pick">
         <button type="button" className="ui-btn" disabled={!status.files.length} onClick={onCommit}>{t("pn.commit")}</button>
         <button type="button" className="ui-btn" onClick={onPush}>{t("pn.push")}</button>

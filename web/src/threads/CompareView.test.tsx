@@ -1,7 +1,7 @@
-// @vitest-environment happy-dom
-import { fireEvent, render, screen } from "@testing-library/react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { CompareView } from "./CompareView";
+import type { ReactElement } from "react";
 import type { Bot } from "../lib/protocol";
 import type { ThreadRow } from "./types";
 
@@ -24,11 +24,16 @@ describe("CompareView", () => {
       { thread: "a", title: "Compare", cwd: "", started_at: 1, running: false, needs: false, message_count: 1, provider: "p1", model: "m1" },
       { thread: "b", title: "Compare", cwd: "", started_at: 1, running: false, needs: false, message_count: 1, provider: "p2", model: "m2" },
     ];
-    render(<CompareView bot={bot} rows={rows} />);
-    expect(screen.getAllByTestId("compare-column")).toHaveLength(2);
-    expect(screen.getAllByTestId("compare-cost")).toHaveLength(2);
-    expect(screen.getByText("p1 · m1")).toBeTruthy();
-    fireEvent.click(screen.getByTestId("compare-keep-b"));
+    const tree = CompareView({ bot, rows }) as ReactElement<{ children: ReactElement[] }>;
+    const html = renderToStaticMarkup(tree);
+    expect(html.match(/data-testid="compare-column"/g)).toHaveLength(2);
+    expect(html.match(/data-testid="compare-cost"/g)).toHaveLength(2);
+    expect(html).toContain("p1 · m1");
+    const columns = tree.props.children;
+    const secondColumn = columns[1] as ReactElement<{ children: ReactElement[] }>;
+    const header = secondColumn.props.children[0] as ReactElement<{ children: ReactElement[] }>;
+    const keep = header.props.children[3] as ReactElement<{ onClick: () => void }>;
+    keep.props.onClick();
     expect(mocks.keepCompare).toHaveBeenCalledWith("capri", "b");
   });
 });

@@ -10,6 +10,10 @@ export function formatChatCost(cost: number | null): string {
   return `$${cost.toFixed(cost > 0 && cost < 0.01 ? 4 : 2)}`;
 }
 
+export function formatModelUsage(row: ThreadCost["by_model"][number]): string {
+  return `${t("ctx.totals", { input: row.input.toLocaleString(), output: row.output.toLocaleString() })} · ${formatChatCost(row.cost)}`;
+}
+
 export function ContextMeter({ bot, compact = false, session: requestedSession }: { bot: Bot; compact?: boolean; session?: string }) {
   const s = useStore();
   const session = requestedSession ?? s.ui.thread;
@@ -66,10 +70,7 @@ export function ContextMeter({ bot, compact = false, session: requestedSession }
               {cost.by_model.map((row) => (
                 <div key={`${row.provider}:${row.model}`} title={row.cost === null ? t("ctx.noPrice") : undefined}>
                   <span>{row.provider} · {row.model}</span>
-                  <span>{t("ctx.totals", {
-                    input: row.input.toLocaleString(),
-                    output: row.output.toLocaleString(),
-                  })} · {formatChatCost(row.cost)}</span>
+                  <span>{formatModelUsage(row)}</span>
                 </div>
               ))}
               {!cost.by_model.length && <div>{formatChatCost(cost.total)}</div>}
