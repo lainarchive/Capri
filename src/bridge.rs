@@ -894,6 +894,30 @@ async fn dispatch(
                 .map_err(|error| ("not_found", error))?;
             Ok(json!({}))
         }
+        "clarify.respond" => {
+            let bot = bot_param(request)?;
+            let thread_id = chat_thread_id(
+                state,
+                &bot,
+                request.get("session").and_then(Value::as_str),
+                false,
+            )
+            .await?;
+            let request_id = request.get("request_id").and_then(Value::as_str).ok_or((
+                "bad_request",
+                "A clarification request id is required.".into(),
+            ))?;
+            let answer = request
+                .get("answer")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| request.get("answers").map(Value::to_string))
+                .ok_or(("bad_request", "A clarification answer is required.".into()))?;
+            crate::api::respond_bridge_clarification(state, &thread_id, request_id, answer)
+                .await
+                .map_err(|error| ("not_found", error))?;
+            Ok(json!({}))
+        }
         _ => not_available(op),
     }
 }
@@ -1225,6 +1249,12 @@ async fn chat_command(
                 json!({"event":"thread.added","bot":bot,"thread":id,"title":title}),
             );
             format!("Started thread: {title}")
+        }
+        "rewind" => {
+            crate::api::rewind_bridge_thread(state, &thread_id)
+                .await
+                .map_err(|error| ("bad_request", error))?;
+            "Last turn rewound.".to_owned()
         }
         _ => return Err(("bad_request", format!("Unknown command: /{name}"))),
     };

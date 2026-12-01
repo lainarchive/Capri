@@ -134,6 +134,7 @@ pub fn router(store: Store, allowed_hosts: Vec<String>) -> Result<Router> {
         .route("/api/threads/{id}/shell", post(shell_thread))
         .route("/api/threads/{id}/files", get(search_thread_files))
         .route("/api/threads/{id}/compact", post(compact_thread))
+        .route("/api/threads/{id}/rewind", post(rewind_thread))
         .route(
             "/api/threads/{id}/approvals/{call_id}",
             post(resolve_approval),
@@ -958,6 +959,17 @@ async fn stop_thread(
             let _ = sender.send(false);
         }
     }
+    let mut clarifications = state.clarifications.lock().await;
+    let clarification_keys: Vec<_> = clarifications
+        .keys()
+        .filter(|(thread_id, _)| thread_id == &id)
+        .cloned()
+        .collect();
+    for key in clarification_keys {
+        if let Some(sender) = clarifications.remove(&key) {
+            let _ = sender.send(String::new());
+        }
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1358,6 +1370,58 @@ pub(crate) async fn compact_bridge_thread(
         .map_err(|error| error.0.to_string())
 }
 
+async fn rewind_thread(
+    State(state): State<AppState>,
+    PathParam(id): PathParam<String>,
+) -> std::result::Result<Json<Thread>, ApiError> {
+    if lock_running(&state.running).contains_key(&id) {
+        return Err(Error::Busy("Stop the chat before rewinding.".into()).into());
+    }
+    let mut stored = state.store.state.lock().await;
+    let thread = stored
+        .threads
+        .iter_mut()
+        .find(|thread| thread.id == id)
+        .ok_or_else(|| Error::NotFound("Thread not found.".into()))?;
+    let index = thread
+        .messages
+        .iter()
+        .rposition(|message| message.role == "user")
+        .ok_or_else(|| Error::Invalid("There is no user turn to rewind.".into()))?;
+    thread.messages.truncate(index);
+    thread.updated_at = now_ms();
+    let updated = thread.clone();
+    state.store.save(&stored).await?;
+    Ok(Json(updated))
+}
+
+pub(crate) async fn rewind_bridge_thread(
+    state: &AppState,
+    id: &str,
+) -> std::result::Result<(), String> {
+    rewind_thread(State(state.clone()), PathParam(id.to_owned()))
+        .await
+        .map(|_| ())
+        .map_err(|error| error.0.to_string())
+}
+
+pub(crate) async fn respond_bridge_clarification(
+    state: &AppState,
+    thread_id: &str,
+    request_id: &str,
+    answer: String,
+) -> std::result::Result<(), String> {
+    let sender = state
+        .clarifications
+        .lock()
+        .await
+        .remove(&(thread_id.to_owned(), request_id.to_owned()))
+        .ok_or_else(|| "Clarification not found.".to_owned())?;
+    sender
+        .send(answer)
+        .map_err(|_| "Clarification not found.".to_owned())
+}
+
 #[derive(Deserialize)]
 struct ResolveApproval {
     allow: bool,
@@ -1396,6 +1460,7 @@ enum BuiltinTool {
     ListDir,
     WriteFile,
     RunCommand,
+    AskUser,
 }
 
 #[derive(Clone)]
@@ -1522,6 +1587,23 @@ async fn agent_toolset(
         servers: HashMap::new(),
     };
     let mut aliases = HashSet::new();
+    let ask_user = provider::ProviderTool {
+        name: "ask_user".into(),
+        description: "Ask the user a question and wait for their answer.".into(),
+        input_schema: json!({
+            "type":"object",
+            "properties":{
+                "question":{"type":"string"},
+                "choices":{"type":"array","items":{"type":"string"}}
+            },
+            "required":["question"]
+        }),
+    };
+    toolset.targets.insert(
+        ask_user.name.clone(),
+        ToolTarget::Builtin(BuiltinTool::AskUser),
+    );
+    toolset.definitions.push(ask_user);
     if project_dir.is_some() {
         for (target, definition) in builtin_definitions().into_iter().filter(|(target, _)| {
             mode == Mode::Build || matches!(target, BuiltinTool::ReadFile | BuiltinTool::ListDir)
@@ -1609,6 +1691,49 @@ async fn request_tool_approval(
     };
     state.approvals.lock().await.remove(&key);
     allowed
+}
+
+async fn request_user_answer(
+    state: &AppState,
+    thread_id: &str,
+    call_id: &str,
+    args: &Value,
+    sender: &UnboundedSender<String>,
+    cancellation: &CancellationToken,
+) -> Option<String> {
+    let question = args.get("question")?.as_str()?.trim();
+    if question.is_empty() {
+        return None;
+    }
+    let choices = args
+        .get("choices")
+        .and_then(Value::as_array)
+        .map(|choices| {
+            choices
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        });
+    let key = (thread_id.to_owned(), call_id.to_owned());
+    let (reply, receiver) = oneshot::channel();
+    state.clarifications.lock().await.insert(key.clone(), reply);
+    let mut event = json!({
+        "type":"clarify",
+        "id":call_id,
+        "question":question,
+    });
+    if let Some(choices) = choices {
+        event["choices"] = json!(choices);
+    }
+    emit(sender, event);
+    let answer = tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(600), receiver) => result.ok().and_then(|reply| reply.ok()),
+        _ = sender.closed() => None,
+        _ = cancellation.cancelled() => None,
+    };
+    state.clarifications.lock().await.remove(&key);
+    answer
 }
 
 async fn thread_auto_approve(state: &AppState, thread_id: &str) -> bool {
@@ -1905,6 +2030,9 @@ async fn run_builtin(tool: BuiltinTool, args: &Value, project_dir: &str) -> mcp:
                     .ok_or_else(|| Error::Invalid("A command is required.".into()))?;
                 run_project_command(project_dir, command).await
             }
+            BuiltinTool::AskUser => Err(Error::Invalid(
+                "The ask_user tool requires an active chat turn.".into(),
+            )),
         }
     }
     .await;
@@ -2000,7 +2128,9 @@ async fn execute_agent_tool(
     let target = toolset.targets.get(&call.name);
     let safe_args = redact_tool_args(&call.arguments, provider.api_key.as_deref());
     let requires_approval = match target {
-        Some(ToolTarget::Builtin(BuiltinTool::ReadFile | BuiltinTool::ListDir)) => false,
+        Some(ToolTarget::Builtin(
+            BuiltinTool::ReadFile | BuiltinTool::ListDir | BuiltinTool::AskUser,
+        )) => false,
         Some(_) => true,
         None => false,
     };
@@ -2046,7 +2176,24 @@ async fn execute_agent_tool(
         result = async {
             match target {
                 Some(ToolTarget::Builtin(tool)) => {
-                    if let Some(project_dir) = thread.project_dir.as_deref() {
+                    if matches!(tool, BuiltinTool::AskUser) {
+                        let answer = request_user_answer(
+                            state,
+                            &thread.id,
+                            &call.id,
+                            &call.arguments,
+                            sender,
+                            cancellation,
+                        )
+                        .await;
+                        answer.map_or_else(
+                            || mcp::ToolResult {
+                                ok: false,
+                                output: "The clarification was cancelled.".into(),
+                            },
+                            |output| mcp::ToolResult { ok: true, output },
+                        )
+                    } else if let Some(project_dir) = thread.project_dir.as_deref() {
                         execution.tools_ran = true;
                         run_builtin(*tool, &call.arguments, project_dir).await
                     } else {
@@ -2816,6 +2963,7 @@ mod tests {
             client: reqwest::Client::new(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         };
 
         assert!(!thread_auto_approve(&state, "thread").await);
@@ -3804,7 +3952,7 @@ data: [DONE]
             .iter()
             .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
             .collect();
-        assert_eq!(names, ["read_file", "list_dir"]);
+        assert_eq!(names, ["ask_user", "read_file", "list_dir"]);
         fake.server.abort();
     }
 
@@ -4128,5 +4276,85 @@ data: [DONE]
             Some("Provide a concise summary preserving decisions, file paths, and open tasks.")
         );
         fake.server.abort();
+    }
+
+    #[tokio::test]
+    async fn ask_user_is_available_in_plan_and_waits_for_a_response() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let state = AppState {
+            store,
+            client: reqwest::Client::new(),
+            running: Arc::new(Mutex::new(HashMap::new())),
+            approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        };
+        let mut notes = Vec::new();
+        let tools = agent_toolset(&state, None, Mode::Plan, &mut notes).await;
+        assert!(tools.targets.contains_key("ask_user"));
+
+        let (events, mut receiver) = mpsc::unbounded_channel();
+        let task_state = state.clone();
+        let task_events = events.clone();
+        let question = json!({"question":"Which file should I edit?","choices":["a","b"]});
+        let cancellation = CancellationToken::new();
+        let task = tokio::spawn(async move {
+            request_user_answer(
+                &task_state,
+                "thread",
+                "request",
+                &question,
+                &task_events,
+                &cancellation,
+            )
+            .await
+        });
+        let event: Value = serde_json::from_str(
+            receiver
+                .recv()
+                .await
+                .expect("clarify event")
+                .trim_start_matches("data: ")
+                .trim(),
+        )
+        .expect("event json");
+        assert_eq!(event["type"], "clarify");
+        assert_eq!(event["choices"], json!(["a", "b"]));
+        respond_bridge_clarification(&state, "thread", "request", "a".into())
+            .await
+            .expect("answer clarification");
+        assert_eq!(task.await.expect("ask_user task").as_deref(), Some("a"));
+    }
+
+    #[tokio::test]
+    async fn rewind_removes_the_last_user_message_and_everything_after_it() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let mut thread = Thread::new("Thread".into(), None, Vec::new());
+        thread.id = "thread".into();
+        thread.messages = vec![
+            stored_message("user-1", "user", "first"),
+            stored_message("assistant-1", "assistant", "answer"),
+            stored_message("user-2", "user", "second"),
+            stored_message("assistant-2", "assistant", "later"),
+        ];
+        store.state.lock().await.threads.push(thread);
+        let state = AppState {
+            store: store.clone(),
+            client: reqwest::Client::new(),
+            running: Arc::new(Mutex::new(HashMap::new())),
+            approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        };
+
+        rewind_bridge_thread(&state, "thread")
+            .await
+            .expect("rewind");
+
+        let stored = store.state.lock().await;
+        let messages = &stored.threads[0].messages;
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].content, "first");
+        assert_eq!(messages[1].content, "answer");
     }
 }
