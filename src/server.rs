@@ -12,7 +12,7 @@ use axum::{
 };
 use tower_http::services::{ServeDir, ServeFile};
 
-use crate::{Result, api, store::Store};
+use crate::{Result, api, automation, store::Store};
 
 pub async fn app(
     data_dir: &Path,
@@ -29,7 +29,9 @@ pub async fn app(
         ));
     }
     let store = Store::open(data_dir).await?;
-    let api = api::router(store, allowed_hosts)?;
+    let state = api::AppState::new(store.clone())?;
+    let api = api::router_with_state(state, allowed_hosts)?;
+    automation::start_scheduler(store);
     let static_files =
         ServeDir::new(web_dir).not_found_service(ServeFile::new(web_dir.join("index.html")));
     Ok(api

@@ -7,10 +7,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::{fs, sync::Mutex};
+use tokio::{fs, sync::{Mutex, broadcast}};
 use uuid::Uuid;
 
-use crate::Result;
+use crate::{Result, automation::Automation};
 use crate::provider::ProviderKind;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -24,6 +24,8 @@ pub struct State {
     pub agents: Vec<Agent>,
     #[serde(default)]
     pub plugins: Vec<PluginRecord>,
+    #[serde(default)]
+    pub automations: Vec<Automation>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -175,6 +177,8 @@ pub struct Thread {
     pub effort: Option<Effort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<String>,
     pub route: Vec<RouteEntry>,
     pub messages: Vec<ChatMessage>,
     pub created_at: u64,
@@ -192,6 +196,7 @@ impl Thread {
             mode: Mode::Build,
             effort: None,
             agent_id: None,
+            automation_id: None,
             route,
             messages: Vec::new(),
             created_at: now,
@@ -205,6 +210,7 @@ pub struct Store {
     pub state: Arc<Mutex<State>>,
     state_path: PathBuf,
     data_dir: PathBuf,
+    events: broadcast::Sender<Value>,
 }
 
 impl Store {
@@ -216,15 +222,25 @@ impl Store {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => State::default(),
             Err(error) => return Err(error.into()),
         };
+        let (events, _) = broadcast::channel(256);
         Ok(Self {
             state: Arc::new(Mutex::new(state)),
             state_path,
             data_dir: data_dir.to_path_buf(),
+            events,
         })
     }
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn publish_event(&self, event: Value) {
+        let _ = self.events.send(event);
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<Value> {
+        self.events.subscribe()
     }
 
     pub async fn save(&self, state: &State) -> Result<()> {

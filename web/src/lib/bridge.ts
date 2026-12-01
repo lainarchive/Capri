@@ -103,6 +103,14 @@ export class BridgeClient {
           wireParams.plugin_id = wireParams.id;
           delete wireParams.id;
         }
+        if (op.startsWith("apps.") && typeof wireParams.id === "string") {
+          wireParams.app_id = wireParams.id;
+          delete wireParams.id;
+        }
+        if (op.startsWith("automations.") && typeof wireParams.id === "string") {
+          wireParams.automation_id = wireParams.id;
+          delete wireParams.id;
+        }
         ws.send(JSON.stringify({ ...wireParams, id, op }));
       } catch {
         clearTimeout(timer);

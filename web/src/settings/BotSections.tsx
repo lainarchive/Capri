@@ -37,6 +37,7 @@ export function BotSections({ bot }: { bot: Bot }) {
   useEffect(() => {
     let live = true;
     setPage(undefined);
+    void s.loadAutomations();
     s.botPage(bot.name).then(
       (r) => live && setPage(r),
       (e) => {
@@ -98,6 +99,27 @@ export function BotSections({ bot }: { bot: Bot }) {
         ) : (
           page.memory.map((m) => <Memory key={m.target} m={m} onEdit={() => edit(m.target)} />)
         )}
+      </div>
+
+      <div className="st-gh">{t("bp.automations")}</div>
+      <div className="st-grp bp-grp" data-testid="bp-automations">
+        {(s.automations ?? []).filter((automation) => automation.bot === bot.name).length === 0 ? (
+          <p className="bp-empty">{t("bp.automationsEmpty")}</p>
+        ) : (
+          <ul className="bp-rows">
+            {(s.automations ?? [])
+              .filter((automation) => automation.bot === bot.name)
+              .map((automation) => (
+                <li key={automation.id}>
+                  <button className="bp-row" type="button" onClick={() => s.openAutomations(`${bot.name}:${automation.id}`, bot.name)}>
+                    <span className="bp-row-t">{automation.name}</span>
+                    <span className="bp-row-s">{automation.schedule}</span>
+                  </button>
+                </li>
+              ))}
+          </ul>
+        )}
+        <button className="bp-link" type="button" onClick={() => s.openAutomations(null, bot.name)}>{t("auto.title")}</button>
       </div>
 
       <Elsewhere bot={bot} />

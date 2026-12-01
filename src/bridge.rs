@@ -13,7 +13,7 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::{
@@ -63,6 +63,25 @@ pub(crate) async fn upgrade(State(state): State<AppState>, upgrade: WebSocketUpg
 async fn run(state: AppState, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
     let (outgoing, mut messages) = mpsc::unbounded_channel::<Message>();
+    let mut events = state.store.subscribe_events();
+    let event_outgoing = outgoing.clone();
+    let (stop_events, mut stop_receiver) = oneshot::channel();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_receiver => break,
+                event = events.recv() => match event {
+                    Ok(event) => {
+                        if send_frame(&event_outgoing, event).is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    });
     tokio::spawn(async move {
         while let Some(message) = messages.recv().await {
             if sink.send(message).await.is_err() {
@@ -131,6 +150,7 @@ async fn run(state: AppState, socket: WebSocket) {
     for thread_id in active {
         crate::api::interrupt_bridge_thread(&state, &thread_id).await;
     }
+    let _ = stop_events.send(());
 }
 
 fn send_frame(
@@ -967,6 +987,81 @@ async fn dispatch(
         "plugins.list" => {
             Ok(json!({"plugins":plugin::list(&state.store).await.map_err(plugin_bridge_error)?}))
         }
+        "automations.list" => {
+            let automations = state.store.state.lock().await.automations.clone();
+            Ok(json!({"automations":automations}))
+        }
+        "automations.add" => add_automation(state, request).await,
+        "automations.pause" | "automations.resume" => {
+            set_automation_enabled(state, request, op == "automations.resume").await
+        }
+        "automations.remove" => remove_automation(state, request).await,
+        "automations.run_now" => {
+            let id = automation_id_param(request)?;
+            crate::automation::run_now(&state.store, &id)
+                .await
+                .map_err(|error| ("not_found", error))?;
+            Ok(json!({"id":id}))
+        }
+        "apps.list" => {
+            let (mcp, skills) = crate::apps::list(&state.store)
+                .await
+                .map_err(apps_bridge_error)?;
+            Ok(json!({"mcp":mcp,"skills":skills}))
+        }
+        "apps.presets" => Ok(crate::apps::presets()),
+        "apps.install" => {
+            let input = crate::apps::InstallInput {
+                preset: request.get("preset").and_then(Value::as_str).map(str::to_owned),
+                name: request.get("name").and_then(Value::as_str).map(str::to_owned),
+                folder: request.get("folder").and_then(Value::as_str).map(str::to_owned),
+                env: request
+                    .get("env")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|_| ("bad_request", "MCP environment must be an object.".into()))?
+                    .unwrap_or_default(),
+                server: request
+                    .get("server")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|_| ("bad_request", "Custom MCP configuration is invalid.".into()))?,
+            };
+            let server = crate::apps::install(&state.store, input)
+                .await
+                .map_err(apps_bridge_error)?;
+            state.store.publish_event(json!({"event":"apps.update","bot":""}));
+            Ok(json!({"id":server.id,"name":server.name}))
+        }
+        "apps.toggle" => {
+            let id = app_id_param(request)?;
+            let enabled = request
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or(("bad_request", "An enabled state is required.".into()))?;
+            crate::apps::toggle(&state.store, &id, enabled)
+                .await
+                .map_err(apps_bridge_error)?;
+            state.store.publish_event(json!({"event":"apps.update","bot":""}));
+            Ok(json!({"id":id,"enabled":enabled}))
+        }
+        "apps.remove" => {
+            let id = app_id_param(request)?;
+            crate::apps::remove(&state.store, &id)
+                .await
+                .map_err(apps_bridge_error)?;
+            state.store.publish_event(json!({"event":"apps.update","bot":""}));
+            Ok(json!({"id":id}))
+        }
+        "apps.tools" => {
+            let id = app_id_param(request)?;
+            let tools = crate::apps::tools(&state.store, &id)
+                .await
+                .map_err(apps_bridge_error)?;
+            Ok(json!({"tools":tools}))
+        }
         "plugins.catalog" => {
             Ok(json!({"total":0,"matched":0,"entries":[],"categories":{},"generated_at":null}))
         }
@@ -1030,6 +1125,141 @@ async fn dispatch(
         }
         _ => not_available(op),
     }
+}
+
+async fn add_automation(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let bot = request
+        .get("bot")
+        .and_then(Value::as_str)
+        .filter(|bot| !bot.trim().is_empty())
+        .ok_or(("bad_request", "An automation bot is required.".into()))?;
+    let name = request
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or(("bad_request", "An automation name is required.".into()))?;
+    let prompt = request
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|prompt| !prompt.is_empty())
+        .ok_or(("bad_request", "An automation prompt is required.".into()))?;
+    let schedule_text = request
+        .get("schedule")
+        .and_then(Value::as_str)
+        .ok_or(("bad_request", "An automation schedule is required.".into()))?;
+    let schedule = crate::automation::Schedule::parse(schedule_text)
+        .map_err(|error| ("bad_request", error))?;
+    let mode = match request.get("mode").and_then(Value::as_str).unwrap_or("plan") {
+        "plan" => crate::automation::AutomationMode::Plan,
+        "build" => crate::automation::AutomationMode::Build,
+        _ => return Err(("bad_request", "Automation mode must be plan or build.".into())),
+    };
+    let now = chrono::Local::now();
+    let next_run = crate::automation::next_run_local(&schedule, now)
+        .and_then(|next| u64::try_from(next.timestamp_millis()).ok());
+    let mut stored = state.store.state.lock().await;
+    let agent = stored
+        .agents
+        .iter()
+        .find(|agent| agent.id == bot || agent.name == bot)
+        .ok_or(("not_found", "Bot not found.".into()))?;
+    let bot_id = agent.id.clone();
+    let automation = crate::automation::Automation {
+        id: Uuid::new_v4().to_string(),
+        name: name.to_owned(),
+        prompt: prompt.to_owned(),
+        bot: bot_id.clone(),
+        schedule: schedule_text.to_owned(),
+        mode,
+        enabled: true,
+        last_run: None,
+        next_run,
+        last_status: None,
+    };
+    let id = automation.id.clone();
+    stored.automations.push(automation.clone());
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| ("internal", error.to_string()))?;
+    state.store.publish_event(json!({"event":"automations.update","bot":bot_id}));
+    Ok(json!({"automation":automation,"id":id}))
+}
+
+async fn set_automation_enabled(
+    state: &AppState,
+    request: &Value,
+    enabled: bool,
+) -> Result<Value, BridgeError> {
+    let id = automation_id_param(request)?;
+    let mut stored = state.store.state.lock().await;
+    let automation = stored
+        .automations
+        .iter_mut()
+        .find(|automation| automation.id == id)
+        .ok_or(("not_found", "Automation not found.".into()))?;
+    automation.enabled = enabled;
+    let bot = automation.bot.clone();
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| ("internal", error.to_string()))?;
+    state.store.publish_event(json!({"event":"automations.update","bot":bot}));
+    Ok(json!({"id":id,"enabled":enabled}))
+}
+
+async fn remove_automation(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let id = automation_id_param(request)?;
+    let mut stored = state.store.state.lock().await;
+    let index = stored
+        .automations
+        .iter()
+        .position(|automation| automation.id == id)
+        .ok_or(("not_found", "Automation not found.".into()))?;
+    let automation = stored.automations.remove(index);
+    if let Err(error) = state.store.save(&stored).await {
+        stored.automations.insert(index, automation);
+        return Err(("internal", error.to_string()));
+    }
+    state
+        .store
+        .publish_event(json!({"event":"automations.update","bot":automation.bot}));
+    Ok(json!({"id":id}))
+}
+
+fn automation_id_param(request: &Value) -> Result<String, BridgeError> {
+    request
+        .get("automation_id")
+        .or_else(|| request.get("id"))
+        .or_else(|| request.get("job"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or(("bad_request", "An automation id is required.".into()))
+}
+
+fn app_id_param(request: &Value) -> Result<String, BridgeError> {
+    request
+        .get("app_id")
+        .or_else(|| request.get("id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or(("bad_request", "An MCP server id is required.".into()))
+}
+
+fn apps_bridge_error(error: crate::Error) -> BridgeError {
+    let code = match &error {
+        crate::Error::NotFound(_) => "not_found",
+        crate::Error::Invalid(_) => "bad_request",
+        crate::Error::Busy(_) => "busy",
+        _ => "internal",
+    };
+    (code, error.to_string())
 }
 
 fn plugin_id_param(request: &Value) -> Result<String, BridgeError> {
@@ -1351,17 +1581,14 @@ async fn chat_command(
                 .iter_mut()
                 .find(|thread| thread.id == thread_id)
                 .ok_or(("not_found", "Chat not found.".into()))?;
-            thread.mode = match name {
-                "plan" => Mode::Plan,
-                "creator" => Mode::Creator,
-                _ => Mode::Build,
-            };
+            let (mode, label) = mode_command(name);
+            thread.mode = mode;
             state
                 .store
                 .save(&stored)
                 .await
                 .map_err(|error| ("internal", error.to_string()))?;
-            format!("Switched to {} mode.", name.to_ascii_uppercase())
+            format!("Switched to {label} mode.")
         }
         "compact" => {
             crate::api::compact_bridge_thread(state, &thread_id)
@@ -1874,6 +2101,14 @@ fn changes_to_diff(changes: &[Value]) -> Value {
     )
 }
 
+fn mode_command(name: &str) -> (Mode, &'static str) {
+    match name {
+        "plan" => (Mode::Plan, "Plan"),
+        "creator" => (Mode::Creator, "Creator"),
+        _ => (Mode::Build, "Build"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -1894,6 +2129,13 @@ mod tests {
             "op": "plugins.toggle"
         });
         assert_eq!(plugin_id_param(&request).expect("plugin id"), "word-count");
+    }
+
+    #[test]
+    fn mode_acknowledgements_use_title_case() {
+        assert_eq!(mode_command("creator").1, "Creator");
+        assert_eq!(mode_command("plan").1, "Plan");
+        assert_eq!(mode_command("build").1, "Build");
     }
 
     async fn mock_chat_state(
@@ -2297,5 +2539,18 @@ mod tests {
             1
         );
         server.abort();
+    }
+
+    #[test]
+    fn app_and_automation_ids_are_separate_from_request_ids() {
+        assert_eq!(
+            app_id_param(&json!({"id":"r1","app_id":"memory"})).expect("app id"),
+            "memory"
+        );
+        assert_eq!(
+            automation_id_param(&json!({"id":"r2","automation_id":"morning"}))
+                .expect("automation id"),
+            "morning"
+        );
     }
 }

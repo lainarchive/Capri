@@ -380,7 +380,7 @@ html[data-theme="dark"][data-palette="tahoe"] .side {
   padding-top: 6px;
   flex: none;
 }
-/* spacing (2026-11-16): Automations, Plugins and Settings are one row of icon buttons (their names in the tooltip
+/* spacing (2026-11-16): Apps, Automations, Plugins and Settings are one row of icon buttons (their names in the tooltip
    and for a screen reader), the usage marks at its right end; the user row under it. The footer was 172px tall. */
 /* little disk space left (src/sidebar/DiskChip.tsx): one compact quiet chip above the footer row; red when critical */
 .disk-chip {
@@ -1766,7 +1766,7 @@ body.row-dragging .bot-w .bot-new {
   height: 170px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: white;
+  background: transparent;
 }
 .upd-dlg-btn.primary.warn,
 .upd-dlg-btn.primary.warn:hover {

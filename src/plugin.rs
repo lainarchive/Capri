@@ -1083,19 +1083,20 @@ mod tests {
             command: vec!["sh".into(), "-c".into(), "head -c 2048 /dev/zero".into()],
             ..tool.clone()
         };
-        assert!(matches!(
-            run_tool_with_limits(
-                &root,
-                &large,
-                &project,
-                &json!({}),
-                &token,
-                TOOL_TIMEOUT,
-                1024
-            )
-            .await,
-            Err(PluginError::OutputLimit)
-        ));
+        let oversized = run_tool_with_limits(
+            &root,
+            &large,
+            &project,
+            &json!({}),
+            &token,
+            TOOL_TIMEOUT,
+            1024,
+        )
+        .await;
+        assert!(
+            matches!(oversized, Err(PluginError::OutputLimit)),
+            "{oversized:?}"
+        );
 
         let interrupted = PluginTool {
             command: vec!["sh".into(), "-c".into(), "sleep 1".into()],

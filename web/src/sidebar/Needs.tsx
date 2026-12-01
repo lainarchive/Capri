@@ -23,7 +23,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useNow } from "../elsewhere/useNow";
 import { t } from "../i18n";
-import { askFrom, askText, isSessionChat, useStore, type Ask } from "../state/store";
+import { askFrom, askText, isSessionChat, useStore, type Ask, type AutomationNeed } from "../state/store";
 import { SessionFace } from "../sessions/SessionFace";
 import { AgentMark } from "../sessions/AgentMark";
 import { termAskKey, useTermAsks, type TermAsk } from "../sessions/termAsks";
@@ -156,10 +156,11 @@ export function NeedsStrip({ asks, prs = [] }: { asks: Ask[]; prs?: FailingThrea
   // the restore question waits here only while its card is closed and no undo window is counting down
   const restore = ask && !ask.open && ask.goneUntil === null ? ask : null;
   const overlaps = useOverlapPairs();
-  const now = useNow(asks.length + terms.length > 0, 5_000);
+  const automationNeeds = s.automationNeeds;
+  const now = useNow(asks.length + terms.length + automationNeeds.length > 0, 5_000);
   // bot asks and terminal agents' asks, oldest first
   const entries: ({ bot: Ask } | { term: TermAsk })[] = [...asks.map((a) => ({ bot: a, ts: a.ts })), ...terms.map((x) => ({ term: x, ts: x.ts }))].sort((a, b) => a.ts - b.ts);
-  const total = (restore ? 1 : 0) + entries.length + overlaps.length + prs.length;
+  const total = (restore ? 1 : 0) + entries.length + overlaps.length + prs.length + automationNeeds.length;
   useEffect(() => {
     if (!open) setAll(false);
   }, [open]);
@@ -188,8 +189,10 @@ export function NeedsStrip({ asks, prs = [] }: { asks: Ask[]; prs?: FailingThrea
   // who waits, in the list's order (the restore question, the asks oldest first, then the rows editing the same file,
   // then the failing pull requests)
   const agents = getSessions().getState().agents;
-  const line = stripText(n, [...(restore ? [t("restore.who")] : []), ...entries.map((e) => ("bot" in e ? name(e.bot.bot) : e.term.name)), ...overlaps.flatMap((p) => [overlapName(p.a, agents), overlapName(p.b, agents)]), ...prs.map((f) => prWho(s, f, name(f.bot)))]);
+  const line = stripText(n, [...(restore ? [t("restore.who")] : []), ...entries.map((e) => ("bot" in e ? name(e.bot.bot) : e.term.name)), ...automationNeeds.map((item) => name(item.bot)), ...overlaps.flatMap((p) => [overlapName(p.a, agents), overlapName(p.b, agents)]), ...prs.map((f) => prWho(s, f, name(f.bot)))]);
   const key = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘J" : "Ctrl+J";
+  const shownAutomations = automationNeeds.slice(0, all ? automationNeeds.length : SHOW);
+  const moreCount = more + Math.max(0, automationNeeds.length - shownAutomations.length);
   return (
     <div
       className={`needs-w${open ? " open" : ""}`}
@@ -323,6 +326,29 @@ export function NeedsStrip({ asks, prs = [] }: { asks: Ask[]; prs?: FailingThrea
               </button>
             );
           })}
+          {shownAutomations.map((item: AutomationNeed) => (
+            <button
+              key={item.id}
+              type="button"
+              role="listitem"
+              className="needs-item"
+              data-testid="needs-automation"
+              onClick={() => {
+                setOpen(false);
+                void s.openThread(item.bot, item.thread);
+              }}
+            >
+              <Avatar bot={item.bot} size={20} />
+              <span className="needs-m">
+                <span className="needs-r1">
+                  <span className="needs-b">{name(item.bot)}</span>
+                  <span className="needs-tag">{t("needs.automation")}</span>
+                  <span className="needs-age">{age(item.ts, now)}</span>
+                </span>
+                <span className="needs-q" title={item.summary}>{item.name}: {item.summary}</span>
+              </span>
+            </button>
+          ))}
           {shownOverlaps.map((p) => (
             <OverlapEntry key={`overlap:${p.key}`} pair={p} onFocus={() => setOpen(false)} />
           ))}
@@ -353,9 +379,9 @@ export function NeedsStrip({ asks, prs = [] }: { asks: Ask[]; prs?: FailingThrea
               </span>
             </button>
           ))}
-          {more > 0 && (
+          {moreCount > 0 && (
             <button type="button" className="needs-more" onClick={() => setAll(true)} data-testid="needs-more">
-              {t("needs.more", { n: more })}
+              {t("needs.more", { n: moreCount })}
             </button>
           )}
         </div>

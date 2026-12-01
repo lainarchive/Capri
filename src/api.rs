@@ -50,6 +50,23 @@ pub(crate) struct AppState {
     clarifications: ClarificationMap,
 }
 
+impl AppState {
+    pub(crate) fn new(store: Store) -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(provider::CONNECT_TIMEOUT)
+            .read_timeout(Duration::from_secs(120))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(Self {
+            store,
+            client,
+            running: Arc::new(Mutex::new(HashMap::new())),
+            approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        })
+    }
+}
+
 #[cfg(test)]
 impl AppState {
     pub(crate) fn test(store: Store) -> Self {
@@ -84,18 +101,10 @@ fn lock_running(
 }
 
 pub fn router(store: Store, allowed_hosts: Vec<String>) -> Result<Router> {
-    let client = reqwest::Client::builder()
-        .connect_timeout(provider::CONNECT_TIMEOUT)
-        .read_timeout(Duration::from_secs(120))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    let state = AppState {
-        store,
-        client,
-        running: Arc::new(Mutex::new(HashMap::new())),
-        approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-        clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-    };
+    router_with_state(AppState::new(store)?, allowed_hosts)
+}
+
+pub(crate) fn router_with_state(state: AppState, allowed_hosts: Vec<String>) -> Result<Router> {
     let allowed_hosts = allowed_hosts
         .into_iter()
         .map(|host| {
@@ -2413,7 +2422,11 @@ async fn execute_agent_tool(
         if cancellation.is_cancelled() {
             return (false, String::new(), false);
         }
-        let output = "The user declined this tool call.".to_owned();
+        let output = if thread.automation_id.is_some() {
+            "Needs approval: open this thread to continue.".to_owned()
+        } else {
+            "The user declined this tool call.".to_owned()
+        };
         emit(
             sender,
             json!({"type":"tool_result","id":call.id,"ok":false,"output":output}),

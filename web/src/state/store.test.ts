@@ -509,6 +509,29 @@ describe("unread", () => {
     expect(s.unread.friren).toBe(1);
   });
 
+  it("routes completed Capri automations to the Needs list with their thread summary", () => {
+    const s = run(initialState(), [{
+      event: "routine.ran",
+      bot: "friren",
+      routine_id: "auto-1",
+      name: "Morning summary",
+      status: "done",
+      ts: T0 / 1000,
+      thread: "thread-1",
+      summary: "Three README bullets.",
+    }]);
+    expect(s.automationNeeds).toEqual([{
+      id: `auto-1:${T0 / 1000}`,
+      bot: "friren",
+      automation_id: "auto-1",
+      name: "Morning summary",
+      summary: "Three README bullets.",
+      thread: "thread-1",
+      ts: T0 / 1000,
+    }]);
+    expect(s.chats.friren).toBeUndefined();
+  });
+
   it("the same routine failing again folds into one line that counts the runs; anything between starts a new line", () => {
     let s = reduce(initialState(), { type: "select", bot: "kami" });
     const fail = (ts: number, id = "r1") => ({ event: "routine.ran" as const, bot: "friren", routine_id: id, name: "sso refresh", status: "delivery_failed", ts });

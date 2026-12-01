@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import "./sidebar.css";
 import { selectAsks, selectSidebarBots, useStore } from "../state/store";
 import { openNewSessionMenu, SessionList, SessionsHeader } from "../sessions/SessionsSection";
-import { GearIcon, IconButton, PlugIcon, PlusIcon, SearchIcon } from "../ui";
+import { CalendarIcon, GearIcon, GridIcon, IconButton, PlugIcon, PlusIcon, SearchIcon } from "../ui";
 import { BotRow, threadsLatest } from "./BotRow";
 import { threadKey } from "../threads/types";
 import { useRowDrag } from "./useRowDrag";
@@ -232,8 +232,28 @@ export function Sidebar() {
         <DiskChip />
         {/* another app keeping a CPU core busy (src/lib/cpu.ts); nothing while none does */}
         <CpuChip />
-        {/* one compact row with Settings and usage */}
+        {/* one compact row with Apps, Automations, Plugins, Settings and usage */}
         <div className="foot-row" data-testid="foot-row">
+          <button
+            type="button"
+            className={`nav nav-i${s.ui.view === "apps" ? " on" : ""}`}
+            title={t("nav.apps")}
+            onClick={() => (s.ui.view === "apps" ? s.closeSettings() : s.openApps())}
+            data-testid="nav-apps"
+          >
+            <GridIcon />
+            <span className="vh">{t("nav.apps")}</span>
+          </button>
+          <button
+            type="button"
+            className={`nav nav-i${s.ui.view === "automations" ? " on" : ""}`}
+            title={t("nav.automations")}
+            onClick={() => (s.ui.view === "automations" ? s.closeSettings() : s.openAutomations())}
+            data-testid="nav-automations"
+          >
+            <CalendarIcon />
+            <span className="vh">{t("nav.automations")}</span>
+          </button>
           <button
             type="button"
             className={`nav nav-i${s.ui.view === "plugins" ? " on" : ""}`}

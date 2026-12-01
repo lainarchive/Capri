@@ -141,6 +141,33 @@ describe("plugin bridge requests", () => {
     b.close();
   });
 
+  it("keeps app and automation target ids separate from request ids", async () => {
+    const b = new BridgeClient({ url: OLD, WebSocketImpl: FakeSocket as unknown as typeof WebSocket });
+    const opened = b.connect();
+    await vi.advanceTimersByTimeAsync(0);
+    const socket = FakeSocket.all[0];
+    socket.open();
+    await opened;
+    const requests = [
+      { send: () => b.request("apps.tools", { id: "memory" }), field: "app_id", value: "memory" },
+      { send: () => b.request("apps.toggle", { id: "memory", enabled: true }), field: "app_id", value: "memory" },
+      { send: () => b.request("apps.remove", { id: "memory" }), field: "app_id", value: "memory" },
+      { send: () => b.request("automations.run_now", { id: "morning" }), field: "automation_id", value: "morning" },
+      { send: () => b.request("automations.pause", { id: "morning" }), field: "automation_id", value: "morning" },
+      { send: () => b.request("automations.resume", { id: "morning" }), field: "automation_id", value: "morning" },
+      { send: () => b.request("automations.remove", { id: "morning" }), field: "automation_id", value: "morning" },
+    ];
+    for (const request of requests) {
+      const pending = request.send();
+      const frame = JSON.parse(socket.sent.at(-1) ?? "{}") as Record<string, unknown>;
+      expect(frame.id).toMatch(/^r\d+$/);
+      expect(frame[request.field]).toBe(request.value);
+      socket.reply({ id: frame.id, ok: true, result: {} });
+      await expect(pending).resolves.toEqual({});
+    }
+    b.close();
+  });
+
   it("rejects an unanswered request after 30 seconds and cleans it up", async () => {
     const b = new BridgeClient({ url: OLD, WebSocketImpl: FakeSocket as unknown as typeof WebSocket });
     const opened = b.connect();

@@ -14,9 +14,12 @@ const state = vi.hoisted(() => ({
   pinBot: () => {},
   selectBot: () => {},
   newThread: () => {},
-  listBot: () => {},
-  openSettings: () => {},
-  closeSettings: () => {},
+    listBot: () => {},
+    openSettings: () => {},
+    closeSettings: () => {},
+    openApps: () => {},
+    openAutomations: () => {},
+    openPlugins: () => {},
 }));
 
 vi.mock("../state/store", () => ({
@@ -59,6 +62,8 @@ describe("Sidebar bot list", () => {
     expect(section).toBeTruthy();
     expect(section).not.toContain("hidden");
     expect(html).toContain("Capri");
+    expect(html).toContain('data-testid="nav-apps"');
+    expect(html).toContain('data-testid="nav-automations"');
     expect(html).toContain('data-testid="nav-plugins"');
   });
 });

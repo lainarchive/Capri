@@ -1,4 +1,6 @@
 pub mod api;
+pub mod apps;
+pub mod automation;
 pub mod bridge;
 pub mod command_path;
 pub mod mcp;
