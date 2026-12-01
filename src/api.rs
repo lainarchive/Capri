@@ -200,6 +200,7 @@ struct CreateProvider {
     kind: ProviderKind,
     name: String,
     base_url: String,
+    enabled: Option<bool>,
     api_key: Option<String>,
     models: Option<Vec<String>>,
 }
@@ -213,6 +214,7 @@ async fn create_provider(
         id: Uuid::new_v4().to_string(),
         kind: input.kind,
         name: input.name.trim().to_owned(),
+        enabled: input.enabled.unwrap_or(true),
         base_url: Some(input.base_url),
         api_key: input.api_key.filter(|key| !key.is_empty()),
         models: input.models.unwrap_or_default(),
@@ -322,6 +324,7 @@ async fn delete_agent(
 struct PatchProvider {
     name: Option<String>,
     base_url: Option<String>,
+    enabled: Option<bool>,
     api_key: Option<String>,
     models: Option<Vec<String>>,
 }
@@ -346,6 +349,9 @@ async fn patch_provider(
     if let Some(base_url) = input.base_url {
         provider::endpoint(&base_url, "models")?;
         provider.base_url = Some(base_url);
+    }
+    if let Some(enabled) = input.enabled {
+        provider.enabled = enabled;
     }
     if let Some(api_key) = input.api_key {
         provider.api_key = (!api_key.is_empty()).then_some(api_key);
@@ -421,6 +427,7 @@ async fn test_provider(
         id: String::new(),
         kind: input.kind,
         name: String::new(),
+        enabled: true,
         base_url: Some(input.base_url),
         api_key: input.api_key,
         models: Vec::new(),
@@ -463,17 +470,10 @@ enum PatchMcpTransport {
     },
 }
 
-fn patch_mcp_transport(
-    current: &McpTransport,
-    patch: PatchMcpTransport,
-) -> Result<McpTransport> {
+fn patch_mcp_transport(current: &McpTransport, patch: PatchMcpTransport) -> Result<McpTransport> {
     let transport = match (current, patch) {
         (
-            McpTransport::Stdio {
-                command,
-                args,
-                env,
-            },
+            McpTransport::Stdio { command, args, env },
             PatchMcpTransport::Stdio {
                 command: next_command,
                 args: next_args,
@@ -495,8 +495,7 @@ fn patch_mcp_transport(
             headers: next_headers.unwrap_or_else(|| headers.clone()),
         },
         (_, PatchMcpTransport::Stdio { command, args, env }) => McpTransport::Stdio {
-            command: command
-                .ok_or_else(|| Error::Invalid("MCP command is required.".into()))?,
+            command: command.ok_or_else(|| Error::Invalid("MCP command is required.".into()))?,
             args: args.unwrap_or_default(),
             env: env.unwrap_or_default(),
         },
@@ -808,7 +807,7 @@ async fn post_message(
     PathParam(id): PathParam<String>,
     Json(input): Json<PostMessage>,
 ) -> std::result::Result<Response, ApiError> {
-    if input.content.trim().is_empty() {
+    if input.content.trim().is_empty() && input.images.is_empty() {
         return Err(Error::Invalid("Message content is required.".into()).into());
     }
     validate_images(&input.images)?;
@@ -1139,13 +1138,16 @@ async fn compact_thread(
             stored
                 .providers
                 .iter()
-                .find(|provider| provider.id == entry.provider_id)
+                .find(|provider| provider.id == entry.provider_id && provider.enabled)
                 .cloned()
                 .map(|provider| (provider, true))
                 .or_else(|| provider::cli_provider(&entry.provider_id))
         };
         let Some((candidate, available)) = candidate else {
-            last_error = format!("Provider {} was not found.", entry.provider_id);
+            last_error = format!(
+                "Provider {} was not found or is disabled.",
+                entry.provider_id
+            );
             continue;
         };
         if candidate.kind == ProviderKind::Cli
@@ -1307,7 +1309,10 @@ enum BuiltinTool {
 #[derive(Clone)]
 enum ToolTarget {
     Builtin(BuiltinTool),
-    Mcp { server_id: String, tool_name: String },
+    Mcp {
+        server_id: String,
+        tool_name: String,
+    },
 }
 
 struct AgentToolset {
@@ -2386,13 +2391,13 @@ async fn run_route(
             stored
                 .providers
                 .iter()
-                .find(|provider| provider.id == entry.provider_id)
+                .find(|provider| provider.id == entry.provider_id && provider.enabled)
                 .cloned()
                 .map(|provider| (provider, true))
                 .or_else(|| provider::cli_provider(&entry.provider_id))
         };
         let Some((candidate, available)) = candidate else {
-            let error = "Provider not found.".to_owned();
+            let error = "Provider not found or disabled.".to_owned();
             notes.push(format!("{}: {error}", entry.provider_id));
             if index + 1 < route.len() {
                 emit(
@@ -3091,6 +3096,7 @@ mod tests {
                 id: "mock".into(),
                 kind: ProviderKind::Openai,
                 name: "Mock".into(),
+                enabled: true,
                 base_url: Some(format!("http://{address}/v1")),
                 api_key: None,
                 models: vec!["m".into()],
@@ -3211,6 +3217,7 @@ mod tests {
                 id: "mock".into(),
                 kind: ProviderKind::Openai,
                 name: "Mock".into(),
+                enabled: true,
                 base_url: Some(format!("http://{address}/v1")),
                 api_key: None,
                 models: vec!["m".into()],
@@ -3298,6 +3305,7 @@ mod tests {
             id: "unreachable".into(),
             kind: ProviderKind::Openai,
             name: "Offline box".into(),
+            enabled: true,
             base_url: Some("http://127.0.0.1:9/v1".into()),
             api_key: None,
             models: vec!["m".into()],
@@ -3307,6 +3315,7 @@ mod tests {
             id: "working".into(),
             kind: ProviderKind::Openai,
             name: "Working".into(),
+            enabled: true,
             base_url: Some(format!("http://{address}/v1")),
             api_key: None,
             models: vec!["m".into()],
@@ -3419,6 +3428,7 @@ mod tests {
             id: "mock".into(),
             kind: ProviderKind::Openai,
             name: "Mock".into(),
+            enabled: true,
             base_url: Some(format!("http://{address}/v1")),
             api_key: None,
             models: vec!["m".into()],

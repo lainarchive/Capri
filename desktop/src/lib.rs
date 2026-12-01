@@ -1,13 +1,19 @@
 // Inherited from omher's code style; it never ran clippy.
-#![allow(clippy::result_large_err, clippy::too_many_arguments, clippy::type_complexity, clippy::neg_cmp_op_on_partial_ord)]
+#![allow(
+    clippy::result_large_err,
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::neg_cmp_op_on_partial_ord
+)]
 
 mod accounts;
-mod agent_state;
 mod acp_agents;
 mod acp_chat;
 mod agent_chat;
+mod agent_state;
 mod app_menu;
 mod appimage;
+mod capri_chat;
 mod claude_hooks;
 mod claude_usage;
 mod cpu;
@@ -51,6 +57,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_chat::{ChatOut, ChatSessions};
+use capri_chat::{Api as CapriApi, CapriChats};
 use platform::Os;
 use sessions::{AgentInfo, Output, Sessions};
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -61,6 +68,8 @@ struct Shell {
     logins: Arc<accounts::Logins>,
     sessions: Arc<Sessions>,
     chats: Arc<ChatSessions>,
+    capri_api: CapriApi,
+    capri_chats: Arc<CapriChats>,
 }
 
 /// Open a link the person clicked: a thread in its own app (Slack / Discord / Telegram), a plan node's GitHub
@@ -80,6 +89,23 @@ async fn open_external(url: String) -> Result<(), String> {
         }
     }
     system_open_url(&url)
+}
+
+#[tauri::command]
+async fn capri_api(
+    shell: State<'_, Shell>,
+    method: String,
+    path: String,
+    body: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let method = match method.to_ascii_uppercase().as_str() {
+        "GET" => reqwest::Method::GET,
+        "POST" => reqwest::Method::POST,
+        "PATCH" => reqwest::Method::PATCH,
+        "DELETE" => reqwest::Method::DELETE,
+        _ => return Err("Capri API method must be GET, POST, PATCH, or DELETE.".into()),
+    };
+    shell.capri_api.request(method, &path, body).await
 }
 
 /// The system opener for an address. On Linux it goes through `appimage::open`, which hands a link to
@@ -113,7 +139,9 @@ fn discord_app_installed() -> bool {
         std::env::var_os("LOCALAPPDATA")
             .map(|d| {
                 let d = PathBuf::from(d);
-                ["Discord", "DiscordPTB", "DiscordCanary"].iter().any(|n| d.join(n).join("Update.exe").is_file())
+                ["Discord", "DiscordPTB", "DiscordCanary"]
+                    .iter()
+                    .any(|n| d.join(n).join("Update.exe").is_file())
             })
             .unwrap_or(false)
     }
@@ -138,14 +166,18 @@ pub(crate) fn allowed_external(url: &str) -> bool {
 /// `https://github.com/<owner>/<repo>/pull/<n>` and nothing after it: the pull request a plan node opened (the
 /// Plans graph's `#2746`), shown in the browser when the person clicks it.
 pub(crate) fn github_pr_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://github.com/") else { return false };
+    let Some(rest) = url.strip_prefix("https://github.com/") else {
+        return false;
+    };
     let parts: Vec<&str> = rest.split('/').collect();
     let name = |s: &str, first: bool| {
         !s.is_empty()
             && s.len() <= 100
             && s != "."
             && s != ".."
-            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || (!first && (c == '_' || c == '.')))
+            && s.chars().all(|c| {
+                c.is_ascii_alphanumeric() || c == '-' || (!first && (c == '_' || c == '.'))
+            })
     };
     parts.len() == 4
         && name(parts[0], true)
@@ -159,7 +191,10 @@ pub(crate) fn github_pr_url(url: &str) -> bool {
 /// An `http(s)://host/...` address with no user name or password before the host (`https://github.com@evil.io/`
 /// reads as GitHub but goes to evil.io), as a link chip carries it.
 pub(crate) fn web_link(url: &str) -> bool {
-    let rest = match url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) {
+    let rest = match url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    {
         Some(r) => r,
         None => return false,
     };
@@ -184,7 +219,9 @@ async fn account_env(cli: String, id: String) -> Result<Vec<(String, String)>, S
 /// Which coding CLIs are on this computer (PATH and the install folders a Dock-started app does not see).
 #[tauri::command]
 async fn account_clis() -> Result<Vec<(&'static str, bool)>, String> {
-    tauri::async_runtime::spawn_blocking(accounts::clis_on_this_computer).await.map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(accounts::clis_on_this_computer)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// The CLI's own login status for account `id`, through its fixed status command (Claude Code, Codex). Only
@@ -192,7 +229,9 @@ async fn account_clis() -> Result<Vec<(&'static str, bool)>, String> {
 #[tauri::command]
 async fn account_status(cli: String, id: String) -> Result<Option<accounts::LoginStatus>, String> {
     let home = user_home()?;
-    tauri::async_runtime::spawn_blocking(move || accounts::status(&home, &cli, &id)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || accounts::status(&home, &cli, &id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// The CLI's version through its fixed `--version` (Claude Code, Codex); only the version token comes back,
@@ -200,7 +239,9 @@ async fn account_status(cli: String, id: String) -> Result<Option<accounts::Logi
 #[tauri::command]
 async fn account_version(cli: String) -> Result<Option<String>, String> {
     let home = user_home()?;
-    tauri::async_runtime::spawn_blocking(move || accounts::version(&home, &cli)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || accounts::version(&home, &cli))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Start the CLI's own sign-in (`claude auth login`, `codex login`) with omher account `id` as its home. The
@@ -235,33 +276,59 @@ enum AnyAgent {
 }
 
 #[tauri::command]
-async fn sessions_agents() -> Result<Vec<AnyAgent>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let agents = sessions::agents_on_this_machine();
-        let mut all: Vec<AnyAgent> = agents.into_iter().map(AnyAgent::Listed).collect();
-        // then the person's own agents, each checked as the file is read now (a broken entry is not listed here)
-        all.extend(custom_agents::list_here().agents.into_iter().map(AnyAgent::Custom));
-        all
+async fn sessions_agents(shell: State<'_, Shell>) -> Result<Vec<AnyAgent>, String> {
+    let mut all: Vec<AnyAgent> = tauri::async_runtime::spawn_blocking(|| {
+        sessions::agents_on_this_machine()
+            .into_iter()
+            .map(AnyAgent::Listed)
+            .collect()
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    if shell.capri_api.has_endpoint_provider().await {
+        all.push(AnyAgent::Listed(AgentInfo {
+            id: "capri",
+            label: "Models",
+            mode: sessions::Mode::Chat,
+            path: Some("endpoint".into()),
+            acp: None,
+        }));
+    }
+    // The person's own agents, each checked as the file is read now (a broken entry is not listed here).
+    all.extend(
+        custom_agents::list_here()
+            .agents
+            .into_iter()
+            .map(AnyAgent::Custom),
+    );
+    Ok(all)
 }
 
 /// Settings › Agents: the person's own agents (where each program is now) and the entries of the file that are
 /// broken (skipped, never run). Reads omher's own file only.
 #[tauri::command]
 async fn custom_agents_list() -> Result<custom_agents::CustomList, String> {
-    tauri::async_runtime::spawn_blocking(custom_agents::list_here).await.map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(custom_agents::list_here)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// The confirm card for the Add agent form: the entry the four fields make, checked, and the exact command omher
 /// would run (the program as found now, then the arguments; none when it is not found). Writes nothing. A refusal is
 /// `why:<code>`.
 #[tauri::command]
-async fn custom_agent_preview(label: String, program: String, args: String, install: String) -> Result<custom_agents::Preview, String> {
-    tauri::async_runtime::spawn_blocking(move || custom_agents::preview_here(&label, &program, &args, &install).map_err(|w| format!("why:{}", w.code())))
-        .await
-        .map_err(|e| e.to_string())?
+async fn custom_agent_preview(
+    label: String,
+    program: String,
+    args: String,
+    install: String,
+) -> Result<custom_agents::Preview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        custom_agents::preview_here(&label, &program, &args, &install)
+            .map_err(|w| format!("why:{}", w.code()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// The card's Add, the only way an entry is written: `entry` is checked again and added to omher's own file.
@@ -269,7 +336,8 @@ async fn custom_agent_preview(label: String, program: String, args: String, inst
 async fn custom_agent_confirm(entry: custom_agents::CustomAgent) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let home = custom_agents::home().ok_or("no home folder")?;
-        custom_agents::confirm_add(&home, &entry, Os::current(), sessions::is_program_file).map_err(|w| format!("why:{}", w.code()))
+        custom_agents::confirm_add(&home, &entry, Os::current(), sessions::is_program_file)
+            .map_err(|w| format!("why:{}", w.code()))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -279,10 +347,18 @@ async fn custom_agent_confirm(entry: custom_agents::CustomAgent) -> Result<(), S
 /// form's preview and stricter (no shell, interpreter or built-in program), the arguments as the draft's own list.
 /// Writes nothing; only the card's Add (`custom_agent_confirm`) does. A refusal is `why:<code>`.
 #[tauri::command]
-async fn custom_agent_bot_preview(label: String, program: String, args: Vec<String>, install: String) -> Result<custom_agents::Preview, String> {
-    tauri::async_runtime::spawn_blocking(move || custom_agents::bot_preview_here(&label, &program, &args, &install).map_err(|w| format!("why:{}", w.code())))
-        .await
-        .map_err(|e| e.to_string())?
+async fn custom_agent_bot_preview(
+    label: String,
+    program: String,
+    args: Vec<String>,
+    install: String,
+) -> Result<custom_agents::Preview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        custom_agents::bot_preview_here(&label, &program, &args, &install)
+            .map_err(|w| format!("why:{}", w.code()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// The remove confirm: agent `id` leaves omher's own file (a broken entry too).
@@ -325,16 +401,30 @@ async fn session_start(
         // The account Settings › Accounts picked for new sessions of this agent's CLI (or, for a session started
         // again after a restart, the one it ran with): its home variable, or nothing ("This computer").
         // chat_start passes the same.
-        let account_env = user_home().map(|h| accounts::session_env_for(&h, &agent, account.as_deref())).unwrap_or_default();
-        sessions.start_agent(&agent, std::path::Path::new(&cwd), session_id.as_deref(), resume.as_deref(), link.as_deref(), &account_env, hooks == Some(true), cols, rows, move |ev| match ev {
-            Output::Data(b) => {
-                let _ = on_data.send(InvokeResponseBody::Raw(b));
-            }
-            Output::Exit(code) => {
-                let _ = on_exit.send(code);
-            }
-        })
-        .inspect(|id| watch_foreground(&sessions, &app, *id))
+        let account_env = user_home()
+            .map(|h| accounts::session_env_for(&h, &agent, account.as_deref()))
+            .unwrap_or_default();
+        sessions
+            .start_agent(
+                &agent,
+                std::path::Path::new(&cwd),
+                session_id.as_deref(),
+                resume.as_deref(),
+                link.as_deref(),
+                &account_env,
+                hooks == Some(true),
+                cols,
+                rows,
+                move |ev| match ev {
+                    Output::Data(b) => {
+                        let _ = on_data.send(InvokeResponseBody::Raw(b));
+                    }
+                    Output::Exit(code) => {
+                        let _ = on_exit.send(code);
+                    }
+                },
+            )
+            .inspect(|id| watch_foreground(&sessions, &app, *id))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -366,21 +456,44 @@ async fn shell_start(
         let home = user_home()?;
         // Program Resume (OSC 7577) for a TERMINALS Shell row with its link id, or a bottom-panel pane with its key,
         // while Settings › Terminal allows it (`resume` set; `true`: bring back the record that row or pane kept, once)
-        let pr = match (resume, program_resume::resume_key(link.as_deref(), panel.as_deref())) {
-            (Some(take), Some(key)) if program_resume::supported() => Some(sessions::ShellResume { key: key.to_string(), store: resume_store(&home), take }),
+        let pr = match (
+            resume,
+            program_resume::resume_key(link.as_deref(), panel.as_deref()),
+        ) {
+            (Some(take), Some(key)) if program_resume::supported() => Some(sessions::ShellResume {
+                key: key.to_string(),
+                store: resume_store(&home),
+                take,
+            }),
             _ => None,
         };
-        let started = sessions.start_shell_resumable(cwd.as_deref(), shell_id.as_deref(), link.as_deref(), pr, integrate == Some(true), &home, cols, rows, move |ev| match ev {
-            Output::Data(b) => {
-                let _ = on_data.send(InvokeResponseBody::Raw(b));
-            }
-            Output::Exit(code) => {
-                let _ = on_exit.send(code);
-            }
-        })?;
+        let started = sessions.start_shell_resumable(
+            cwd.as_deref(),
+            shell_id.as_deref(),
+            link.as_deref(),
+            pr,
+            integrate == Some(true),
+            &home,
+            cols,
+            rows,
+            move |ev| match ev {
+                Output::Data(b) => {
+                    let _ = on_data.send(InvokeResponseBody::Raw(b));
+                }
+                Output::Exit(code) => {
+                    let _ = on_exit.send(code);
+                }
+            },
+        )?;
         let id = started.id;
         watch_foreground(&sessions, &app, id);
-        Ok(ShellStarted { id, cwd: started.cwd.to_string_lossy().into_owned(), missing: started.missing, resume_line: started.resume_line, resume_program: started.resume_label })
+        Ok(ShellStarted {
+            id,
+            cwd: started.cwd.to_string_lossy().into_owned(),
+            missing: started.missing,
+            resume_line: started.resume_line,
+            resume_program: started.resume_label,
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -391,7 +504,9 @@ async fn shell_start(
 #[tauri::command]
 async fn shells_available(shell: State<'_, Shell>) -> Result<Vec<sessions::ShellEntry>, String> {
     let sessions = shell.sessions.clone();
-    tauri::async_runtime::spawn_blocking(move || sessions.shells()).await.map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || sessions.shells())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// How often the foreground watcher wakes: a terminal session that had output or input since its foreground program
@@ -407,7 +522,15 @@ const FOREGROUND_EVERY: Duration = Duration::from_secs(1);
 fn watch_foreground(sessions: &Arc<Sessions>, app: &AppHandle, id: u32) {
     let app = app.clone();
     sessions.watch_foreground(id, FOREGROUND_EVERY, move |agent, other, unsure| {
-        let _ = app.emit("session-fg", SessionFg { id, agent, other, unsure });
+        let _ = app.emit(
+            "session-fg",
+            SessionFg {
+                id,
+                agent,
+                other,
+                unsure,
+            },
+        );
     });
 }
 
@@ -455,14 +578,28 @@ struct KeptStarted {
 /// is then written, acknowledged, resized and closed with the `session_*` commands like any other. `remote`: a row on
 /// another computer (rule 68), whose `ssh` gets no foreground look, as at its start.
 #[tauri::command]
-async fn kept_attach(app: AppHandle, shell: State<'_, Shell>, link: String, remote: Option<bool>, on_data: Channel<InvokeResponseBody>, on_exit: Channel<Option<u32>>) -> Result<KeptStarted, String> {
+async fn kept_attach(
+    app: AppHandle,
+    shell: State<'_, Shell>,
+    link: String,
+    remote: Option<bool>,
+    on_data: Channel<InvokeResponseBody>,
+    on_exit: Channel<Option<u32>>,
+) -> Result<KeptStarted, String> {
     #[cfg(target_os = "macos")]
     {
         let taken = keep::claim(&link).ok_or("no terminal was kept for that row")?;
         let (cols, rows) = (taken.row.cols, taken.row.rows);
         // the row carries it (microseconds since the epoch, read from the process table at the hand-over)
-        let started = u64::try_from(taken.row.start / 1000).ok().filter(|ms| *ms > 0);
-        let store = taken.row.resume.as_ref().and_then(|_| user_home().ok()).map(|h| resume_store(&h));
+        let started = u64::try_from(taken.row.start / 1000)
+            .ok()
+            .filter(|ms| *ms > 0);
+        let store = taken
+            .row
+            .resume
+            .as_ref()
+            .and_then(|_| user_home().ok())
+            .map(|h| resume_store(&h));
         let sessions = shell.sessions.clone();
         tauri::async_runtime::spawn_blocking(move || {
             sessions
@@ -479,7 +616,12 @@ async fn kept_attach(app: AppHandle, shell: State<'_, Shell>, link: String, remo
                         watch_foreground(&sessions, &app, *id)
                     }
                 })
-                .map(|id| KeptStarted { id, cols, rows, started })
+                .map(|id| KeptStarted {
+                    id,
+                    cols,
+                    rows,
+                    started,
+                })
         })
         .await
         .map_err(|e| e.to_string())?
@@ -495,7 +637,9 @@ async fn kept_attach(app: AppHandle, shell: State<'_, Shell>, link: String, remo
 /// nothing calls this, so no record is read.
 fn resume_store(home: &std::path::Path) -> Arc<program_resume::Store> {
     static STORE: std::sync::OnceLock<Arc<program_resume::Store>> = std::sync::OnceLock::new();
-    STORE.get_or_init(|| program_resume::Store::open(program_resume::default_dir(home))).clone()
+    STORE
+        .get_or_init(|| program_resume::Store::open(program_resume::default_dir(home)))
+        .clone()
 }
 
 /// After omher started (Settings › Terminal "Programs may ask to restart" on): the TERMINALS Shell rows that came
@@ -508,7 +652,10 @@ async fn program_resume_records(keep: Vec<String>) -> Result<Vec<(String, String
         if !program_resume::supported() {
             return Ok(Vec::new());
         }
-        let keep: Vec<String> = keep.into_iter().filter(|k| term_link::is_link_id(k) || program_resume::is_panel_key(k)).collect();
+        let keep: Vec<String> = keep
+            .into_iter()
+            .filter(|k| term_link::is_link_id(k) || program_resume::is_panel_key(k))
+            .collect();
         Ok(resume_store(&user_home()?).restore(&keep))
     })
     .await
@@ -540,7 +687,12 @@ async fn session_ack(shell: State<'_, Shell>, id: u32, bytes: u64) -> Result<(),
 }
 
 #[tauri::command]
-async fn session_resize(shell: State<'_, Shell>, id: u32, cols: u16, rows: u16) -> Result<(), String> {
+async fn session_resize(
+    shell: State<'_, Shell>,
+    id: u32,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
     shell.sessions.resize(id, cols, rows)
 }
 
@@ -556,7 +708,9 @@ async fn session_close(shell: State<'_, Shell>, id: u32) -> Result<(), String> {
 #[tauri::command]
 async fn session_close_all(shell: State<'_, Shell>) -> Result<(), String> {
     let sessions = shell.sessions.clone();
-    tauri::async_runtime::spawn_blocking(move || sessions.close_all()).await.map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || sessions.close_all())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Start allow-listed agent `agent` in folder `cwd` as a chat: its structured mode (the fixed arguments in
@@ -565,23 +719,57 @@ async fn session_close_all(shell: State<'_, Shell>) -> Result<(), String> {
 /// restarted session ran with, and the SESSIONS id (`s<digits>`, whose attachment folder a Claude Code chat may
 /// read) cross from the UI.
 #[tauri::command]
-async fn chat_start(shell: State<'_, Shell>, agent: String, cwd: String, resume: Option<String>, account: Option<String>, session: Option<String>, on_event: Channel<serde_json::Value>) -> Result<u32, String> {
+async fn chat_start(
+    shell: State<'_, Shell>,
+    agent: String,
+    cwd: String,
+    resume: Option<String>,
+    account: Option<String>,
+    session: Option<String>,
+    on_event: Channel<serde_json::Value>,
+) -> Result<u32, String> {
+    if agent == "capri" {
+        return shell
+            .capri_chats
+            .start(shell.capri_api.clone(), cwd, resume, move |out| {
+                let _ = on_event.send(match out {
+                    ChatOut::Event(event) => event,
+                    ChatOut::Exit(code, error) => {
+                        serde_json::json!({"event":"exit","code":code,"error":error})
+                    }
+                });
+            })
+            .await;
+    }
     let chats = shell.chats.clone();
     tauri::async_runtime::spawn_blocking(move || {
         // The same account as a terminal session of this agent: its home variable, or nothing ("This computer").
-        let account_env = user_home().map(|h| accounts::session_env_for(&h, &agent, account.as_deref())).unwrap_or_default();
+        let account_env = user_home()
+            .map(|h| accounts::session_env_for(&h, &agent, account.as_deref()))
+            .unwrap_or_default();
         // Claude Code: the session's attachment folder (`s<digits>` under ~/.omher/session-files), made now so its
         // copies are readable without a card; no folder (a bad id, a link) only means a card per read
         let files = match (agent.as_str(), session.as_deref()) {
-            ("claude", Some(s)) => user_home().and_then(|h| session_files::session_dir(&h, s)).ok(),
+            ("claude", Some(s)) => user_home()
+                .and_then(|h| session_files::session_dir(&h, s))
+                .ok(),
             _ => None,
         };
-        chats.start_agent(&agent, std::path::Path::new(&cwd), resume.as_deref(), &account_env, files.as_deref(), move |out| {
-            let _ = on_event.send(match out {
-                ChatOut::Event(e) => e,
-                ChatOut::Exit(code, error) => serde_json::json!({"event": "exit", "code": code, "error": error}),
-            });
-        })
+        chats.start_agent(
+            &agent,
+            std::path::Path::new(&cwd),
+            resume.as_deref(),
+            &account_env,
+            files.as_deref(),
+            move |out| {
+                let _ = on_event.send(match out {
+                    ChatOut::Event(e) => e,
+                    ChatOut::Exit(code, error) => {
+                        serde_json::json!({"event": "exit", "code": code, "error": error})
+                    }
+                });
+            },
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -591,7 +779,21 @@ async fn chat_start(shell: State<'_, Shell>, agent: String, cwd: String, resume:
 /// `{kind:"approve", request_id, choice}`, `{kind:"clarify", request_id, answer}`, `{kind:"model", model}`,
 /// `{kind:"mode", mode}` (one of `agent_chat::modes_for`), `{kind:"effort", effort}`.
 #[tauri::command]
-async fn chat_input(shell: State<'_, Shell>, id: u32, input: agent_chat::Input) -> Result<(), String> {
+async fn chat_input(
+    shell: State<'_, Shell>,
+    id: u32,
+    input: agent_chat::Input,
+) -> Result<(), String> {
+    if shell.capri_chats.contains(id) {
+        let chats = shell.capri_chats.clone();
+        let mut input = input;
+        return tauri::async_runtime::spawn_blocking(move || {
+            input.resolve(&user_home()?)?;
+            chats.input(id, input)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
     let chats = shell.chats.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut input = input;
@@ -608,14 +810,28 @@ async fn chat_input(shell: State<'_, Shell>, id: u32, input: agent_chat::Input) 
 /// comes percent-encoded in `x-name`. Nothing else is written.
 #[tauri::command]
 async fn session_file_save(request: tauri::ipc::Request<'_>) -> Result<String, String> {
-    let header = |k: &str| request.headers().get(k).and_then(|v| v.to_str().ok()).map(str::to_string).unwrap_or_default();
-    let (session, name) = (header("x-session"), session_files::percent_decode(&header("x-name")));
-    let tauri::ipc::InvokeBody::Raw(data) = request.body() else { return Err("expected the file's bytes".into()) };
+    let header = |k: &str| {
+        request
+            .headers()
+            .get(k)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .unwrap_or_default()
+    };
+    let (session, name) = (
+        header("x-session"),
+        session_files::percent_decode(&header("x-name")),
+    );
+    let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
+        return Err("expected the file's bytes".into());
+    };
     let data = data.clone();
     let home = user_home()?;
-    tauri::async_runtime::spawn_blocking(move || session_files::save(&home, &session, &name, &data).map(|p| p.to_string_lossy().into_owned()))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        session_files::save(&home, &session, &name, &data).map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// The bytes of a file saved by `session_file_save` (a sent bubble's picture after omher restarted). Any other
@@ -624,17 +840,26 @@ async fn session_file_save(request: tauri::ipc::Request<'_>) -> Result<String, S
 async fn session_file_read(path: String) -> Result<tauri::ipc::Response, String> {
     let home = user_home()?;
     let real = session_files::check(&home, &path)?;
-    let bytes = tauri::async_runtime::spawn_blocking(move || std::fs::read(real)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+    let bytes = tauri::async_runtime::spawn_blocking(move || std::fs::read(real))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
 /// Tasks: whether `source`'s CLI (`gh` / `glab`) is on this computer and signed in, by `auth status`'s exit code
 /// only (rule 33). `fresh` asks again instead of the last minute's answer.
 #[tauri::command]
-async fn tasks_status(tasks: State<'_, Arc<tasks::Tasks>>, source: String, fresh: Option<bool>) -> Result<tasks::Status, String> {
+async fn tasks_status(
+    tasks: State<'_, Arc<tasks::Tasks>>,
+    source: String,
+    fresh: Option<bool>,
+) -> Result<tasks::Status, String> {
     let src = tasks::Source::parse(&source)?;
     let t = Arc::clone(&tasks);
-    tauri::async_runtime::spawn_blocking(move || t.status(src, fresh.unwrap_or(false))).await.map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || t.status(src, fresh.unwrap_or(false)))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Tasks: one page of open issues or pull / merge requests of `repo`, through the person's own CLI with a fixed,
@@ -652,11 +877,17 @@ async fn tasks_list(
     page: u32,
     account: Option<String>,
 ) -> Result<tasks::Page, String> {
-    let (src, kind, filter) = (tasks::Source::parse(&source)?, tasks::Kind::parse(&kind)?, tasks::Filter::parse(&filter)?);
+    let (src, kind, filter) = (
+        tasks::Source::parse(&source)?,
+        tasks::Kind::parse(&kind)?,
+        tasks::Filter::parse(&filter)?,
+    );
     let (t, m) = (Arc::clone(&tasks), Arc::clone(&me));
-    tauri::async_runtime::spawn_blocking(move || match account.filter(|_| src == tasks::Source::Github) {
-        Some(acc) => m.repo_list(&t, kind, &repo, filter, page, &acc),
-        None => t.list(src, kind, &repo, filter, page),
+    tauri::async_runtime::spawn_blocking(move || {
+        match account.filter(|_| src == tasks::Source::Github) {
+            Some(acc) => m.repo_list(&t, kind, &repo, filter, page, &acc),
+            None => t.list(src, kind, &repo, filter, page),
+        }
     })
     .await
     .map_err(|e| e.to_string())?
@@ -676,9 +907,11 @@ async fn tasks_view(
 ) -> Result<tasks::Detail, String> {
     let (src, kind) = (tasks::Source::parse(&source)?, tasks::Kind::parse(&kind)?);
     let (t, m) = (Arc::clone(&tasks), Arc::clone(&me));
-    tauri::async_runtime::spawn_blocking(move || match account.filter(|_| src == tasks::Source::Github) {
-        Some(acc) => m.view(&t, kind, &repo, number, &acc),
-        None => t.view(src, kind, &repo, number),
+    tauri::async_runtime::spawn_blocking(move || {
+        match account.filter(|_| src == tasks::Source::Github) {
+            Some(acc) => m.view(&t, kind, &repo, number, &acc),
+            None => t.view(src, kind, &repo, number),
+        }
     })
     .await
     .map_err(|e| e.to_string())?
@@ -687,27 +920,51 @@ async fn tasks_view(
 /// Settings › Accounts › GitHub and Tasks › 나: the GitHub accounts gh is signed in to, from `gh auth status --json
 /// hosts` (host, login, active, state and scopes only; rules 18 and 33). `fresh` asks again.
 #[tauri::command]
-async fn gh_accounts(me: State<'_, Arc<gh_me::Me>>, fresh: Option<bool>) -> Result<gh_me::GhAccounts, String> {
+async fn gh_accounts(
+    me: State<'_, Arc<gh_me::Me>>,
+    fresh: Option<bool>,
+) -> Result<gh_me::GhAccounts, String> {
     let m = Arc::clone(&me);
-    tauri::async_runtime::spawn_blocking(move || m.accounts(fresh.unwrap_or(false))).await.map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || m.accounts(fresh.unwrap_or(false)))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Tasks › 나: one page of `section` (`review`, `authored`, `assigned`, `mentions`) across every repository, as GitHub
 /// account `account` (rule 33). The page sends only these words and the page number; the argv is gh_me.rs's own.
 #[tauri::command]
-async fn tasks_me(me: State<'_, Arc<gh_me::Me>>, account: String, section: String, page: u32, fresh: Option<bool>) -> Result<gh_me::MePage, gh_me::MeError> {
+async fn tasks_me(
+    me: State<'_, Arc<gh_me::Me>>,
+    account: String,
+    section: String,
+    page: u32,
+    fresh: Option<bool>,
+) -> Result<gh_me::MePage, gh_me::MeError> {
     let sec = gh_me::Section::parse(&section).map_err(|e| gh_me::MeError::new("other", e))?;
     let m = Arc::clone(&me);
-    tauri::async_runtime::spawn_blocking(move || m.list(&account, sec, page, fresh.unwrap_or(false))).await.map_err(|e| gh_me::MeError::new("other", e.to_string()))?
+    tauri::async_runtime::spawn_blocking(move || {
+        m.list(&account, sec, page, fresh.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| gh_me::MeError::new("other", e.to_string()))?
 }
 
 /// Tasks › GitHub (the dashboard): one pinned repository's open pull requests (and which ask for my review), recent
 /// workflow runs, releases, default branch CI and commits since the latest release, as GitHub account `account` (rule
 /// 51). The page sends only the account id and the repository; every argv is gh_dash.rs's own.
 #[tauri::command]
-async fn gh_dash(me: State<'_, Arc<gh_me::Me>>, account: String, repo: String, fresh: Option<bool>) -> Result<gh_dash::DashRepo, gh_me::MeError> {
+async fn gh_dash(
+    me: State<'_, Arc<gh_me::Me>>,
+    account: String,
+    repo: String,
+    fresh: Option<bool>,
+) -> Result<gh_dash::DashRepo, gh_me::MeError> {
     let m = Arc::clone(&me);
-    tauri::async_runtime::spawn_blocking(move || gh_dash::read(&m, &account, &repo, fresh.unwrap_or(false))).await.map_err(|e| gh_me::MeError::new("other", e.to_string()))?
+    tauri::async_runtime::spawn_blocking(move || {
+        gh_dash::read(&m, &account, &repo, fresh.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| gh_me::MeError::new("other", e.to_string()))?
 }
 
 /// Settings › Accounts › GitHub: gh's own sign-in for one more account in a terminal-panel tab (`gh auth login`, or
@@ -734,7 +991,13 @@ async fn gh_login_start(
                 let _ = on_exit.send(code);
             }
         })?;
-        Ok(ShellStarted { id, cwd: home.to_string_lossy().into_owned(), missing: None, resume_line: None, resume_program: None })
+        Ok(ShellStarted {
+            id,
+            cwd: home.to_string_lossy().into_owned(),
+            missing: None,
+            resume_line: None,
+            resume_program: None,
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -770,14 +1033,18 @@ async fn session_files_prune(keep: Vec<String>) -> Result<(), String> {
 #[tauri::command]
 async fn term_history_save(key: String, text: String, since: f64) -> Result<(), String> {
     let home = user_home()?;
-    tauri::async_runtime::spawn_blocking(move || term_history::save(&home, &key, &text, since)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || term_history::save(&home, &key, &text, since))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// What terminal `key` showed before omher restarted, and when it was kept (seconds); null when nothing was.
 #[tauri::command]
 async fn term_history_read(key: String) -> Result<Option<(String, f64)>, String> {
     let home = user_home()?;
-    tauri::async_runtime::spawn_blocking(move || term_history::read(&home, &key)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || term_history::read(&home, &key))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Remove terminal `key`'s kept text (it was closed).
@@ -809,13 +1076,16 @@ async fn term_import_list() -> Result<Vec<&'static str>, String> {
 async fn term_import_read(app: String) -> Result<Vec<term_import::Profile>, String> {
     let app = term_import::App::parse(&app).ok_or("unknown app")?;
     let home = user_home()?;
-    tauri::async_runtime::spawn_blocking(move || term_import::read(&home, app)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || term_import::read(&home, app))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Stop the chat's program and forget the session.
 #[tauri::command]
 async fn chat_close(shell: State<'_, Shell>, id: u32) -> Result<(), String> {
     shell.chats.close(id);
+    shell.capri_chats.close(id);
     Ok(())
 }
 
@@ -823,21 +1093,31 @@ async fn chat_close(shell: State<'_, Shell>, id: u32) -> Result<(), String> {
 #[tauri::command]
 async fn chat_close_all(shell: State<'_, Shell>) -> Result<(), String> {
     let chats = shell.chats.clone();
-    tauri::async_runtime::spawn_blocking(move || chats.close_all()).await.map_err(|e| e.to_string())
+    let capri = shell.capri_chats.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        chats.close_all();
+        capri.close_all();
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// A SESSIONS row's "Reveal": show the session's folder in the file manager (rule 30). Only an absolute path to a
 /// folder that exists crosses from the page.
 #[tauri::command]
 async fn session_reveal(cwd: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || folder_open::reveal(&cwd)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || folder_open::reveal(&cwd))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// A SESSIONS row's "Open in Terminal": the person's own system terminal, in the session's folder, running their
 /// shell with nothing typed into it (rule 30).
 #[tauri::command]
 async fn session_open_terminal(cwd: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || folder_open::open_terminal(&cwd)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || folder_open::open_terminal(&cwd))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// The home a session of `agent` reads its conversations from: the account it ran with (`account`), else the account
@@ -848,12 +1128,23 @@ fn past_home(agent: &str, account: Option<&str>) -> Result<PathBuf, String> {
 }
 
 /// [`past_home`] for the user's home `home` and environment `var`.
-fn past_home_in(home: &std::path::Path, agent: &str, account: Option<&str>, var: &dyn Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
+fn past_home_in(
+    home: &std::path::Path,
+    agent: &str,
+    account: Option<&str>,
+    var: &dyn Fn(&str) -> Option<String>,
+) -> Result<PathBuf, String> {
     if !past_chats::lists(agent) {
         return Err(format!("{agent} conversations are not listed"));
     }
-    if let (Some(id), Some(cli)) = (account.filter(|a| *a != "default"), accounts::session_cli(agent)) {
-        if !accounts::account_dir(home, cli, id).map(|d| d.is_dir() && !d.is_symlink()).unwrap_or(false) {
+    if let (Some(id), Some(cli)) = (
+        account.filter(|a| *a != "default"),
+        accounts::session_cli(agent),
+    ) {
+        if !accounts::account_dir(home, cli, id)
+            .map(|d| d.is_dir() && !d.is_symlink())
+            .unwrap_or(false)
+        {
             return Err("its account folder is gone".into());
         }
     }
@@ -864,8 +1155,16 @@ fn past_home_in(home: &std::path::Path, agent: &str, account: Option<&str>, var:
 /// The recent conversations Claude Code or Codex keeps for `cwds` (the + menu's folders), or for every folder when
 /// `all`, read-only (rule 30).
 #[tauri::command]
-async fn past_chats_list(agent: String, cwds: Vec<String>, all: bool) -> Result<Vec<past_chats::PastChat>, String> {
-    let mut rows = tauri::async_runtime::spawn_blocking(move || past_chats::list(&past_home(&agent, None)?, &agent, &cwds, all)).await.map_err(|e| e.to_string())??;
+async fn past_chats_list(
+    agent: String,
+    cwds: Vec<String>,
+    all: bool,
+) -> Result<Vec<past_chats::PastChat>, String> {
+    let mut rows = tauri::async_runtime::spawn_blocking(move || {
+        past_chats::list(&past_home(&agent, None)?, &agent, &cwds, all)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     // what is open now, from rule 58's last answer of Claude Code's own list: nothing is run for it
     past_chats::mark_running(&mut rows, agent_state::listed_now().as_ref());
     Ok(rows)
@@ -877,9 +1176,13 @@ async fn past_chats_list(agent: String, cwds: Vec<String>, all: bool) -> Result<
 #[tauri::command]
 async fn codex_conversation(shell: State<'_, Shell>, id: u32) -> Result<Option<String>, String> {
     let sessions = shell.sessions.clone();
-    tauri::async_runtime::spawn_blocking(move || Ok(sessions.codex_conversation(id, &user_home()?).filter(|c| sessions::is_uuid(c))))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(sessions
+            .codex_conversation(id, &user_home()?)
+            .filter(|c| sessions::is_uuid(c)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// The conversation the Antigravity CLI in the foreground of TERMINALS session `id` holds open, for the session to
@@ -888,9 +1191,13 @@ async fn codex_conversation(shell: State<'_, Shell>, id: u32) -> Result<Option<S
 #[tauri::command]
 async fn agy_conversation(shell: State<'_, Shell>, id: u32) -> Result<Option<String>, String> {
     let sessions = shell.sessions.clone();
-    tauri::async_runtime::spawn_blocking(move || Ok(sessions.agy_conversation(id, &user_home()?).filter(|c| sessions::is_uuid(c))))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(sessions
+            .agy_conversation(id, &user_home()?)
+            .filter(|c| sessions::is_uuid(c)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Whether the shell of terminal session `id` is itself in its foreground now (a fresh look, [`sessions::Sessions::shell_in_front`]):
@@ -899,24 +1206,44 @@ async fn agy_conversation(shell: State<'_, Shell>, id: u32) -> Result<Option<Str
 #[tauri::command]
 async fn session_shell_in_front(shell: State<'_, Shell>, id: u32) -> Result<Option<bool>, String> {
     let sessions = shell.sessions.clone();
-    tauri::async_runtime::spawn_blocking(move || sessions.shell_in_front(id)).await.map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || sessions.shell_in_front(id))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Whether path `path`, as terminal session `id` printed it with its shell in folder `cwd`, is a file link now, and
 /// what a click would do (`open`, `folder`, `reveal`), or null (rule 60: only for the path the person hovers; only
 /// its metadata is read).
 #[tauri::command]
-async fn term_path_probe(shell: State<'_, Shell>, id: u32, path: String, cwd: Option<String>) -> Result<Option<file_links::Act>, String> {
+async fn term_path_probe(
+    shell: State<'_, Shell>,
+    id: u32,
+    path: String,
+    cwd: Option<String>,
+) -> Result<Option<file_links::Act>, String> {
     let sessions = shell.sessions.clone();
-    tauri::async_runtime::spawn_blocking(move || file_links::probe(&sessions, id, &path, cwd.as_deref())).await.map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        file_links::probe(&sessions, id, &path, cwd.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// The person's Cmd/Ctrl+click on a file link (rule 60): every check again, then a regular file opens with its default
 /// program and a folder or a file that could run is only shown in the file manager.
 #[tauri::command]
-async fn term_path_open(shell: State<'_, Shell>, id: u32, path: String, cwd: Option<String>) -> Result<file_links::Act, String> {
+async fn term_path_open(
+    shell: State<'_, Shell>,
+    id: u32,
+    path: String,
+    cwd: Option<String>,
+) -> Result<file_links::Act, String> {
     let sessions = shell.sessions.clone();
-    tauri::async_runtime::spawn_blocking(move || file_links::open_link(&sessions, id, &path, cwd.as_deref())).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        file_links::open_link(&sessions, id, &path, cwd.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// The conversation the Claude Code in the foreground of TERMINALS Shell session `id` runs, for the row to continue it
@@ -925,9 +1252,13 @@ async fn term_path_open(shell: State<'_, Shell>, id: u32, path: String, cwd: Opt
 #[tauri::command]
 async fn claude_conversation(shell: State<'_, Shell>, id: u32) -> Result<Option<String>, String> {
     let sessions = shell.sessions.clone();
-    tauri::async_runtime::spawn_blocking(move || Ok(sessions.claude_conversation(id, &user_home()?).filter(|c| sessions::is_uuid(c))))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(sessions
+            .claude_conversation(id, &user_home()?)
+            .filter(|c| sessions::is_uuid(c)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// What the Claude Code or Codex in front of each asked TERMINALS row is doing, from the CLI's own words (rule 58):
@@ -937,11 +1268,16 @@ async fn claude_conversation(shell: State<'_, Shell>, id: u32) -> Result<Option<
 /// wait kind, the turn's state, an error's kind and text (120 characters), a question flag, a model name and the
 /// file's mtime come back.
 #[tauri::command]
-async fn agent_state(shell: State<'_, Shell>, asks: Vec<agent_state::Ask>) -> Result<Vec<agent_state::Facts>, String> {
+async fn agent_state(
+    shell: State<'_, Shell>,
+    asks: Vec<agent_state::Ask>,
+) -> Result<Vec<agent_state::Facts>, String> {
     let sessions = shell.sessions.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let home = user_home()?;
-        Ok(agent_state::facts(&asks, &|a| sessions.agent_seen(a.pty, &a.agent, &home)))
+        Ok(agent_state::facts(&asks, &|a| {
+            sessions.agent_seen(a.pty, &a.agent, &home)
+        }))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -952,22 +1288,38 @@ async fn agent_state(shell: State<'_, Shell>, asks: Vec<agent_state::Ask>) -> Re
 /// program's base name. The system's own `lsof` / `ss` / `netstat` runs only when those terminals' processes changed
 /// (ports.rs); each socket is kept only when its process is in that row's tree.
 #[tauri::command]
-async fn term_ports(shell: State<'_, Shell>, ptys: Vec<u32>) -> Result<Vec<ports::RowPorts>, String> {
+async fn term_ports(
+    shell: State<'_, Shell>,
+    ptys: Vec<u32>,
+) -> Result<Vec<ports::RowPorts>, String> {
     let sessions = shell.sessions.clone();
-    tauri::async_runtime::spawn_blocking(move || Ok(ports::rows(&ptys, &|p| sessions.program_pid(p).map(fg::session_tree))))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(ports::rows(&ptys, &|p| {
+            sessions.program_pid(p).map(fg::session_tree)
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Stop the program of TERMINALS row `pty` that holds `port` under the name `name`, after the person confirmed it
 /// (rule 61): the shell reads the row's tree and the listening sockets again and signals only the one process that
 /// is in that tree, holds that port now and has that name; `gone` when none does, and nothing is sent then.
 #[tauri::command]
-async fn term_port_stop(shell: State<'_, Shell>, pty: u32, port: u16, name: String) -> Result<ports::Stop, String> {
+async fn term_port_stop(
+    shell: State<'_, Shell>,
+    pty: u32,
+    port: u16,
+    name: String,
+) -> Result<ports::Stop, String> {
     let sessions = shell.sessions.clone();
-    tauri::async_runtime::spawn_blocking(move || ports::stop(pty, port, &name, &|p| sessions.program_pid(p).map(fg::walked_tree)))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        ports::stop(pty, port, &name, &|p| {
+            sessions.program_pid(p).map(fg::walked_tree)
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Whether the file of a TERMINALS Claude Code or Codex session's own conversation `id` exists, asked before the
@@ -975,7 +1327,11 @@ async fn term_port_stop(shell: State<'_, Shell>, pty: u32, port: u16, name: Stri
 /// (`account`). Only names are looked at. An account whose folder is gone, or a home that cannot be read, is
 /// `unknown`: the conversation is out of reach, not known to be missing.
 #[tauri::command]
-async fn conversation_state(agent: String, id: String, account: Option<String>) -> Result<String, String> {
+async fn conversation_state(
+    agent: String,
+    id: String,
+    account: Option<String>,
+) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         if !past_chats::lists(&agent) {
             return Err(format!("{agent} conversations are not listed"));
@@ -1005,7 +1361,13 @@ async fn asks_badge(window: tauri::WebviewWindow, count: u32) -> Result<(), Stri
     }
     #[cfg(not(windows))]
     {
-        window.set_badge_count(if count > 0 { Some(i64::from(count)) } else { None }).map_err(|e| e.to_string())
+        window
+            .set_badge_count(if count > 0 {
+                Some(i64::from(count))
+            } else {
+                None
+            })
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -1025,14 +1387,25 @@ fn power_busy(power: State<'_, power::Power>, busy: bool, now: Option<bool>) {
 /// Settings › General "When the window closes": whether the close hides the window to the tray (the tray icon shows
 /// only then), and the tray menu's labels in the page's language (tray.rs).
 #[tauri::command]
-fn window_prefs(app: AppHandle, hide: bool, open: Option<String>, report: Option<String>, quit: Option<String>) {
+fn window_prefs(
+    app: AppHandle,
+    hide: bool,
+    open: Option<String>,
+    report: Option<String>,
+    quit: Option<String>,
+) {
     let tray = app.try_state::<tray::TrayMenu<tauri::Wry>>();
     // no tray icon (it could not be made): the close keeps quitting, or the window could not come back
     if let Some(s) = app.try_state::<tray::TrayState>() {
         s.set_hides(hide && tray.is_some());
     }
     if let Some(t) = tray {
-        t.apply(hide, open.as_deref().unwrap_or(""), report.as_deref().unwrap_or(""), quit.as_deref().unwrap_or(""));
+        t.apply(
+            hide,
+            open.as_deref().unwrap_or(""),
+            report.as_deref().unwrap_or(""),
+            quit.as_deref().unwrap_or(""),
+        );
     }
 }
 
@@ -1067,7 +1440,9 @@ pub fn claude_hook_capri(args: &[std::ffi::OsString]) -> Option<i32> {
     Some(claude_hooks::capri_main())
 }
 
-fn start_capri_server<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(String, u16), Box<dyn std::error::Error>> {
+fn start_capri_server<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+) -> Result<(String, u16, String), Box<dyn std::error::Error>> {
     let data_dir = capri::server::default_data_dir()?;
     let resource_dir = app.path().resource_dir()?;
     let bundled_web = resource_dir.join("web");
@@ -1110,7 +1485,11 @@ fn start_capri_server<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(String, 
             handle.exit(1);
         }
     });
-    Ok((format!("http://127.0.0.1:{port}/?token={token}"), port))
+    Ok((
+        format!("http://127.0.0.1:{port}/?token={token}"),
+        port,
+        token,
+    ))
 }
 
 pub fn run() {
@@ -1158,6 +1537,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             open_external,
+            capri_api,
             account_env,
             account_clis,
             account_status,
@@ -1255,7 +1635,7 @@ pub fn run() {
                 }
             }
             // the main window, made at the frame it was left at (tauri.conf.json does not make it: window_state.rs)
-            let (url, port) = start_capri_server(app.handle())?;
+            let (url, port, token) = start_capri_server(app.handle())?;
             window_state::make_main(app.handle(), user_home().ok(), url.parse()?, port)?;
             // Linux: WebKitGTK's media capture is off until the webview's `enable-media-stream` is on (rule 54)
             #[cfg(target_os = "linux")]
@@ -1294,6 +1674,8 @@ pub fn run() {
                 logins: accounts::Logins::new(),
                 sessions: Sessions::new(),
                 chats: ChatSessions::new(),
+                capri_api: CapriApi::new(format!("http://127.0.0.1:{port}"), &token),
+                capri_chats: Arc::new(CapriChats::default()),
             });
             // Windows: the end-session query and its cancel, which Tauri does not report (session_end.rs)
             #[cfg(windows)]
@@ -1361,6 +1743,7 @@ pub(crate) fn quit_cleanup<R: tauri::Runtime>(handle: &AppHandle<R>) {
         }
         shell.sessions.close_all();
         shell.chats.close_all();
+        shell.capri_chats.close_all();
         shell.logins.cancel_all();
     }
     // the sessions are gone: so are the status files bots read
@@ -1376,18 +1759,37 @@ mod tests {
     fn a_session_account_whose_folder_is_gone_is_not_read_elsewhere() {
         let home = std::env::temp_dir().join(format!("omher-past-home-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        let work = home.join(".omher").join("accounts").join("claude").join("work");
+        let work = home
+            .join(".omher")
+            .join("accounts")
+            .join("claude")
+            .join("work");
         std::fs::create_dir_all(&work).unwrap();
         let none = |_: &str| None;
         // the account it ran with, while its folder is there
-        assert_eq!(past_home_in(&home, "claude", Some("work"), &none), Ok(work.clone()));
+        assert_eq!(
+            past_home_in(&home, "claude", Some("work"), &none),
+            Ok(work.clone())
+        );
         // gone: an error, not the home new sessions use
-        assert_eq!(past_home_in(&home, "claude", Some("gone"), &none), Err("its account folder is gone".to_string()));
+        assert_eq!(
+            past_home_in(&home, "claude", Some("gone"), &none),
+            Err("its account folder is gone".to_string())
+        );
         std::fs::remove_dir_all(&work).unwrap();
-        assert_eq!(past_home_in(&home, "claude", Some("work"), &none), Err("its account folder is gone".to_string()));
+        assert_eq!(
+            past_home_in(&home, "claude", Some("work"), &none),
+            Err("its account folder is gone".to_string())
+        );
         // "This computer", or none saved: the CLI's own home
-        assert_eq!(past_home_in(&home, "claude", Some("default"), &none), Ok(home.join(".claude")));
-        assert_eq!(past_home_in(&home, "codex", None, &none), Ok(home.join(".codex")));
+        assert_eq!(
+            past_home_in(&home, "claude", Some("default"), &none),
+            Ok(home.join(".claude"))
+        );
+        assert_eq!(
+            past_home_in(&home, "codex", None, &none),
+            Ok(home.join(".codex"))
+        );
         assert!(past_home_in(&home, "grok", None, &none).is_err());
         let _ = std::fs::remove_dir_all(home);
     }
@@ -1395,18 +1797,30 @@ mod tests {
     #[test]
     fn only_the_capri_flag_as_the_first_argument_skips_the_app() {
         let args = |a: &[&str]| a.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
-        for other in [&["omher"][..], &["omher", "omher://terminal/abcdefgh23"], &["omher", "--statusline-caprix"], &["omher", "x", "--statusline-capri"]] {
+        for other in [
+            &["omher"][..],
+            &["omher", "omher://terminal/abcdefgh23"],
+            &["omher", "--statusline-caprix"],
+            &["omher", "x", "--statusline-capri"],
+        ] {
             assert_eq!(super::statusline_capri(&args(other)), None, "{other:?}");
         }
     }
 
     #[test]
     fn opens_thread_links_and_a_lookalike_only_as_a_web_page() {
-        assert!(allowed_external("slack://channel?team=T1&id=C1&thread_ts=1.2"));
+        assert!(allowed_external(
+            "slack://channel?team=T1&id=C1&thread_ts=1.2"
+        ));
         assert!(allowed_external("https://discord.com/channels/1/2"));
         // a lookalike is an ordinary web link: it opens in the browser, never in the Discord app
-        assert!(allowed_external("https://evil.example/discord.com/channels/1"));
-        assert_eq!(super::discord_app_url("https://evil.example/discord.com/channels/1"), None);
+        assert!(allowed_external(
+            "https://evil.example/discord.com/channels/1"
+        ));
+        assert_eq!(
+            super::discord_app_url("https://evil.example/discord.com/channels/1"),
+            None
+        );
         assert!(!allowed_external("slack://open?team=T1"));
         assert!(!allowed_external("discord://evil.example/channels/1"));
         assert!(!allowed_external("file:///etc/passwd"));
@@ -1416,7 +1830,9 @@ mod tests {
 
     #[test]
     fn opens_a_github_pull_request_and_nothing_else_on_github() {
-        assert!(allowed_external("https://github.com/rlaope/oh-my-hermes/pull/2746"));
+        assert!(allowed_external(
+            "https://github.com/rlaope/oh-my-hermes/pull/2746"
+        ));
         assert!(allowed_external("https://github.com/o-1/r_e.po/pull/1"));
         for bad in [
             "https://github.com/rlaope/oh-my-hermes/pull/2746/files",
@@ -1434,15 +1850,23 @@ mod tests {
             assert!(!super::github_pr_url(bad), "{bad}");
         }
         // a plan node's PR page is also a web link, so a chip opens the same address
-        assert!(allowed_external("https://github.com/rlaope/oh-my-hermes/pull/2746/files"));
+        assert!(allowed_external(
+            "https://github.com/rlaope/oh-my-hermes/pull/2746/files"
+        ));
     }
 
     #[test]
     fn opens_web_links_from_link_chips_and_nothing_else() {
-        assert!(allowed_external("https://github.com/rlaope/oh-my-hermes/pull/2657"));
-        assert!(allowed_external("https://example.slack.com/archives/C0000000001/p1700000000000001"));
+        assert!(allowed_external(
+            "https://github.com/rlaope/oh-my-hermes/pull/2657"
+        ));
+        assert!(allowed_external(
+            "https://example.slack.com/archives/C0000000001/p1700000000000001"
+        ));
         assert!(allowed_external("http://example.com"));
-        assert!(allowed_external("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=83s"));
+        assert!(allowed_external(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=83s"
+        ));
         assert!(!allowed_external("https://github.com@evil.io/x"));
         assert!(!allowed_external("https://user:pw@example.com/"));
         assert!(!allowed_external("https:///etc/passwd"));
@@ -1462,9 +1886,10 @@ mod tests {
             discord_app_url("https://discord.com/channels/1544/1568").as_deref(),
             Some("discord://discord.com/channels/1544/1568")
         );
-        assert!(allowed_external(&discord_app_url("https://discord.com/channels/1/2").unwrap()));
+        assert!(allowed_external(
+            &discord_app_url("https://discord.com/channels/1/2").unwrap()
+        ));
         assert_eq!(discord_app_url("slack://channel?team=T1&id=C1"), None);
         assert_eq!(discord_app_url("https://t.me/x"), None);
     }
-
 }

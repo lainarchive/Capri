@@ -96,10 +96,16 @@ pub struct Provider {
     pub id: String,
     pub kind: ProviderKind,
     pub name: String,
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub models: Vec<String>,
     pub cli: Option<String>,
+}
+
+fn enabled_by_default() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -243,6 +249,21 @@ mod tests {
     use super::*;
     use crate::provider::ProviderView;
 
+    #[test]
+    fn providers_without_enabled_state_default_to_enabled() {
+        let provider: Provider = serde_json::from_value(serde_json::json!({
+            "id": "provider-id",
+            "kind": "openai",
+            "name": "Local",
+            "base_url": null,
+            "api_key": null,
+            "models": [],
+            "cli": null
+        }))
+        .expect("load an older provider");
+        assert!(provider.enabled);
+    }
+
     #[tokio::test]
     async fn provider_state_round_trips_without_exposing_api_key() {
         let directory = tempfile::tempdir().expect("temporary directory");
@@ -251,6 +272,7 @@ mod tests {
             id: "provider-id".into(),
             kind: ProviderKind::Openai,
             name: "Local".into(),
+            enabled: true,
             base_url: Some("https://example.test/v1".into()),
             api_key: Some("private-key".into()),
             models: vec!["model-a".into()],

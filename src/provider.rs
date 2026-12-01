@@ -26,6 +26,7 @@ pub struct ProviderView {
     pub id: String,
     pub kind: ProviderKind,
     pub name: String,
+    pub enabled: bool,
     pub base_url: Option<String>,
     pub has_key: bool,
     pub models: Vec<String>,
@@ -39,6 +40,7 @@ impl ProviderView {
             id: provider.id.clone(),
             kind: provider.kind,
             name: provider.name.clone(),
+            enabled: provider.enabled,
             base_url: provider.base_url.clone(),
             has_key: provider.api_key.is_some(),
             models: provider.models.clone(),
@@ -167,6 +169,7 @@ pub fn cli_providers() -> Vec<(Provider, bool)> {
                     id: format!("cli:{}", preset.id),
                     kind: ProviderKind::Cli,
                     name: preset.name.into(),
+                    enabled: true,
                     base_url: None,
                     api_key: None,
                     models: vec!["default".into()],
@@ -549,8 +552,9 @@ struct AnthropicBlock {
 
 impl AnthropicContentAssembler {
     fn push(&mut self, data: &str) -> Result<()> {
-        let value: Value = serde_json::from_str(data)
-            .map_err(|_| Error::Upstream("Provider returned an invalid streaming response.".into()))?;
+        let value: Value = serde_json::from_str(data).map_err(|_| {
+            Error::Upstream("Provider returned an invalid streaming response.".into())
+        })?;
         let Some(index) = value.get("index").and_then(Value::as_u64) else {
             return Ok(());
         };
@@ -600,7 +604,9 @@ impl AnthropicContentAssembler {
                         block.arguments = source
                             .get("input")
                             .filter(|input| !input.is_null())
-                            .filter(|input| input.as_object().is_none_or(|object| !object.is_empty()))
+                            .filter(|input| {
+                                input.as_object().is_none_or(|object| !object.is_empty())
+                            })
                             .map_or_else(String::new, Value::to_string);
                     }
                     _ => {}
