@@ -18,7 +18,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 use tokio::{io::AsyncReadExt, process::Command};
 use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
@@ -39,6 +39,7 @@ const READ_FILE_MAX_BYTES: usize = 256 * 1024;
 const READ_FILE_TRUNCATION: &str = "\n[truncated]";
 type ApprovalKey = (String, String);
 type ApprovalMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sender<bool>>>>;
+type ClarificationMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sender<String>>>>;
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -46,6 +47,20 @@ pub(crate) struct AppState {
     client: reqwest::Client,
     running: Arc<Mutex<HashMap<String, CancellationToken>>>,
     approvals: ApprovalMap,
+    clarifications: ClarificationMap,
+}
+
+#[cfg(test)]
+impl AppState {
+    pub(crate) fn test(store: Store) -> Self {
+        Self {
+            store,
+            client: reqwest::Client::new(),
+            running: Arc::new(Mutex::new(HashMap::new())),
+            approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        }
+    }
 }
 
 struct RunningGuard {
@@ -79,6 +94,7 @@ pub fn router(store: Store, allowed_hosts: Vec<String>) -> Result<Router> {
         client,
         running: Arc::new(Mutex::new(HashMap::new())),
         approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
     };
     let allowed_hosts = allowed_hosts
         .into_iter()
@@ -756,14 +772,14 @@ async fn delete_thread(
 }
 
 #[derive(Deserialize)]
-struct PostMessage {
-    content: String,
-    route: Option<Vec<RouteEntry>>,
-    replace_from: Option<String>,
+pub(crate) struct PostMessage {
+    pub(crate) content: String,
+    pub(crate) route: Option<Vec<RouteEntry>>,
+    pub(crate) replace_from: Option<String>,
     #[serde(default)]
-    attachments: Vec<String>,
+    pub(crate) attachments: Vec<String>,
     #[serde(default)]
-    images: Vec<Image>,
+    pub(crate) images: Vec<Image>,
 }
 
 fn validate_images(images: &[Image]) -> Result<()> {
@@ -808,7 +824,37 @@ async fn post_message(
     PathParam(id): PathParam<String>,
     Json(input): Json<PostMessage>,
 ) -> std::result::Result<Response, ApiError> {
-    if input.content.trim().is_empty() && input.images.is_empty() {
+    let receiver = start_message(state, id, input).await?;
+    let stream = UnboundedReceiverStream::new(receiver)
+        .map(|event| Ok::<Bytes, Infallible>(Bytes::from(event)));
+    let mut response = Response::new(Body::from_stream(stream));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/event-stream"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
+    );
+    Ok(response)
+}
+
+pub(crate) async fn start_bridge_message(
+    state: &AppState,
+    id: &str,
+    input: PostMessage,
+) -> std::result::Result<UnboundedReceiver<String>, String> {
+    start_message(state.clone(), id.to_owned(), input)
+        .await
+        .map_err(|error| error.0.to_string())
+}
+
+async fn start_message(
+    state: AppState,
+    id: String,
+    input: PostMessage,
+) -> std::result::Result<UnboundedReceiver<String>, ApiError> {
+    if input.content.trim().is_empty() && input.images.is_empty() && input.attachments.is_empty() {
         return Err(Error::Invalid("Message content is required.".into()).into());
     }
     validate_images(&input.images)?;
@@ -889,18 +935,7 @@ async fn post_message(
         let _running_guard = running_guard;
         run_route(state, thread, route, task_sender, cancellation).await;
     });
-    let stream = UnboundedReceiverStream::new(receiver)
-        .map(|event| Ok::<Bytes, Infallible>(Bytes::from(event)));
-    let mut response = Response::new(Body::from_stream(stream));
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static("text/event-stream"),
-    );
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-cache"),
-    );
-    Ok(response)
+    Ok(receiver)
 }
 
 async fn stop_thread(
@@ -924,6 +959,52 @@ async fn stop_thread(
         }
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn interrupt_bridge_thread(state: &AppState, id: &str) {
+    let cancellation = lock_running(&state.running).get(id).cloned();
+    if let Some(cancellation) = cancellation {
+        cancellation.cancel();
+        let mut approvals = state.approvals.lock().await;
+        let keys: Vec<_> = approvals
+            .keys()
+            .filter(|(thread_id, _)| thread_id == id)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(sender) = approvals.remove(&key) {
+                let _ = sender.send(false);
+            }
+        }
+        let mut clarifications = state.clarifications.lock().await;
+        let keys: Vec<_> = clarifications
+            .keys()
+            .filter(|(thread_id, _)| thread_id == id)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(sender) = clarifications.remove(&key) {
+                let _ = sender.send(String::new());
+            }
+        }
+    }
+}
+
+pub(crate) async fn respond_bridge_approval(
+    state: &AppState,
+    thread_id: &str,
+    call_id: &str,
+    allow: bool,
+) -> std::result::Result<(), String> {
+    let sender = state
+        .approvals
+        .lock()
+        .await
+        .remove(&(thread_id.to_owned(), call_id.to_owned()))
+        .ok_or_else(|| "Approval not found.".to_owned())?;
+    sender
+        .send(allow)
+        .map_err(|_| "Approval not found.".to_owned())
 }
 
 #[derive(Deserialize)]
@@ -1265,6 +1346,16 @@ async fn compact_thread(
     state.store.save(&stored).await?;
     drop(running_guard);
     Ok(Json(updated))
+}
+
+pub(crate) async fn compact_bridge_thread(
+    state: &AppState,
+    id: &str,
+) -> std::result::Result<(), String> {
+    compact_thread(State(state.clone()), PathParam(id.to_owned()))
+        .await
+        .map(|_| ())
+        .map_err(|error| error.0.to_string())
 }
 
 #[derive(Deserialize)]
@@ -2852,6 +2943,7 @@ mod tests {
                 client: reqwest::Client::new(),
                 running,
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             });
         let response = app
             .oneshot(
@@ -2954,6 +3046,7 @@ mod tests {
                 client: reqwest::Client::new(),
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             });
         let response = app
             .oneshot(
@@ -3113,6 +3206,7 @@ mod tests {
                 client: reqwest::Client::new(),
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             },
             thread,
             vec![RouteEntry {
@@ -3241,6 +3335,7 @@ data: [DONE]
                 client: reqwest::Client::new(),
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::clone(&approvals),
+                clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             },
             thread,
             route,
@@ -3379,6 +3474,7 @@ data: [DONE]
                 client: reqwest::Client::new(),
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             },
             thread,
             vec![RouteEntry {
