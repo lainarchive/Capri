@@ -40,10 +40,11 @@ pub fn expand_env_vars(value: &str, lookup: impl Fn(&str) -> Option<String>) -> 
 
 #[cfg(windows)]
 pub(crate) fn child_search_path(additional_path: Option<&OsStr>) -> OsString {
-    let mut paths = windows_search_paths();
+    let mut paths = Vec::new();
     if let Some(additional_path) = additional_path {
         paths.extend(env::split_paths(additional_path));
     }
+    paths.extend(windows_search_paths());
     join_paths(unique_paths(paths))
 }
 
