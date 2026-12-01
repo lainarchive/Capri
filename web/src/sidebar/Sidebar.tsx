@@ -127,7 +127,7 @@ export function Sidebar() {
       <NeedsStrip asks={asks} />
       {panelPlugins.some((plugin) => plugin.enabled && plugin.panels.length > 0) && (
         <section className="side-sec plugin-panels" data-testid="sidebar-panels">
-          <div className="side-sh">Panels</div>
+          <div className="side-sh">{t("side.panels")}</div>
           {panelPlugins.filter((plugin) => plugin.enabled).flatMap((plugin) => plugin.panels.map((panel) => (
             <button
               className="plugin-panel-link"

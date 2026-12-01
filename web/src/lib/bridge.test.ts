@@ -129,9 +129,12 @@ describe("plugin bridge requests", () => {
       () => b.request("plugins.remove", { bot: "", id: "word-count" }),
       () => b.request("plugins.panel", { bot: "", id: "word-count", panel: "summary" }),
     ];
-    for (const send of requests) {
+    for (const [index, send] of requests.entries()) {
       const pending = send();
       const frame = JSON.parse(socket.sent.at(-1) ?? "{}") as { id: string };
+      if ([2, 4, 7, 8].includes(index)) {
+        expect(frame).toMatchObject({ id: expect.stringMatching(/^r\d+$/), plugin_id: "word-count" });
+      }
       socket.reply({ id: frame.id, ok: true, result: {} });
       await expect(pending).resolves.toEqual({});
     }

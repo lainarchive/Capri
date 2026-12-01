@@ -15,8 +15,8 @@ const subs = new Set<() => void>();
 let markKnown: () => void = () => {};
 let isKnown = false;
 const known = new Promise<void>((r) => (markKnown = () => ((isKnown = true), r())));
-// no shell to ask (browser dev, e2e without the gate stand-in, unit tests): local mode, as before rule 47
-if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window || "__OMHER_GATE__" in window)) markKnown();
+// Capri has no remote-server mode, so the mode is local from the start.
+markKnown();
 
 /** Settles once the mode is known: the gate's first `bridge_status` answer, or at once when there is no shell to ask.
  *  What would send a folder of this computer on its own (a restart's folder chats) waits for it. */

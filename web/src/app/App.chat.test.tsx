@@ -70,7 +70,7 @@ describe("App chat route", () => {
     mocks.state.ui.view = "plugins";
     const markup = renderToStaticMarkup(<App />);
     expect(markup).toContain('data-testid="plugins-page"');
-    expect(markup).toContain('id="plugin-folder"');
+    expect(markup).toContain("Add plugin");
     mocks.state.ui.view = "chat";
   });
 });

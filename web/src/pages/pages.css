@@ -10,6 +10,10 @@
 .pg-head {
   border-bottom: 1px solid var(--line-soft);
 }
+.plugin-manager > .pg-head .head-title {
+  font-size: 14px;
+  font-weight: 600;
+}
 .pg-sub {
   color: var(--quiet);
   font-size: 12px;
@@ -26,6 +30,9 @@
 }
 .pg-body.has-detail {
   grid-template-columns: minmax(0, 1fr) 320px;
+}
+.plugin-manager {
+  grid-template-rows: auto minmax(0, 1fr);
 }
 .pg-scroll {
   overflow-y: auto;
@@ -1056,9 +1063,13 @@
 
 .pl-local-content {
   padding: 18px 28px 32px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  min-height: 0;
 }
 .pl-local-list {
-  max-width: 1040px;
+  width: min(100%, 760px);
   margin: 0 auto;
 }
 .pl-local-row {

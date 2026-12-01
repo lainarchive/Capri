@@ -1034,8 +1034,8 @@ async fn dispatch(
 
 fn plugin_id_param(request: &Value) -> Result<String, BridgeError> {
     request
-        .get("id")
-        .or_else(|| request.get("plugin_id"))
+        .get("plugin_id")
+        .or_else(|| request.get("id"))
         .or_else(|| request.get("name"))
         .or_else(|| request.get("key"))
         .or_else(|| request.get("catalog_name"))
@@ -1885,6 +1885,16 @@ mod tests {
 
     use super::*;
     use crate::{provider::ProviderKind, store::Provider};
+
+    #[test]
+    fn plugin_id_is_separate_from_the_request_correlation_id() {
+        let request = json!({
+            "id": "request-17",
+            "plugin_id": "word-count",
+            "op": "plugins.toggle"
+        });
+        assert_eq!(plugin_id_param(&request).expect("plugin id"), "word-count");
+    }
 
     async fn mock_chat_state(
         directory: &Path,

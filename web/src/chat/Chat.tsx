@@ -58,6 +58,8 @@ export function Chat() {
           key={bot.name}
           bot={bot}
           commands={botCommands}
+          skills
+          plugins
           running={!!chat?.turn}
           asking={asking}
           offline={bot.status === "offline" || away}

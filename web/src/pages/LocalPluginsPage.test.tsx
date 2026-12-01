@@ -58,6 +58,23 @@ describe("Plugins page", () => {
     expect(store.pluginManagerRemove).toHaveBeenCalledWith("word-count");
   });
 
+  it("keeps the enabled state returned after an enable request", async () => {
+    const enabled = { ...plugin, enabled: true };
+    const store = {
+      pluginManagerList: vi.fn().mockResolvedValue([enabled]),
+      pluginManagerInspect: vi.fn().mockResolvedValue(plugin),
+      pluginManagerInstall: vi.fn().mockResolvedValue(plugin),
+      pluginManagerToggle: vi.fn().mockResolvedValue(undefined),
+      pluginManagerRemove: vi.fn().mockResolvedValue(undefined),
+      pluginManagerReload: vi.fn().mockResolvedValue([enabled]),
+    };
+    const actions = createPluginPageActions(store);
+
+    await expect(actions.toggle("word-count", true)).resolves.toEqual([enabled]);
+    expect(store.pluginManagerToggle).toHaveBeenCalledWith("word-count", true);
+    expect(store.pluginManagerReload).toHaveBeenCalledOnce();
+  });
+
   it("loads the installed row when the fake bridge replies to reload", async () => {
     const pluginManagerReload = vi.fn().mockResolvedValue([plugin]);
     const actions = createPluginPageActions({

@@ -473,7 +473,7 @@ export function Composer({
           </span>
       )}
       {skillsOn && (
-        <div className="cmp-mode" role="group" aria-label="Chat mode">
+        <div className="cmp-mode" role="group" aria-label={t("cmp.chatMode")}>
           {(["plan", "build", "creator"] as const).map((mode) => (
             <button
               key={mode}
@@ -482,7 +482,7 @@ export function Composer({
               disabled={offline || running}
               onClick={() => void store.setChatMode(bot.name, mode)}
             >
-              {mode === "creator" ? "Creator" : mode === "build" ? "Build" : "Plan"}
+              {mode === "creator" ? t("cmp.creator") : mode === "build" ? t("cmp.build") : t("cmp.plan")}
             </button>
           ))}
         </div>

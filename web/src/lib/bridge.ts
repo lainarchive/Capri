@@ -98,7 +98,12 @@ export class BridgeClient {
       }, REQUEST_TIMEOUT_MS);
       this.pending.set(id, { resolve: resolve as (v: never) => void, reject, timer });
       try {
-        ws.send(JSON.stringify({ ...(params ?? {}), id, op }));
+        const wireParams = { ...(params ?? {}) } as Record<string, unknown>;
+        if (op.startsWith("plugins.") && typeof wireParams.id === "string") {
+          wireParams.plugin_id = wireParams.id;
+          delete wireParams.id;
+        }
+        ws.send(JSON.stringify({ ...wireParams, id, op }));
       } catch {
         clearTimeout(timer);
         this.pending.delete(id);
