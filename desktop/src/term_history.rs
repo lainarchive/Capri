@@ -180,7 +180,7 @@ mod tests {
             assert!(valid_key(ok), "{ok}");
         }
         for bad in ["", "s", "s1234567890", "panel-", "panel-x", "x1", "../s1", "s1/..", "s1.txt", "panel-1/../../a", "S1", " s1", "panel-1 "] {
-            assert!(valid_key(bad) == false, "{bad}");
+            assert!(!valid_key(bad), "{bad}");
         }
     }
 

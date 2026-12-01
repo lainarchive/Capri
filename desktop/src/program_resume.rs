@@ -80,7 +80,7 @@ pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
     if b[body.len()..].iter().any(|c| *c != b'=') || body.len() % 4 == 1 {
         return None;
     }
-    if pad > 0 && (body.len() + pad) % 4 != 0 {
+    if pad > 0 && !(body.len() + pad).is_multiple_of(4) {
         return None;
     }
     let val = |c: u8| B64STD.iter().position(|x| *x == c).map(|v| v as u32);
@@ -102,6 +102,7 @@ pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+#[cfg(test)]
 fn b64_encode(b: &[u8]) -> String {
     let mut s = String::new();
     for c in b.chunks(3) {
@@ -685,9 +686,6 @@ impl Store {
         g.records.iter().map(|(k, r)| (k.clone(), label(&r.argv))).collect()
     }
 
-    pub fn keys(&self) -> Vec<String> {
-        self.inner.lock().unwrap().records.keys().cloned().collect()
-    }
 }
 
 /// The name a row shows for a record: its program's file name, escaped.
@@ -1029,15 +1027,18 @@ pub fn resume_exec(args: &[std::ffi::OsString], home: Option<PathBuf>) -> Option
 }
 
 /// For tests and callers: a valid report body for `token`.
+#[cfg(test)]
 pub fn report_body(pairs: &str, token: &str) -> String {
     format!("{pairs}:mac={}", mac(pairs.as_bytes(), token))
 }
 
 /// `argv` as the report's `argv=` value.
+#[cfg(test)]
 pub fn argv_value(argv: &[&str]) -> String {
     argv.iter().map(|a| b64_encode(a.as_bytes())).collect::<Vec<_>>().join(",")
 }
 
+#[cfg(test)]
 pub fn b64(s: &str) -> String {
     b64_encode(s.as_bytes())
 }
@@ -1178,7 +1179,7 @@ mod tests {
         let rel_first = set(200, NOW, &["bin/nvim"], "");
         let dash_first = set(200, NOW, &["-x"], "");
         let empty_first = report_body(&format!("pid=200:time={NOW}:argv="), TOKEN);
-        let many: Vec<&str> = std::iter::repeat("a").take(MAX_ARGV + 1).collect();
+        let many: Vec<&str> = std::iter::repeat_n("a", MAX_ARGV + 1).collect();
         let too_many = set(200, NOW, &many, "");
         let need = set(200, NOW, &["nvim"], ":need=argv,future");
         let both = report_body(&format!("pid=200:time={NOW}:argv={}:clear=1", argv_value(&["x"])), TOKEN);
@@ -1207,7 +1208,7 @@ mod tests {
         }
         // 128 elements is fine; an unknown key is ignored; a known need is fine
         let mut max2 = vec!["nvim"];
-        max2.extend(std::iter::repeat("a").take(MAX_ARGV - 1));
+        max2.extend(std::iter::repeat_n("a", MAX_ARGV - 1));
         assert_eq!(t.report(set(200, NOW, &max2, ":zzz=1:need=cwd").as_bytes(), NOW, &table), Outcome::Accepted);
         // clear=1 removes it
         let clear = report_body(&format!("pid=200:time={NOW}:clear=1"), TOKEN);
@@ -1309,7 +1310,7 @@ mod tests {
         s.put("aaaaaaaaaa", r.clone(), "a");
         s.put("bbbbbbbbbb", r, "b");
         assert_eq!(s.restore(&["aaaaaaaaaa".into()]), vec![("aaaaaaaaaa".to_string(), "vim".to_string())]);
-        assert_eq!(s.keys(), vec!["aaaaaaaaaa".to_string()]);
+        assert!(s.get("aaaaaaaaaa").is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

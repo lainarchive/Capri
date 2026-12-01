@@ -73,6 +73,7 @@ pub const INPUT_MAX: u64 = 8 * 1024 * 1024;
 /// timeout is 1 s).
 pub const INPUT_WAIT: Duration = Duration::from_millis(500);
 /// How long the relay waits for the folder's lock before it drops its event.
+#[cfg(unix)]
 pub const LOCK_WAIT: Duration = Duration::from_millis(300);
 /// The events a record may hold.
 pub const EVENTS: [&str; 4] = ["prompt", "stop", "permission", "question"];
@@ -205,13 +206,17 @@ fn make_dir(home: &Path) -> Option<PathBuf> {
 
 /// One folder, not its parents, 0700 on unix.
 fn new_dir(p: &Path) -> Option<()> {
-    let mut b = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
+        let mut b = std::fs::DirBuilder::new();
         b.mode(0o700);
+        b.create(p).ok()
     }
-    b.create(p).ok()
+    #[cfg(not(unix))]
+    {
+        std::fs::DirBuilder::new().create(p).ok()
+    }
 }
 
 /// The folder's lock (`.lock`, 0600, taken with `flock`), held until dropped; `None` when it is not free within
@@ -638,7 +643,7 @@ mod tests {
         use std::os::unix::io::AsRawFd;
         let home = tmp("lock");
         apply(&home, &Step::Keep(SID.into(), Hook { event: "prompt".into(), at: 1.0, tool: None })).unwrap();
-        let held = File::options().read(true).write(true).create(true).open(dir(&home).join(".lock")).unwrap();
+        let held = File::options().read(true).write(true).create(true).truncate(false).open(dir(&home).join(".lock")).unwrap();
         // SAFETY: flock on a descriptor this test holds open
         assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
         let t0 = std::time::Instant::now();

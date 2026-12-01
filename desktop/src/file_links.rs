@@ -104,6 +104,7 @@ pub fn desktop_opener(linux: bool, desktop: Option<&str>) -> bool {
 }
 
 /// The folder a file is in, as [`trusted`] reads it.
+#[cfg(any(unix, test))]
 #[derive(Debug, Clone, Copy)]
 pub struct Folder {
     pub uid: u32,
@@ -115,6 +116,7 @@ pub struct Folder {
 /// the folder belong to `me` or root; nobody else may write the folder: never others (sticky or not), and its group
 /// only when that group is `my_gid` and `private` says it is `me`'s own ([`own_group`]: Ubuntu's and Fedora's group per
 /// user, whose folders are 0775). `private` is asked only then. The folders above are not looked at.
+#[cfg(any(unix, test))]
 pub fn trusted(owner: u32, folder: Folder, me: u32, my_gid: u32, private: impl FnOnce() -> bool) -> bool {
     let ours = |uid: u32| uid == me || uid == 0;
     if !ours(owner) || !ours(folder.uid) || folder.mode & 0o002 != 0 {
@@ -127,6 +129,7 @@ pub fn trusted(owner: u32, folder: Folder, me: u32, my_gid: u32, private: impl F
 /// Fedora name each user's private group, and listing no member but `me`. The member list holds only supplementary
 /// members, never the accounts whose primary group it is, so a shared primary group (openSUSE's `users`, one group for
 /// a whole site) also lists no one: its name is what tells it apart.
+#[cfg(any(unix, test))]
 pub fn own_group(group: &str, members: &[String], me: &str) -> bool {
     !me.is_empty() && group == me && members.iter().all(|m| m == me)
 }

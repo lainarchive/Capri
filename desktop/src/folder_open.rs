@@ -110,6 +110,7 @@ pub fn reveal(cwd: &str) -> Result<(), String> {
 }
 
 /// The small amber dot omher lays over its Windows taskbar button while asks wait (Windows has no badge count).
+#[cfg(windows)]
 pub fn overlay_dot() -> (Vec<u8>, u32) {
     const N: u32 = 16;
     let mut rgba = Vec::with_capacity((N * N * 4) as usize);
@@ -164,6 +165,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn the_overlay_dot_is_a_round_16px_picture() {
         let (rgba, n) = overlay_dot();
         assert_eq!((n, rgba.len()), (16, 16 * 16 * 4));

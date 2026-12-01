@@ -196,7 +196,7 @@ fn settled(p: &Probe, quiet: Duration, limit: Duration) -> bool {
     while Instant::now() < end {
         let last = *p.last.lock().unwrap();
         let all = p.drawn.load(Ordering::SeqCst) == p.sunk.load(Ordering::SeqCst);
-        if p.exit.load(Ordering::SeqCst) && all && last.map_or(true, |t| t.elapsed() >= quiet) {
+        if p.exit.load(Ordering::SeqCst) && all && last.is_none_or(|t| t.elapsed() >= quiet) {
             return true;
         }
         thread::sleep(Duration::from_millis(20));

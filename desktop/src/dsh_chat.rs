@@ -656,7 +656,7 @@ mod tests {
     fn pictures_are_named_in_the_message() {
         assert_eq!(with_pictures("look", &[]), "look");
         let p = Picture::from("/h/.omher/sessions/s1/shot.png".to_string());
-        assert_eq!(with_pictures("look", &[p.clone()]), "look\n\nAttached file (a copy omher saved; open it with your tools):\n- /h/.omher/sessions/s1/shot.png");
+        assert_eq!(with_pictures("look", std::slice::from_ref(&p)), "look\n\nAttached file (a copy omher saved; open it with your tools):\n- /h/.omher/sessions/s1/shot.png");
         assert!(with_pictures("", &[p.clone(), p]).starts_with("Attached files (copies omher saved; open them with your tools):\n- "));
     }
 

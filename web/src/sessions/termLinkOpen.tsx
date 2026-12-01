@@ -45,12 +45,8 @@ export function startTermLinks(): void {
     };
     return;
   }
-  void Promise.all([import("@tauri-apps/api/event"), import("@tauri-apps/api/core")])
-    .then(async ([{ listen }, { invoke }]) => {
-      await listen<string>("term-link", (e) => void openTermLinkId(String(e.payload)));
-      const waiting = await invoke<string[]>("term_link_take");
-      for (const id of waiting) openTermLinkId(id);
-    })
+  void import("@tauri-apps/api/event")
+    .then(({ listen }) => listen<string>("term-link", (e) => void openTermLinkId(String(e.payload))))
     .catch(() => undefined);
 }
 

@@ -210,6 +210,7 @@ pub fn bundle_of(path: &str) -> Option<String> {
 }
 
 /// A bundle path's app name (`/Applications/Foo Bar.app` -> `Foo Bar`).
+#[cfg(target_os = "macos")]
 fn bundle_name(bundle: &str) -> String {
     bundle.rsplit('/').next().unwrap_or(bundle).trim_end_matches(".app").to_string()
 }
@@ -471,7 +472,7 @@ mod tests {
     #[test]
     fn cpu_a_new_third_hog_warns_once_more() {
         let mut tr = Tracker::new((85.0, 12));
-        let both = |i: u64| if i % 2 == 0 { vec![u("a", 99.0), u("b", 91.0)] } else { vec![u("a", 90.0), u("b", 98.0)] };
+        let both = |i: u64| if i.is_multiple_of(2) { vec![u("a", 99.0), u("b", 91.0)] } else { vec![u("a", 90.0), u("b", 98.0)] };
         assert_eq!(run(&mut tr, 0, 20, both).len(), 1);
         let warns = run(&mut tr, 100, 40, |i| {
             let mut v = both(i);
@@ -553,6 +554,7 @@ mod tests {
     fn cpu_bundles_and_stat_lines_read_right() {
         assert_eq!(bundle_of("/Applications/Google Chrome.app/Contents/Frameworks/X.framework/Helpers/Helper (GPU).app/Contents/MacOS/h").as_deref(), Some("/Applications/Google Chrome.app"));
         assert_eq!(bundle_of("/usr/bin/yes"), None);
+        #[cfg(target_os = "macos")]
         assert_eq!(bundle_name("/Applications/Google Chrome.app"), "Google Chrome");
         let line = "4242 (my (odd) prog) R 17 4242 4242 0 -1 4194304 100 0 0 0 250 50 0 0 20 0 1 0 98765 1000 10 0";
         let pr = parse_stat(4242, line, 100).unwrap();

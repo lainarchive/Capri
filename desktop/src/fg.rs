@@ -1,7 +1,7 @@
 //! Which agent CLI runs in the foreground of a terminal session, so the session's row can show that CLI's mark.
 //!
 //! The classification is pure ([`agent_for_exe`], [`agent_for_process`]) and reads the agent tables that decide
-//! what omher starts (`sessions::AGENTS`, `sessions::LAYOUTS`, `acp_agents::ACP_LIST`) plus the few CLIs people run
+//! what Relay starts (`sessions::AGENTS`, `sessions::LAYOUTS`, `acp_agents::ACP_LIST`) plus the few CLIs people run
 //! themselves ([`OTHER_PROGRAMS`], [`OTHER_PACKAGES`]). [`Probe`] reads one process (unix: the terminal's foreground
 //! process group leader; Windows: the session program's process tree, `outermost_agent`) with no shelling out; the
 //! per-session poller is `Sessions::watch_foreground`. A shell, an unknown program, or a name that other programs share
@@ -12,9 +12,8 @@ use std::path::Path;
 use crate::acp_agents::ACP_LIST;
 use crate::sessions::{holds, parts_of, AGENTS, LAYOUTS};
 
-/// CLIs omher does not start itself but a person runs in a terminal: program name -> mark id (the ids of
-/// src/ui/AgentIcon.tsx; `hermes` is Hermes Agent itself).
-const OTHER_PROGRAMS: [(&str, &str); 5] = [("hermes", "hermes"), ("cursor-agent", "cursor"), ("amp", "amp"), ("goose", "goose"), ("aider", "aider")];
+/// CLIs Relay does not start itself but a person runs in a terminal: program name -> mark id.
+const OTHER_PROGRAMS: [(&str, &str); 4] = [("cursor-agent", "cursor"), ("amp", "amp"), ("goose", "goose"), ("aider", "aider")];
 
 /// npm / bun packages of agents without a [`LAYOUTS`] row: `node_modules/<package>` in a program's real path.
 const OTHER_PACKAGES: [(&str, &str); 8] = [
@@ -36,7 +35,8 @@ const SHARED_NAMES: [&str; 3] = ["grok", "pi", "dsh"];
 const DSH_APP: &str = "DeepSeek Harness.app";
 
 /// Programs that run a script named by an argument: the agent is then the script's (`node …/claude-code/cli.js`,
-/// `python …/bin/omh`, `sh …/claude`). With no script argument (an interactive shell, a bare `node`) it is no agent.
+/// `sh …/claude`). With no script argument (an interactive shell, a bare `node`) it is no agent.
+#[cfg(any(unix, test))]
 fn is_interpreter(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     matches!(n.as_str(), "node" | "nodejs" | "bun" | "deno" | "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
@@ -103,6 +103,7 @@ fn agy_replaced(name: &str) -> Option<&'static str> {
 
 /// The script argument of an interpreter's command line `argv` (`argv[0]` is the program itself): the first argument
 /// that is not an option (`deno run` skipped). `None` when `exe` is not an interpreter or runs no script.
+#[cfg(any(unix, test))]
 pub fn script_of<'a>(exe: &str, argv: &[&'a str]) -> Option<&'a str> {
     let name = stem(file_name(exe));
     if !is_interpreter(name) {
@@ -119,6 +120,7 @@ pub fn script_of<'a>(exe: &str, argv: &[&'a str]) -> Option<&'a str> {
 
 /// The agent a process is: its program `exe` (its real path), else the script an interpreter runs, by the script's
 /// real path (`real`, links followed: an npm bin link leads into the package) and then by its own path.
+#[cfg(any(unix, test))]
 pub fn agent_for_process<R: Fn(&str) -> Option<String>>(exe: &str, argv: &[&str], real: R) -> Option<&'static str> {
     if let Some(a) = agent_for_exe(exe) {
         return Some(a);
@@ -127,6 +129,7 @@ pub fn agent_for_process<R: Fn(&str) -> Option<String>>(exe: &str, argv: &[&str]
     real(script).and_then(|r| agent_for_exe(&r)).or_else(|| agent_for_exe(script))
 }
 
+#[cfg(unix)]
 fn real_path(p: &str) -> Option<String> {
     std::fs::canonicalize(p).ok().map(|r| r.to_string_lossy().into_owned())
 }
@@ -134,6 +137,7 @@ fn real_path(p: &str) -> Option<String> {
 /// Shells by program name: a process that runs one of these is a shell, from whatever folder (`exec zsh` after a
 /// Homebrew install, `exec bash`). Each gives a command it runs its own foreground process group (job control), which
 /// is how its prompt is told from what it runs; elvish has none, so it counts only as the program a session started.
+#[cfg(any(unix, test))]
 pub const SHELL_NAMES: [&str; 10] = ["sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "nu", "xonsh"];
 
 /// PowerShell by program name. On macOS and Linux it has no job control: a native program it runs (`vim`, `ssh`,
@@ -155,6 +159,7 @@ pub struct ShellProgram {
 /// of either case with a lower-case `c` in it (`-lc`, `-ic`, `-Cc`; bash's `-C` alone is noclobber), a long option
 /// that starts with `--command` (`--command`, fish's `--command=…`, nu's `--commands`), or PowerShell's `-Command`,
 /// `-EncodedCommand` and `-File`.
+#[cfg(any(unix, test))]
 fn runs_a_command(arg: &str) -> bool {
     if let Some(long) = arg.strip_prefix("--") {
         return long.starts_with("command");
@@ -165,6 +170,7 @@ fn runs_a_command(arg: &str) -> bool {
 }
 
 /// Whether `name` (a program's file name, or a login shell's `argv[0]` with its leading `-`) names a shell.
+#[cfg(any(unix, test))]
 pub fn shell_by_name(name: &str) -> bool {
     let n = stem(name.strip_prefix('-').unwrap_or(name));
     SHELL_NAMES.iter().any(|s| s.eq_ignore_ascii_case(n))
@@ -179,6 +185,7 @@ pub fn shell_by_name(name: &str) -> bool {
 /// one) that is no option is taken for a script, whichever shell it is (`fish x.fish`, `tcsh x.csh`, `nu x.nu`), so an
 /// option's value (`zsh -o vi`) reads as one too and fails closed. PowerShell ([`NO_JOB_CONTROL`]) never is, whether
 /// the session started it or it took a shell's place.
+#[cfg(any(unix, test))]
 pub fn is_shell_process<R: Fn(&str) -> Option<String>>(exe: &str, argv: &[&str], shell: &ShellProgram, real: R) -> bool {
     if argv.iter().skip(1).any(|a| runs_a_command(a)) {
         return false;
@@ -889,6 +896,7 @@ pub fn exe_name(pid: u32) -> Option<String> {
 // ---------------------------------------------------------------------------------------------
 
 /// Largest `sessions/<pid>.json` read: Claude Code's own record is a few hundred bytes.
+#[cfg(any(unix, test))]
 const CLAUDE_RECORD_MAX: u64 = 64 * 1024;
 
 /// The Claude Code conversation the Claude Code in the foreground of a terminal runs (a Shell row where the person
@@ -933,6 +941,7 @@ pub fn claude_conversation(_fg: u32, _home: &Path) -> Option<String> {
 /// live process's start, seconds since the epoch, when known), and whose `sessionId` is a UUID. A record a crashed
 /// Claude Code left for a pid now reused, a missing, unreadable or malformed file, another pid, or any other id gives
 /// `None`; nothing else of the file is kept.
+#[cfg(any(unix, test))]
 pub fn claude_session_id(home: &Path, pid: u32, started: Option<i64>) -> Option<String> {
     use std::io::Read;
     let f = open_record(&home.join("sessions").join(format!("{pid}.json")))?;
@@ -1003,6 +1012,7 @@ pub fn agy_conversation(_fg: u32, _home: &Path) -> Option<String> {
 /// <uuid>.db` itself, a plain file (not a link) directly in that folder once both are resolved
 /// ([`crate::past_chats::inside`]); its `-wal` and `-shm` companions, any other folder or name, and another home give
 /// `None`. Nothing is opened.
+#[cfg(any(unix, test))]
 pub fn agy_conversation_id(home: &Path, path: &Path) -> Option<String> {
     let root = home.join(".gemini").join("antigravity-cli").join("conversations");
     let real = crate::past_chats::inside(&root, path)?;
@@ -1015,6 +1025,7 @@ pub fn agy_conversation_id(home: &Path, path: &Path) -> Option<String> {
 
 /// Open `path` for reading, never through a link: `O_NOFOLLOW` (and `O_NONBLOCK`, so a FIFO in its place is not
 /// waited on) on unix; elsewhere a link is refused by a look first.
+#[cfg(any(unix, test))]
 fn open_record(path: &Path) -> Option<std::fs::File> {
     #[cfg(unix)]
     {
@@ -1031,6 +1042,7 @@ fn open_record(path: &Path) -> Option<std::fs::File> {
 }
 
 /// `Tue Nov 24 08:40:43 2026` (`ps -o lstart`, read as UTC) as seconds since the epoch; `None` for any other form.
+#[cfg(any(unix, test))]
 fn lstart_secs(s: &str) -> Option<i64> {
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let w: Vec<&str> = s.split_whitespace().collect();
@@ -1189,8 +1201,8 @@ mod tests {
             ("gemini", Some("gemini")),
             ("/Users/me/.grok/bin/grok-1.0.4", Some("grok")),
             ("/Users/me/.grok/downloads/grok", Some("grok")),
-            ("/Users/me/.local/bin/omh", Some("omh")),
-            ("/Users/me/.hermes/hermes-agent/venv/bin/hermes", Some("hermes")),
+            ("/Users/me/.local/bin/omh", None),
+            ("/Users/me/.hermes/hermes-agent/venv/bin/hermes", None),
             ("/Users/me/.pi/agent/bin/pi", Some("pi")),
             ("/opt/homebrew/Cellar/omp/1.2.0/bin/omp", Some("omp")),
             ("/Users/me/.local/bin/omp", Some("omp")),
@@ -1259,7 +1271,7 @@ mod tests {
         assert_eq!(agent_for_process("/usr/bin/node", &["node", "--no-warnings", "/usr/local/bin/codex"], none), Some("codex"));
         assert_eq!(agent_for_process("/opt/homebrew/bin/bun", &["bun", "/x/node_modules/@google/gemini-cli/dist/index.js"], none), Some("gemini"));
         assert_eq!(agent_for_process("/opt/homebrew/bin/deno", &["deno", "run", "-A", "/x/node_modules/@openai/codex/bin/codex.js"], none), Some("codex"));
-        assert_eq!(agent_for_process("/x/venv/bin/python3.12", &["python3", "/Users/me/.local/bin/omh", "chat"], none), Some("omh"));
+        assert_eq!(agent_for_process("/x/venv/bin/python3.12", &["python3", "/Users/me/.local/bin/omh", "chat"], none), None);
         assert_eq!(agent_for_process("/usr/bin/python3", &["python3", "-m", "aider"], none), Some("aider"));
         assert_eq!(agent_for_process("/bin/bash", &["sh", "/tmp/t/claude"], none), Some("claude"));
         // an npm bin link: the link's name is shared, its real path is the package's
@@ -1468,51 +1480,7 @@ mod tests {
     }
 
     const CMD: &str = "C:\\Windows\\System32\\cmd.exe";
-    const PY: &str = "C:\\Users\\me\\AppData\\Local\\omh\\venv\\Scripts\\python.exe";
-    const OMH: &str = "C:\\Users\\me\\AppData\\Local\\omh\\venv\\Scripts\\omh.exe";
-    const HERMES: &str = "C:\\Users\\me\\AppData\\Local\\hermes\\hermes-agent\\venv\\Scripts\\hermes.exe";
     const NODE: &str = "C:\\Program Files\\nodejs\\node.exe";
-
-    /// #3130: the tree under a Windows terminal running `omh` (a Toolhelp32 snapshot): omh.exe starts hermes.exe,
-    /// which is newer, yet the terminal runs omh, as the unix foreground process group leader says.
-    #[test]
-    fn windows_a_cli_owns_the_cli_it_runs() {
-        let tree = [
-            (1, 0, "C:\\Users\\me\\AppData\\Local\\omher\\omher.exe", 1),
-            (2, 1, CMD, 2),
-            (3, 2, OMH, 3),
-            (4, 3, PY, 4),
-            (5, 4, PY, 5),
-            (6, 5, HERMES, 6),
-            (7, 6, PY, 7),
-            (8, 7, NODE, 8),
-            (9, 8, PY, 9),
-            (10, 9, PY, 10),
-            (11, 10, PY, 11),
-            // another terminal's newer Hermes is not under this one
-            (12, 1, HERMES, 12),
-        ];
-        assert_eq!(agent_for_exe(OMH), Some("omh"));
-        assert_eq!(agent_for_exe(HERMES), Some("hermes"));
-        assert_eq!(pick(2, &tree), Some("omh"));
-        // the session's program is omh itself
-        assert_eq!(pick(3, &tree), Some("omh"));
-        // what omh runs is not looked at: images read are cmd's and omh's only
-        let reads = std::cell::Cell::new(0);
-        let all: Vec<(u32, u32)> = tree.iter().map(|(p, parent, _, _)| (*p, *parent)).collect();
-        let got = outermost_agent(2, &all, |pid| {
-            reads.set(reads.get() + 1);
-            tree.iter().find(|(p, ..)| *p == pid).map(|(_, _, exe, t)| (exe.to_string(), *t))
-        });
-        assert_eq!((got, reads.get()), (Some("omh"), 2));
-    }
-
-    #[test]
-    fn windows_hermes_on_its_own_is_hermes() {
-        let tree = [(2, 1, CMD, 2), (6, 2, HERMES, 6), (7, 6, PY, 7), (8, 7, NODE, 8), (9, 8, PY, 9)];
-        assert_eq!(pick(2, &tree), Some("hermes"));
-        assert_eq!(pick(6, &tree), Some("hermes"));
-    }
 
     #[test]
     fn windows_the_outermost_cli_below_programs_that_are_none() {
@@ -1523,7 +1491,7 @@ mod tests {
         // a process whose image cannot be read (another user's, elevated) is searched through
         assert_eq!(pick(2, &[(2, 1, CMD, 2), (3, 2, "", 3), (4, 3, claude, 4)]), Some("claude"));
         // two CLIs the shell started side by side: the newer; a CLI one of them runs does not count
-        let side = [(2, 1, CMD, 2), (3, 2, claude, 3), (4, 2, codex, 5), (5, 4, HERMES, 9)];
+        let side = [(2, 1, CMD, 2), (3, 2, claude, 3), (4, 2, codex, 5), (5, 4, "C:\\Windows\\System32\\notepad.exe", 9)];
         assert_eq!(pick(2, &side), Some("codex"));
         // a shell at its prompt, a pid with no process
         assert_eq!(pick(2, &[(2, 1, CMD, 2), (3, 2, NODE, 3)]), None);
@@ -1534,11 +1502,8 @@ mod tests {
     #[test]
     fn windows_a_reused_parent_pid_adopts_nothing() {
         let claude = "C:\\Users\\me\\.local\\bin\\claude.exe";
-        // omher's launcher ended and this terminal's cmd.exe got its pid: omher.exe and every other session (older
-        // than cmd) are not under it
+        // A process older than the cmd.exe now holding its parent's pid is not under it.
         assert_eq!(pick(2, &[(2, 1, CMD, 5), (3, 2, claude, 1)]), None);
-        let reused = [(2, 1, CMD, 5), (3, 2, "C:\\Users\\me\\AppData\\Local\\omher\\omher.exe", 1), (4, 3, claude, 2), (6, 2, NODE, 6), (7, 6, HERMES, 7)];
-        assert_eq!(pick(2, &reused), Some("hermes"));
         // across an unreadable image the nearest readable ancestor's time stands
         assert_eq!(pick(2, &[(2, 1, CMD, 5), (3, 2, "", 6), (4, 3, claude, 1)]), None);
         // started in the same tick as its parent: still its child

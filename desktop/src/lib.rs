@@ -47,7 +47,6 @@ mod window_state;
 use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -59,8 +58,6 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use uuid::Uuid;
 
 struct Shell {
-    resource_dir: Option<PathBuf>,
-    installing: Arc<AtomicBool>,
     logins: Arc<accounts::Logins>,
     sessions: Arc<Sessions>,
     chats: Arc<ChatSessions>,
@@ -170,10 +167,6 @@ pub(crate) fn web_link(url: &str) -> bool {
     !host.is_empty() && !host.contains('@') && !host.contains('\\')
 }
 
-/// The commands that resolve or run this computer's `hermes`, `omh` or Hermes' Python, each refused in remote-only mode
-/// by [`refuse_local_hermes_in_remote`] before anything else (`session_start` for an oh-my-hermes agent only).
-const LOCAL_HERMES_COMMANDS: [&str; 5] = ["install_engine", "open_hermes_auth", "open_hermes_sign_in", "open_hermes_gateway_setup", "session_start"];
-
 pub(crate) fn user_home() -> Result<PathBuf, String> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .filter(|v| !v.is_empty())
@@ -231,7 +224,7 @@ async fn account_login_cancel(shell: State<'_, Shell>, login: u32) -> Result<(),
     Ok(())
 }
 
-/// The allow-listed agent programs (claude, codex, omo, dsh, omh, pi, omp, grok), how each opens and where each
+/// The allow-listed agent programs (Claude Code, Codex, OpenCode, DSH, pi, omp, and grok), how each opens and where each
 /// was found, if anywhere.
 /// One row of the agent look-up: an allow-listed agent, or one the person added on Settings › Agents.
 #[derive(serde::Serialize)]
@@ -241,12 +234,10 @@ enum AnyAgent {
     Custom(custom_agents::CustomInfo),
 }
 
-/// In remote-only mode Hermes is not looked for here: the oh-my-hermes row reads as not on this computer.
 #[tauri::command]
 async fn sessions_agents() -> Result<Vec<AnyAgent>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let mut agents = sessions::agents_on_this_machine(false);
-        agents.retain(|agent| agent.id != "omh");
+        let agents = sessions::agents_on_this_machine();
         let mut all: Vec<AnyAgent> = agents.into_iter().map(AnyAgent::Listed).collect();
         // then the person's own agents, each checked as the file is read now (a broken entry is not listed here)
         all.extend(custom_agents::list_here().agents.into_iter().map(AnyAgent::Custom));
@@ -329,9 +320,6 @@ async fn session_start(
     on_data: Channel<InvokeResponseBody>,
     on_exit: Channel<Option<u32>>,
 ) -> Result<u32, String> {
-    if agent == "omh" {
-        return Err("This agent is not supported".to_string());
-    }
     let sessions = shell.sessions.clone();
     tauri::async_runtime::spawn_blocking(move || {
         // The account Settings › Accounts picked for new sessions of this agent's CLI (or, for a session started
@@ -396,14 +384,6 @@ async fn shell_start(
     })
     .await
     .map_err(|e| e.to_string())?
-}
-
-/// A row's moved conversation (rule 70): its Claude Code id and the folder it runs in there, both checked again by
-/// conv_move.rs before they are put into the remote command.
-#[derive(serde::Deserialize)]
-struct MovedConv {
-    conv: String,
-    cwd: String,
 }
 
 /// The shells a TERMINALS Shell row may run (`sessions::shells_available`: fixed candidates whose files exist, the
@@ -1282,8 +1262,6 @@ pub fn run() {
             if let Some(w) = app.get_webview_window("main") {
                 voice::enable_media_stream(&w);
             }
-            let resource_dir = app.path().resource_dir().ok();
-            let home = user_home().unwrap_or_default();
             app.manage(Arc::new(tasks::Tasks::default()));
             app.manage(Arc::new(gh_me::Me::default()));
             // free space on the home folder's volume, read once a minute (disk.rs)
@@ -1300,16 +1278,12 @@ pub fn run() {
                 eprintln!("Relay: no tray icon: {e}");
             }
             // omher://terminal/<id> links: the one omher was opened with, and each one after
-            app.manage(term_link::TermLinks::default());
+            app.manage(term_link::TermLinks);
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
                 // Windows and Linux: an installed build registers the scheme itself; a portable run (AppImage) does it here
                 #[cfg(any(target_os = "windows", target_os = "linux"))]
                 let _ = app.deep_link().register_all();
-                if let Ok(Some(urls)) = app.deep_link().get_current() {
-                    let urls: Vec<String> = urls.iter().map(|u| u.to_string()).collect();
-                    term_link::arrived(app.handle(), &urls);
-                }
                 let handle = app.handle().clone();
                 app.deep_link().on_open_url(move |event| {
                     let urls: Vec<String> = event.urls().iter().map(|u| u.to_string()).collect();
@@ -1317,8 +1291,6 @@ pub fn run() {
                 });
             }
             app.manage(Shell {
-                resource_dir,
-                installing: Arc::new(AtomicBool::new(false)),
                 logins: accounts::Logins::new(),
                 sessions: Sessions::new(),
                 chats: ChatSessions::new(),

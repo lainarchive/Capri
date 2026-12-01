@@ -1505,19 +1505,16 @@ fn decide_on(rules: &[(String, String, String)], tool: &str, input: &str, fold: 
     /// An agent that is in one listing only refuses, and so does an agent in another place.
     #[test]
     fn an_agent_that_appears_or_disappears_refuses() {
-        for (primary, ask, kept, own) in [
-            ("build", opencode_ask as fn(&str) -> Option<String>, opencode_kept as fn(&str, &str, &str) -> bool, vec![rule("*", "*", "deny"), rule("bash *", "*", "deny"), rule("edit *", "*", "deny")]),
-        ] {
-            let head = format!("{primary} (primary)");
-            let body = [rule("*", "*", "deny")];
-            let first = listing(&[(&head, &body), ("mine (subagent)", &body)]);
-            let rules = ask(&first).unwrap();
-            assert!(kept(&first, &rules, &listing(&[(&head, &own), ("mine (subagent)", &own)])), "{primary}");
-            assert!(!kept(&first, &rules, &listing(&[(&head, &own)])), "{primary}: mine is gone");
-            assert!(!kept(&first, &rules, &listing(&[(&head, &own), ("mine (subagent)", &own), ("other (subagent)", &own)])), "{primary}: other appeared");
-            assert!(!kept(&first, &rules, &listing(&[(&head, &own), ("other (subagent)", &own)])), "{primary}: another name");
-            assert!(!kept(&first, &rules, &listing(&[("mine (subagent)", &own), (&head, &own)])), "{primary}: another order");
-        }
+        let (primary, ask, kept, own) = ("build", opencode_ask as fn(&str) -> Option<String>, opencode_kept as fn(&str, &str, &str) -> bool, vec![rule("*", "*", "deny"), rule("bash *", "*", "deny"), rule("edit *", "*", "deny")]);
+        let head = format!("{primary} (primary)");
+        let body = [rule("*", "*", "deny")];
+        let first = listing(&[(&head, &body), ("mine (subagent)", &body)]);
+        let rules = ask(&first).unwrap();
+        assert!(kept(&first, &rules, &listing(&[(&head, &own), ("mine (subagent)", &own)])), "{primary}");
+        assert!(!kept(&first, &rules, &listing(&[(&head, &own)])), "{primary}: mine is gone");
+        assert!(!kept(&first, &rules, &listing(&[(&head, &own), ("mine (subagent)", &own), ("other (subagent)", &own)])), "{primary}: other appeared");
+        assert!(!kept(&first, &rules, &listing(&[(&head, &own), ("other (subagent)", &own)])), "{primary}: another name");
+        assert!(!kept(&first, &rules, &listing(&[("mine (subagent)", &own), (&head, &own)])), "{primary}: another order");
     }
 
     /// A mode this does not know refuses at the first listing; an agent the person made themselves, with a mode the

@@ -116,7 +116,7 @@ pub fn claude_slug(cwd: &str) -> String {
         if c.is_ascii_alphanumeric() {
             out.push(c);
         } else {
-            out.extend(std::iter::repeat('-').take(c.len_utf16()));
+            out.extend(std::iter::repeat_n('-', c.len_utf16()));
         }
     }
     out
@@ -655,6 +655,7 @@ pub fn codex_list(root: &Path, cwds: Option<&[String]>) -> Vec<PastChat> {
 /// home, [`cli_home`]) once both are resolved, at `sessions/YYYY/MM/DD/rollout-*-<uuid>.jsonl` there. A TERMINALS
 /// Codex session asks with the paths its Codex process holds open (`fg::codex_conversation`, rule 11); only the id
 /// comes back, and the file is not opened.
+#[cfg(any(unix, test))]
 pub fn rollout_id(root: &Path, path: &Path) -> Option<String> {
     let real = inside(root, path)?;
     let rel = real.strip_prefix(root.canonicalize().ok()?).ok()?;
@@ -1387,7 +1388,7 @@ mod tests {
         // the name Claude Code gives it: the slug's first 200 characters and a hash
         let short = format!("{}-1a2b3c", &slug[..SLUG_MAX]);
         write(&root.join("projects").join(&short).join(format!("{C1}.jsonl")), &claude_file(&cwd, C1));
-        let rows = list(&root, "claude", &[cwd.clone()], false).unwrap();
+        let rows = list(&root, "claude", std::slice::from_ref(&cwd), false).unwrap();
         assert_eq!(rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [C1]);
         // and the look before a terminal continues it finds its file there
         assert_eq!(conversation_state(&root, "claude", C1).unwrap(), "exists");
@@ -1536,7 +1537,7 @@ mod tests {
         let cwd = dir.to_string_lossy().into_owned();
         let home = PathBuf::from(std::env::var("HOME").unwrap());
         let root = cli_home(&home, &agent, &[], &|k| std::env::var(k).ok()).unwrap();
-        let rows = list(&root, &agent, &[cwd.clone()], false).unwrap();
+        let rows = list(&root, &agent, std::slice::from_ref(&cwd), false).unwrap();
         println!("LIST {rows:?}");
         let row = rows.first().expect("the CLI's conversation is listed");
         // OMHER_REAL_LIST_ONLY: only the read-only listing (no model turn)

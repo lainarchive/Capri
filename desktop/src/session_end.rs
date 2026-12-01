@@ -59,7 +59,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, Runtime};
+use tauri::{AppHandle, Emitter, Runtime};
 
 /// The page's event: `{ending, ttlMs, save?}` (see [`Notice`]).
 pub const EVENT: &str = "session-ending";
@@ -296,7 +296,7 @@ fn notice(save: Option<u64>) -> Notice {
 
 /// Up, the bridge held (no restart; `stop_bridge`: the running one stopped too), the quiet error mode on Windows, and a
 /// timer that brings it all down again after its time-to-live.
-fn arm<R: Runtime>(app: &AppHandle<R>, cause: Cause, stop_bridge: bool) {
+fn arm<R: Runtime>(app: &AppHandle<R>, cause: Cause) {
     let (generation, ttl) = ENDING.arm(Instant::now(), cause);
     quiet_errors(true);
     let app = app.clone();
@@ -334,7 +334,7 @@ pub fn on_action<R: Runtime>(app: &AppHandle<R>, action: Action) {
     match action {
         Action::SaveThenEnd => {
             // the gate first, so nothing starts while the page saves; the page stops its own saves before this one
-            arm(app, Cause::Os, false);
+            arm(app, Cause::Os);
             if save_now(app) {
                 crate::run_mark::ended_cleanly();
             } else {
@@ -351,7 +351,7 @@ pub fn on_action<R: Runtime>(app: &AppHandle<R>, action: Action) {
             }
         }
         Action::Confirmed => {
-            arm(app, Cause::Os, true);
+            arm(app, Cause::Os);
             let _ = app.emit(EVENT, notice(None));
         }
         Action::None => {}
@@ -365,7 +365,7 @@ static QUIT_SAVED: AtomicBool = AtomicBool::new(false);
 /// the page is told and saves the resume snapshot and the terminal history once while the terminals still run, and the
 /// caller waits at most [`SAVE_WAIT`] for it (blocks; never on the main thread). Whether the page saved in time.
 pub fn quit_and_save<R: Runtime>(app: &AppHandle<R>) -> bool {
-    arm(app, Cause::Quit, false);
+    arm(app, Cause::Quit);
     save_now(app)
 }
 
@@ -385,7 +385,7 @@ pub fn exit_requested<R: Runtime>(app: &AppHandle<R>, code: Option<i32>) -> bool
     let already = ENDING.is_up(Instant::now());
     let wait = matches!(code, Some(c) if c != tauri::RESTART_EXIT_CODE) && !already && !QUIT_SAVED.swap(true, Ordering::SeqCst);
     let Some(code) = code.filter(|_| wait) else {
-        arm(app, Cause::Quit, false);
+        arm(app, Cause::Quit);
         return false;
     };
     let app = app.clone();
@@ -816,27 +816,17 @@ mod tests {
         ("agent_chat.rs", "command_for", Site::Gated),
         ("agent_state.rs", "run_list", Site::Gated),
         ("appimage.rs", "open", Site::Gated),
-        ("bridge.rs", "launch", Site::Gated),
-        ("claude_usage.rs", "run_user", Site::Allowed("the status line relay: an omher process Claude Code starts, not the app, and it holds no state that ends")),
-        ("conv_move.rs", "run_ssh", Site::Gated),
+        ("claude_usage.rs", "run_user", Site::Allowed("the status line relay: a Relay process Claude Code starts, not the app, and it holds no state that ends")),
         ("dsh_chat.rs", "command_with", Site::Gated),
         ("file_links.rs", "open_link", Site::Gated),
         ("folder_open.rs", "open_terminal", Site::Gated),
         ("folder_open.rs", "reveal", Site::Gated),
-        ("forward.rs", "read_config", Site::Gated),
-        ("forward.rs", "spawn_forward", Site::Gated),
-        ("hermes_auth.rs", "open_terminal", Site::Gated),
-        ("hermes_auth.rs", "run_pool", Site::Gated),
         ("keep.rs", "start", Site::Gated),
-        ("lib.rs", "open_media", Site::Gated),
         ("lib.rs", "system_open_url", Site::Gated),
-        ("peers.rs", "spawn_ssh", Site::Gated),
         ("ports.rs", "run", Site::Gated),
         ("program_resume.rs", "exec_command", Site::Allowed("`omher --resume-exec`: a separate omher process a restored Shell row's own shell runs when the person presses Resume, replacing itself with the program; the app never runs it, and that shell's pty was started through spawn_cmd_with, which asks the gate")),
-        ("rterm.rs", "run_end", Site::Gated),
         ("sessions.rs", "command_for", Site::Builder(&["spawn_cmd_with"])),
         ("sessions.rs", "spawn_cmd_with", Site::Gated),
-        ("setup.rs", "run_install", Site::Gated),
         ("tasks.rs", "run_full", Site::Gated),
     ];
 

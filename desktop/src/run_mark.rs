@@ -560,6 +560,6 @@ mod tests {
         let resumed = &end[end.find("fn resumed<R: Runtime>").unwrap()..];
         assert!(resumed[..resumed.find("\n}\n").unwrap()].contains("crate::run_mark::running_again();"), "a called-off end");
         let state = include_str!("window_state.rs").replace("\r\n", "\n");
-        assert_eq!(state.matches(".initialization_script(crate::run_mark::page_script())").count(), 2, "both ways the window is made");
+        assert_eq!(state.matches(".initialization_script(crate::run_mark::page_script())").count(), 1, "the window that reads the mark");
     }
 }

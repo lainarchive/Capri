@@ -504,8 +504,7 @@ fn now_secs() -> i64 {
 }
 
 impl Me {
-    /// Tests: a `Me` that runs the stand-in `gh` at `gh` (gh_dash.rs's tests).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_gh(gh: PathBuf) -> Me {
         Me { gh: Some(gh), ..Default::default() }
     }

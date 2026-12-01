@@ -818,7 +818,7 @@ pub(crate) fn run_full(exe: &Path, argv: &[String], keep: bool, inherited: &[(&s
 
 /// The last non-empty line of an error answer, short, with anything token-like masked.
 pub fn error_line(err: &str) -> String {
-    let line = err.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or("");
+    let line = err.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("");
     one_line(mask_secrets(line), 200)
 }
 
@@ -885,6 +885,7 @@ impl Tasks {
 
     /// `list`, with `ask` running the argv (tests answer from a recorded list; a chosen GitHub account's calls go
     /// through gh_me.rs). `who`: the account the pages are read as ("": the CLI's own), so each keeps its own starts.
+    #[allow(clippy::too_many_arguments)]
     pub fn list_with(&self, source: Source, kind: Kind, repo: &str, filter: Filter, page: u32, who: &str, ask: impl FnOnce(Vec<String>) -> Result<String, String>) -> Result<Page, String> {
         let key = format!("{who}\0{kind:?}\0{repo}\0{filter:?}");
         let after = if source == Source::Github && page > 0 { self.starts.lock().ok().and_then(|m| m.get(&key).and_then(|p| p.get(&page)).cloned()) } else { None };
@@ -1265,7 +1266,7 @@ mod tests {
         let _ = t.list(Source::Github, Kind::Issues, "rlaope/oh-my-hermes", Filter::Open, 0).unwrap();
         println!("second list from the 60 s cache in {:?}", again.elapsed());
         if let Some(first) = prs.items.first().or(issues.items.first()) {
-            let kind = if prs.items.first().is_some() { Kind::Changes } else { Kind::Issues };
+            let kind = if !prs.items.is_empty() { Kind::Changes } else { Kind::Issues };
             let d = t.view(Source::Github, kind, "rlaope/oh-my-hermes", first.number).unwrap();
             println!("view #{}: body {} chars, {} comments, {} checks", d.item.number, d.body.len(), d.comments.len(), d.checks.len());
         }

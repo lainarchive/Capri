@@ -195,7 +195,7 @@ pub struct Power {
 
 impl Power {
     pub fn start() -> Self {
-        Self::start_with(os::Os::default())
+        Self::start_with(os::Os)
     }
 
     pub fn start_with<B: Backend + Send + 'static>(backend: B) -> Self {

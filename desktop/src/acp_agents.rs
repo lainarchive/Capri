@@ -1,14 +1,14 @@
 //! The generic Agent Client Protocol agents as DATA: one row each, and no code path anywhere else names one.
 //!
-//! Each row says everything omher needs to offer the agent: its id (which is also its program), its name, the one
+//! Each row says everything Relay needs to offer the agent: its id (which is also its program), its name, the one
 //! fixed argument that starts its ACP server, the command a person runs to sign it in, the install line the menu
 //! shows, its mark (a file in `src/assets/agents`) and whether a Restart continues its conversation. The shell keeps
 //! this, the authoritative copy: [`crate::sessions::agent`] and [`crate::sessions::chat_args`] read it to decide what
 //! may run, [`crate::acp_chat::acp_agent`] reads it for the adapter, and the agent look-up (`sessions_agents`) hands
 //! each row to the UI, which keeps no table of its own for these agents.
 //!
-//! The main agents (Claude Code, Codex, OmO) and the other built-ins (DSH, oh-my-hermes, pi, oh-my-pi, Grok,
-//! OpenCode, with its own rule check) keep their own rows and adapters in `sessions::AGENTS`; they are not here.
+//! The main agents (Claude Code, Codex, OmO) and the other built-ins (DSH, pi, oh-my-pi, Grok, OpenCode, with its own
+//! rule check) keep their own rows and adapters in `sessions::AGENTS`; they are not here.
 //! The rows are fixed in the binary; [`AcpEntry`] is the shape a later, person-confirmed entry takes too.
 
 use serde::{Serialize, Serializer};
@@ -113,7 +113,7 @@ mod tests {
     /// named the same, and its mark a file that ships.
     #[test]
     fn every_row_is_one_agent() {
-        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/assets/agents");
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/src/assets/agents");
         let mut seen = Vec::new();
         for e in &ACP_LIST {
             let id = e.agent.id;
@@ -136,7 +136,7 @@ mod tests {
     /// the shell sends it.
     #[test]
     fn the_mock_hosts_copy_is_this_list() {
-        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/sessions/mockAcpAgents.json");
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/src/sessions/mockAcpAgents.json");
         let copy: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
         assert_eq!(copy, serde_json::to_value(&ACP_LIST).unwrap());
     }

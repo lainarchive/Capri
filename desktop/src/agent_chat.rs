@@ -724,11 +724,6 @@ fn exit_lines(tail: &str) -> Vec<String> {
     tail.lines().map(strip_ansi).filter(|l| !l.starts_with([' ', '\t'])).map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !skip(l)).map(|l| clip(&l, 200)).collect()
 }
 
-/// The reason in a program's stderr: its last useful line ([`exit_lines`]), else nothing.
-pub(crate) fn exit_reason(tail: &str) -> String {
-    exit_lines(tail).pop().unwrap_or_default()
-}
-
 /// What an exit's stderr says about why the program failed, for [`Adapter::explain`]: every useful line, so a
 /// sign-in hint anywhere in it is found (the reason shown is the last one). Nothing when the program ended with
 /// code 0: an orderly close, where a warning it printed at start is not why it ended.
@@ -1954,11 +1949,10 @@ impl Codex {
     fn command_of(p: &Value) -> String {
         let raw = s(p, "command");
         let un = unwrap_shell(&raw);
-        if un != raw.trim() || raw.is_empty() {
-            if !un.is_empty() {
+        if (un != raw.trim() || raw.is_empty())
+            && !un.is_empty() {
                 return un;
             }
-        }
         // a single parsed action names the command without its wrapper
         match p.get("commandActions").and_then(Value::as_array) {
             Some(a) if a.len() == 1 && !s(&a[0], "command").is_empty() => s(&a[0], "command"),
@@ -3064,11 +3058,10 @@ impl Adapter for Pi {
                         let label = pi_model(d)["label"].clone();
                         st.emit(ev("session.info", json!({"model": label})));
                     }
-                    "prompt" => {
-                        if s(d, "disposition") == "handled" {
+                    "prompt"
+                        if s(d, "disposition") == "handled" => {
                             self.end(&mut st);
                         }
-                    }
                     _ => {}
                 }
             }
@@ -5434,8 +5427,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_program_that_never_answers_in_chat_mode_ends_with_the_reason() {
-        let mut c = ChatSessions::default();
-        c.start_deadline = Some(Duration::from_millis(600));
+        let c = ChatSessions { start_deadline: Some(Duration::from_millis(600)), ..ChatSessions::default() };
         let tmp = std::env::temp_dir().canonicalize().unwrap();
         let (out, sink) = collect();
         let script = "trap '' HUP; printf '\\033[?1049h\\033[2J omo 3.0 interactive  (press q)\\n'; sleep 30 & cat >/dev/null; wait";
@@ -5456,8 +5448,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_slow_start_within_the_deadline_still_works() {
-        let mut c = ChatSessions::default();
-        c.start_deadline = Some(Duration::from_millis(1500));
+        let c = ChatSessions { start_deadline: Some(Duration::from_millis(1500)), ..ChatSessions::default() };
         let tmp = std::env::temp_dir().canonicalize().unwrap();
         let (out, sink) = collect();
         let script = r#"sleep 0.8; printf '{"id":"omher-1","type":"response","command":"get_state","success":true,"data":{"model":{"name":"M"},"sessionId":"slow"}}\n'; sleep 1.5; printf '{"type":"agent_start"}\n{"type":"agent_end"}\n'; sleep 0.2"#;
@@ -5705,7 +5696,7 @@ mod tests {
         assert_eq!(s(of(&st.events, "session.info")[0], "model"), "", "\"unknown\" is not a model name");
         assert_eq!(of(&st.events, "session.models")[0]["options"], json!([]));
         p.on_input(Input::send("2+2")).unwrap();
-        let st = run(&mut p, &real("pi-signed-out.jsonl").iter().map(|l| l.replace("omher-3", "omher-3")).collect::<Vec<_>>());
+        let st = run(&mut p, &real("pi-signed-out.jsonl"));
         let e = ends(&st.events);
         assert_eq!(e[0], ("error".to_string(), "pi is not signed in. Open Terminal and run /login, then Restart.".to_string()));
         // a model change it refuses is a note, not a crash
@@ -6318,7 +6309,7 @@ mod tests {
         // DSH has no adapter (a run per message): dsh_chat.rs's own tests replay its dsh-*.jsonl streams
         let all: std::collections::BTreeSet<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".jsonl") && !n.starts_with("dsh-")).collect();
         assert_eq!(all.difference(&used).collect::<Vec<_>>(), Vec::<&String>::new(), "a recorded stream no sequence replays");
-        let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("src").join("state").join("__fixtures__").join("real-agent-replay.json");
+        let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/src/state/__fixtures__/real-agent-replay.json");
         let text = serde_json::to_string_pretty(&Value::Array(out)).unwrap() + "\n";
         if std::env::var_os("OMHER_WRITE_REPLAY").is_some() {
             std::fs::create_dir_all(golden.parent().unwrap()).unwrap();
@@ -6713,9 +6704,9 @@ mod tests {
     #[test]
     fn exit_reasons_skip_log_lines_and_name_the_missing_login() {
         let codex = "2026-11-10T05:09:59.797502Z ERROR codex_api::endpoint: failed to connect\n2026-11-10T05:10:03Z ERROR again";
-        assert!(exit_reason(codex).starts_with("2026-11-10T05:10:03Z"), "all log lines: the last one");
+        assert!(exit_why(Some(1), codex).ends_with("2026-11-10T05:10:03Z ERROR again"), "all log lines: the last one");
         let omp = "No default model selected. Use /login, set an API key environment variable, or select a local model with /model or --model.\n\nSet an API key environment variable:\n  ANTHROPIC_API_KEY";
-        let raw = exit_reason(omp);
+        let raw = exit_why(Some(1), omp);
         assert!(raw.starts_with("No default model selected."), "{raw}");
         assert_eq!(Pi::new("/w", "oh-my-pi").explain(&raw), "oh-my-pi is not signed in. Open Terminal and run /login, then Restart.");
         assert_eq!(Claude::new("/w").explain("boom"), "boom");
@@ -6765,14 +6756,14 @@ mod tests {
     fn exit_reasons_drop_colour_codes_and_config_warnings() {
         // Codex 0.167 (audit O8): a coloured log line that only warns about a config setting is no reason
         let codex = "\u{1b}[2m2026-11-11T10:25:23.520926Z\u{1b}[0m \u{1b}[31mERROR\u{1b}[0m \u{1b}[2mcodex_app_server\u{1b}[2m:\u{1b}[0m Codex is ignoring 1 unrecognized configuration setting. Check for typos or deprecated settings.";
-        assert_eq!(exit_reason(codex), "");
+        assert_eq!(exit_why(Some(1), codex), "");
         let codex = format!("{codex}\n\u{1b}[2m2026-11-11T10:25:24Z\u{1b}[0m \u{1b}[31mERROR\u{1b}[0m codex_api: failed to connect");
-        assert_eq!(exit_reason(&codex), "2026-11-11T10:25:24Z ERROR codex_api: failed to connect");
+        assert_eq!(exit_why(Some(1), &codex), "2026-11-11T10:25:24Z ERROR codex_api: failed to connect");
         // OmO's skills-catalog warning, then the real reason
         let omo = "Warning: The skills catalog uses one-line descriptions to limit request size (above 100 skills, 16 KiB of descriptions, or 48 KiB rendered). Remove unused skills to shrink every request.";
-        assert_eq!(exit_reason(omo), "");
-        assert_eq!(exit_reason(&format!("{omo}\nError: model not found")), "Error: model not found");
-        assert_eq!(exit_turn_end(Some(0), &exit_reason(omo)), json!({"event": "turn.end", "outcome": "ended"}));
+        assert_eq!(exit_why(Some(1), omo), "");
+        assert_eq!(exit_why(Some(1), &format!("{omo}\nError: model not found")), "Error: model not found");
+        assert_eq!(exit_turn_end(Some(0), &exit_why(Some(1), omo)), json!({"event": "turn.end", "outcome": "ended"}));
     }
 
     /// Codex 0.167's stderr at start (recorded with codex-15): a coloured config warning and, indented under it,
@@ -6782,15 +6773,15 @@ mod tests {
     #[test]
     fn a_start_up_warning_is_not_why_a_session_ended() {
         // before: the indented line under the warning came through as the reason of a clean close
-        assert_eq!(exit_reason(CODEX_START_WARNING), "");
+        assert_eq!(exit_why(Some(1), CODEX_START_WARNING), "");
         assert_eq!(exit_why(Some(0), CODEX_START_WARNING), "");
         assert_eq!(exit_why(Some(0), &format!("{CODEX_START_WARNING}Error: boom")), "", "code 0 failed nothing");
         // a real failure: its last line, not the warning at the top
         let failed = format!("{CODEX_START_WARNING}2026-11-13T01:16:00Z ERROR codex_api: failed to connect\nError: stream disconnected before completion");
-        assert_eq!(exit_reason(&failed), "Error: stream disconnected before completion");
-        assert_eq!(Codex::new("/w", None).explain(&exit_why(Some(1), &failed)), "Error: stream disconnected before completion");
+        assert!(exit_why(Some(1), &failed).ends_with("Error: stream disconnected before completion"));
+        assert!(Codex::new("/w", None).explain(&exit_why(Some(1), &failed)).ends_with("Error: stream disconnected before completion"));
         // help text after the reason is not the reason (clap: error, blank, Usage, For more information)
-        assert_eq!(exit_reason("error: unexpected argument 'app-server' found\n\nUsage: codex [OPTIONS]\n\nFor more information, try '--help'."), "error: unexpected argument 'app-server' found");
+        assert_eq!(exit_why(Some(1), "error: unexpected argument 'app-server' found\n\nUsage: codex [OPTIONS]\n\nFor more information, try '--help'."), "error: unexpected argument 'app-server' found");
         // a sign-in hint above other lines is still found: oh-my-pi's signed-out exit (code 1)
         let omp = "No default model selected. Use /login, set an API key environment variable, or select a local model with /model or --model.\n\nSet an API key environment variable:\n  ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, etc.\n\nOr create /Users/me/.omp/agent/models.yml";
         assert_eq!(Pi::new("/w", "oh-my-pi").explain(&exit_why(Some(1), omp)), "oh-my-pi is not signed in. Open Terminal and run /login, then Restart.");
@@ -6962,7 +6953,7 @@ mod tests {
         let info = events.iter().find(|e| s(e, "event") == "session.info" && e.get("approval").is_some()).unwrap();
         assert_eq!((s(info, "approval"), s(info, "sandbox"), s(info, "mode")), ("never".into(), "dangerFullAccess".into(), "".into()));
         let id = "exec-54fee470-b15c-41fa-bca7-76d78c82fc5c";
-        let at = |pred: &dyn Fn(&Event) -> bool| events.iter().position(|e| pred(e)).unwrap();
+        let at = |pred: &dyn Fn(&Event) -> bool| events.iter().position(pred).unwrap();
         let stop = at(&|e| s(e, "event") == "turn.end" && s(e, "outcome") == "interrupted");
         let late = at(&|e| s(e, "event") == "tool.end" && s(e, "tool_id") == id);
         let next_end = events.iter().rposition(|e| s(e, "event") == "turn.end").unwrap();

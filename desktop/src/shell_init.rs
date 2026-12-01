@@ -362,13 +362,13 @@ fn write_private(path: &Path, bytes: &[u8]) -> Option<()> {
 /// bash's readline draw as part of the prompt, or the prompt's own text when omher sends no marks) and, for
 /// PowerShell (`dsr`), PSReadLine has asked where the cursor is after it (`ESC[6n`, sent as its ReadLine starts and
 /// answered by the test's terminal before it shows the text).
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn line_editor_reads(out: &str, prompt: &str, n: usize, dsr: bool) -> bool {
     out.matches(prompt).count() >= n && (!dsr || out.rfind("\x1b[6n") > out.rfind(prompt))
 }
 
 /// The end-of-prompt mark omher's scripts send.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) const MARK_B: &str = "\x1b]133;B\x07";
 
 #[cfg(test)]

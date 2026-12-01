@@ -180,7 +180,7 @@ struct ClaudeStatus {
 /// Days in `month` (1-12) of `year` in the Gregorian calendar.
 fn days_in_month(year: u32, month: u32) -> u32 {
     match month {
-        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 if (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400) => 29,
         2 => 28,
         4 | 6 | 9 | 11 => 30,
         _ => 31,
@@ -913,7 +913,7 @@ mod tests {
         let dirs = search_dirs(&env, Os::Unix);
         assert_eq!(dirs[0], PathBuf::from("/usr/bin"));
         assert!(dirs.contains(&PathBuf::from("/Users/k/.local/bin")));
-        assert_eq!(dirs.iter().filter(|d| **d == PathBuf::from("/opt/homebrew/bin")).count(), 1);
+        assert_eq!(dirs.iter().filter(|d| d.as_path() == Path::new("/opt/homebrew/bin")).count(), 1);
         let claude = PathBuf::from("/Users/k/.local/bin/claude");
         assert_eq!(resolve("claude", &dirs, |p| p == claude, Os::Unix), Some(claude.clone()));
         // the ChatGPT app's bundled Codex comes after every install folder, so it counts only when it is the one

@@ -1,5 +1,5 @@
 //! Agent sessions: omher starts one agent program from a FIXED list (the built-ins `claude`, `codex`, `omo`, `dsh`,
-//! `omh`, `pi`, `omp`, `grok`, `opencode`, and the generic ACP agents of [`crate::acp_agents::ACP_LIST`]) in a pseudo-terminal (its own terminal UI) or, for a chat, through [`crate::agent_chat`], in a folder the person picked, and stops it when the session is closed or
+//! `pi`, `omp`, `grok`, `opencode`, and the generic ACP agents of [`crate::acp_agents::ACP_LIST`]) in a pseudo-terminal (its own terminal UI) or, for a chat, through [`crate::agent_chat`], in a folder the person picked, and stops it when the session is closed or
 //! the app quits.
 //!
 //! The UI only ever names an agent id. The program, its path and its arguments are decided here: an id that
@@ -32,7 +32,7 @@ pub struct Agent {
     pub program: &'static str,
     pub label: &'static str,
     /// How a new session opens: a chat driven through the agent's structured mode, the omher chat on
-    /// Hermes (omh, through the bridge), or the agent's own terminal UI.
+    /// The agent's own terminal UI.
     pub mode: Mode,
 }
 
@@ -42,8 +42,6 @@ pub struct Agent {
 pub enum Mode {
     /// The agent's structured mode (see [`chat_args`]), shown as an omher chat.
     Chat,
-    /// oh-my-hermes: a Hermes chat through the bridge, no new program.
-    Hermes,
     /// The agent's own terminal UI in a pseudo-terminal.
     Terminal,
 }
@@ -51,7 +49,7 @@ pub enum Mode {
 /// The built-in agents. With [`crate::acp_agents::ACP_LIST`] this is the whole allow-list ([`agent`]); adding a
 /// program to either is a boundary change (docs/OMHER-BOUNDARY.md rule 11). Claude Code, Codex and OmO are the main
 /// agents (their own adapters); the UI names that tier (`main` in src/sessions/agents.ts).
-pub const AGENTS: [Agent; 9] = [
+pub const AGENTS: [Agent; 8] = [
     Agent { id: "claude", program: "claude", label: "Claude Code", mode: Mode::Chat },
     Agent { id: "codex", program: "codex", label: "Codex", mode: Mode::Chat },
     // OmO (`omo-ai`, oh-my-openagent on the senpi engine) speaks pi's RPC: `omo --mode rpc`, checked against omo
@@ -61,7 +59,6 @@ pub const AGENTS: [Agent; 9] = [
     // ([`dsh_harness`]), never another `dsh` on PATH. It ships no terminal profile, so its chat runs one
     // `dsh --profile headless --json` per message ([`dsh_turn_args`], crate::dsh_chat), continued by `--session-id`.
     Agent { id: "dsh", program: "dsh", label: "DSH", mode: Mode::Chat },
-    Agent { id: "omh", program: "omh", label: "oh-my-hermes", mode: Mode::Hermes },
     Agent { id: "pi", program: "pi", label: "pi", mode: Mode::Chat },
     Agent { id: "omp", program: "omp", label: "oh-my-pi", mode: Mode::Chat },
     // Grok's headless stream is read-only (approvals need ACP, `grok agent stdio`), and grok is not on this
@@ -192,13 +189,10 @@ pub fn terminal_args(id: &str, new_session: Option<&str>, resume: Option<&str>) 
     Ok(vec![flag.into(), conv.into()])
 }
 
-/// The one variable a TERMINALS session gets besides the terminal's own and the account's: an oh-my-hermes (`omh`)
-/// terminal, and a TERMINALS Shell row (`shell`: the person may type `omh` there), is told its omher row's link id as
-/// `OMHER_TERMINAL_LINK=<link id>`, so the OMH TUI it runs can name this terminal and reopen the session it dropped here
-/// after omher restarts. No other agent gets it, and an id that is not 10 lowercase base32 characters is refused.
+/// A Shell row's link id is passed in `OMHER_TERMINAL_LINK` so a terminal can identify itself after a restart.
 pub fn terminal_env(id: &str, link: Option<&str>) -> Result<Vec<(String, String)>, String> {
     let Some(link) = link else { return Ok(Vec::new()) };
-    if id != "omh" && id != "shell" {
+    if id != "shell" {
         return Err(format!("{id} sessions are not given a terminal link"));
     }
     if !crate::term_link::is_link_id(link) {
@@ -307,12 +301,6 @@ pub fn file_names(program: &str, os: Os) -> Vec<String> {
         Os::Unix => vec![program.to_string()],
         Os::Windows => ["exe", "cmd", "bat"].iter().map(|e| format!("{program}.{e}")).collect(),
     }
-}
-
-/// The first `dir/name` that `is_program` accepts.
-pub fn resolve<X: Fn(&Path) -> bool>(program: &str, dirs: &[PathBuf], is_program: X, os: Os) -> Option<PathBuf> {
-    let names = file_names(program, os);
-    dirs.iter().flat_map(|d| names.iter().map(move |n| d.join(n))).find(|p| is_program(p))
 }
 
 /// Where DeepSeek Harness puts its CLI, in order: inside the macOS app (`/Applications`, then `~/Applications`),
@@ -594,59 +582,21 @@ pub struct AgentInfo {
     pub mode: Mode,
     /// Where the program was found, or `None` when it is not installed.
     pub path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub via: Option<&'static str>,
     /// A generic ACP agent's row ([`crate::acp_agents::ACP_LIST`]): the UI's only copy of its arguments, sign-in and
     /// install lines, mark and whether it continues a conversation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp: Option<&'static AcpEntry>,
 }
 
-/// What the oh-my-hermes row says the person has. Its session never runs `omh`: it is a Hermes chat in the folder
-/// through the bridge, so Hermes alone is enough to open one. `omh` found: the row as always ("oh-my-hermes", its
-/// path; the terminal view starts `omh`). Only Hermes (`hermes`, its Python): the row reads "Hermes" and is `via`
-/// Hermes. Neither: not installed.
-pub fn hermes_row(omh: Option<PathBuf>, hermes: Option<PathBuf>) -> AgentInfo {
-    let a = agent("omh").expect("omh is on the allow-list");
-    let info = |label, path: Option<PathBuf>, via| AgentInfo { id: a.id, label, mode: a.mode, path: path.map(|p| p.to_string_lossy().into_owned()), via, acp: None };
-    match (omh, hermes) {
-        (Some(p), _) => info(a.label, Some(p), None),
-        (None, Some(h)) => info(HERMES_LABEL, Some(h), Some("hermes")),
-        (None, None) => info(a.label, None, None),
-    }
-}
-
-/// The oh-my-hermes row: `look` finds `omh` and Hermes' Python here, and runs only when this computer's Hermes is used.
-pub fn omh_row(local_hermes: bool, look: impl FnOnce() -> (Option<PathBuf>, Option<PathBuf>)) -> AgentInfo {
-    if !local_hermes {
-        return hermes_row(None, None);
-    }
-    let (omh, hermes) = look();
-    hermes_row(omh, hermes)
-}
-
-/// Whether starting agent `id` runs this computer's oh-my-hermes (`omh`, a Hermes Python launcher): refused in
-/// remote-only mode (rule 47). Plain shells and the other CLIs are this computer's own programs and stay.
-pub fn runs_local_hermes(id: &str) -> bool {
-    agent(id).is_some_and(|a| a.mode == Mode::Hermes)
-}
-
-/// The oh-my-hermes row's name when only Hermes is there.
-pub const HERMES_LABEL: &str = "Hermes";
-
 /// Every allow-listed agent with where it was found on this machine: the built-ins, then the generic ACP agents,
 /// each with its list row. `local_hermes` false (remote-only mode, rule 47): the oh-my-hermes row is not looked for
 /// at all (no `omh`, no Hermes discovery) and reads as not on this computer.
-pub fn agents_on_this_machine(local_hermes: bool) -> Vec<AgentInfo> {
+pub fn agents_on_this_machine() -> Vec<AgentInfo> {
     let dirs = host_dirs();
     let rows = AGENTS.iter().map(|a| (a, None)).chain(acp_agents::ACP_LIST.iter().map(|e| (&e.agent, Some(e))));
     rows.map(|(a, acp)| {
-        if a.id == "omh" {
-            // Hermes as the bridge finds it (the same look-up the first-run screen keys on)
-            return omh_row(local_hermes, || (find_agent(a, &dirs), None));
-        }
         let found = find_agent(a, &dirs);
-        AgentInfo { id: a.id, label: a.label, mode: a.mode, path: found.map(|p| p.to_string_lossy().into_owned()), via: None, acp }
+        AgentInfo { id: a.id, label: a.label, mode: a.mode, path: found.map(|p| p.to_string_lossy().into_owned()), acp }
     })
     .collect()
 }
@@ -883,6 +833,7 @@ struct Live {
     /// A Shell row that may ask to be restarted: how it ended, for its record ([`crate::program_resume::TapState`]).
     resume: Option<Arc<crate::program_resume::TapState>>,
     /// ...and the token its program reports with, which crosses to the next omher with the row (rule 69)
+    #[cfg(target_os = "macos")]
     resume_token: Option<String>,
     /// A program this omher did not start (taken back from the keeper, rule 69): its start (microseconds since the
     /// epoch), so it is signalled only while its pid is still that program ([`still_ours`]); `None` for omher's own
@@ -1092,6 +1043,7 @@ impl Sessions {
 
         let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
         let out = Out::new(self.marks);
+        #[cfg(target_os = "macos")]
         let resume_token = program.as_ref().map(|(token, ..)| token.clone());
         let resume = program.map(|(token, key, store)| {
             let state = Arc::new(crate::program_resume::TapState { end: std::sync::atomic::AtomicU8::new(crate::program_resume::LIVE), exited: exited.clone(), key: Some(key), run: crate::program_resume::new_run(), store });
@@ -1119,7 +1071,7 @@ impl Sessions {
                 }
             });
         }
-        self.live.lock().unwrap().insert(id, Live { master: pair.master, input, writer_done, killer, pid, exited, out, account_env: account_env.to_vec(), resume: resume_state, resume_token, start: None, shell: None, conv: None });
+        self.live.lock().unwrap().insert(id, Live { master: pair.master, input, writer_done, killer, pid, exited, out, account_env: account_env.to_vec(), resume: resume_state, #[cfg(target_os = "macos")] resume_token, start: None, shell: None, conv: None });
         Ok(id)
     }
 
@@ -1167,13 +1119,6 @@ impl Sessions {
             l.conv = recorded_conv(agent_id, new_session, resume);
         }
         Ok(id)
-    }
-
-    /// The conversation this shell started session `id`'s Claude Code with ([`recorded_conv`]), while it runs; None for
-    /// a session it did not start that way (another agent, a Shell row, a row kept across an update) or one that ended.
-    pub fn claude_conv(&self, id: u32) -> Option<String> {
-        let g = self.live.lock().unwrap();
-        g.get(&id).filter(|l| !l.exited.load(Ordering::SeqCst)).and_then(|l| l.conv.clone())
     }
 
     /// The conversation the Codex in the foreground of session `id` holds open ([`crate::fg::codex_conversation`]), in
@@ -1293,27 +1238,6 @@ impl Sessions {
         }
     }
 
-    /// Start the terminal panel's shell ([`shell_argv`]: the person's login shell, never a program the page names)
-    /// in `cwd` when that is an existing folder, else in `home` ([`shell_cwd`]). It gets no account variable. The
-    /// session is an ordinary PTY session: write, ack, resize and close as any other.
-    /// Returns the session id and the folder it started in (the tab names it).
-    /// `shell`: an id from [`shells_available`] (none: the default); one that is not on the list starts the default
-    /// and its name comes back third, for the row's note. `link` (a TERMINALS Shell row only) is the row's link id,
-    /// passed as `OMHER_TERMINAL_LINK` ([`terminal_env`]) so an `omh` typed there can reopen what it dropped.
-    pub fn start_shell<F>(&self, cwd: Option<&str>, shell: Option<&str>, link: Option<&str>, home: &Path, cols: u16, rows: u16, sink: F) -> Result<(u32, PathBuf, Option<String>), String>
-    where
-        F: FnMut(Output) + Send + 'static,
-    {
-        let env = terminal_env("shell", link)?;
-        let etc_shells = std::fs::read_to_string("/etc/shells").unwrap_or_default();
-        let (argv, missing) = shell_argv_for(shell, &host_env, &etc_shells, is_program_file, Os::current())?;
-        let at = shell_cwd(cwd, home);
-        let started = argv.clone();
-        let id = self.spawn(argv, &at, None, &env, cols, rows, sink)?;
-        self.mark_shell(id, &started);
-        Ok((id, at, missing))
-    }
-
     /// [`Sessions::start_shell`] for a TERMINALS Shell row that may ask to be restarted ([`ShellResume`]): its shell
     /// gets an `OSC7577_TOKEN` and its reports are kept under the row's link id; with `take`, the record that row kept
     /// leaves the store before the shell starts, and the line that brings it back comes with the answer
@@ -1408,24 +1332,6 @@ impl Sessions {
             }
             named(format!("omher-pty-{id}-close"), move || stop(s, Duration::from_millis(1500)));
         }
-    }
-
-    /// Stop session `id` as [`Self::close`] does (the same signals and grace) and wait for its program to end, up to
-    /// `more` after that grace: a conversation moving to another computer (rule 70) is read only once its CLI is gone.
-    /// True when it ended; false when it is still there, or when no such session ran (nothing was stopped: the move,
-    /// which asked for this one, is refused).
-    pub fn close_wait(&self, id: u32, more: Duration) -> bool {
-        let Some(s) = self.live.lock().unwrap().remove(&id) else { return false };
-        if let Some(r) = &s.resume {
-            r.closed();
-        }
-        let exited = Arc::clone(&s.exited);
-        stop(s, Duration::from_millis(1500));
-        let until = Instant::now() + more;
-        while !exited.load(Ordering::SeqCst) && Instant::now() < until {
-            thread::sleep(Duration::from_millis(25));
-        }
-        exited.load(Ordering::SeqCst)
     }
 
     /// Stop every session now (the app is quitting).
@@ -1578,7 +1484,9 @@ impl Sessions {
             }
             _ => None,
         };
-        let (resume_token, tap) = resume.map(|(t, tap)| (Some(t), Some(tap))).unwrap_or((None, None));
+        #[cfg(target_os = "macos")]
+        let resume_token = resume.as_ref().map(|(token, _)| token.clone());
+        let tap = resume.map(|(_, tap)| tap);
         let resume_state = tap.as_ref().map(|t| t.state.clone());
         spawn_reader(id, reader, sink.clone(), out.clone(), tap);
         let (input, writer_done) = spawn_writer(id, writer, out.clone());
@@ -1602,7 +1510,7 @@ impl Sessions {
         }
         let killer: Box<dyn ChildKiller + Send + Sync> = Box::new(crate::keep::PidKiller(pid, start));
         let shell = row.shell.map(|s| Arc::new(crate::fg::ShellProgram { path: PathBuf::from(s.path), name: s.name }));
-        self.live.lock().unwrap().insert(id, Live { master, input, writer_done, killer, pid: Some(pid), exited, out, account_env: row.env, resume: resume_state, resume_token, start: Some(start), shell, conv: None });
+        self.live.lock().unwrap().insert(id, Live { master, input, writer_done, killer, pid: Some(pid), exited, out, account_env: row.env, resume: resume_state, #[cfg(target_os = "macos")] resume_token, start: Some(start), shell, conv: None });
         Ok(id)
     }
 
@@ -2422,46 +2330,10 @@ mod tests {
         move |p| set.contains(p)
     }
 
-    /// A person with Hermes and no `omh` gets a usable "Hermes" row; with both, the row is as it always was; with
-    /// neither, it is not installed. The row never names a program to start: `launch_for("omh")` still needs `omh`.
     #[test]
-    fn in_remote_mode_the_omh_row_looks_for_nothing_here_and_only_omh_runs_local_hermes() {
-        let off = omh_row(false, || panic!("Hermes was looked for on this computer in remote-only mode"));
-        assert_eq!((off.id, off.label, off.path, off.via), ("omh", "oh-my-hermes", None, None));
-        let py = PathBuf::from("/Users/k/.hermes/hermes-agent/venv/bin/python");
-        let on = omh_row(true, || (None, Some(py.clone())));
-        assert_eq!((on.label, on.via), (HERMES_LABEL, Some("hermes")));
-        let only: Vec<&str> = AGENTS.iter().map(|a| a.id).filter(|id| runs_local_hermes(id)).collect();
-        assert_eq!(only, ["omh"]);
-        for other in ["claude", "codex", "shell", "pi", "grok", "", "hermes"] {
-            assert!(!runs_local_hermes(other), "{other}");
-        }
-    }
-
-    #[test]
-    fn the_hermes_row_without_omh_with_both_and_with_neither() {
-        let omh = PathBuf::from("/Users/k/.local/bin/omh");
-        let py = PathBuf::from("/Users/k/.hermes/hermes-agent/venv/bin/python");
-        let only = hermes_row(None, Some(py.clone()));
-        assert_eq!((only.id, only.label, only.mode, only.via), ("omh", "Hermes", Mode::Hermes, Some("hermes")));
-        assert_eq!(only.path.as_deref(), Some(py.to_str().unwrap()));
-        let both = hermes_row(Some(omh.clone()), Some(py));
-        assert_eq!((both.label, both.via, both.path.as_deref()), ("oh-my-hermes", None, Some(omh.to_str().unwrap())));
-        let neither = hermes_row(None, None);
-        assert_eq!((neither.label, neither.via, neither.path), ("oh-my-hermes", None, None));
-        // the shell's JSON: `via` only on the Hermes row
-        assert_eq!(serde_json::to_value(&only).unwrap()["via"], "hermes");
-        assert!(serde_json::to_value(&both).unwrap().get("via").is_none());
-        // `omh` on a dir list is found as before; nothing named `hermes` is ever looked up as a session program
-        let dirs = [PathBuf::from("/Users/k/.local/bin")];
-        assert_eq!(find_in_layouts("omh", "omh", &dirs, &env_of(&[]), fs_of(&[&omh]), |p: &Path| p.to_path_buf(), Os::Unix), Some(omh));
-        assert!(AGENTS.iter().all(|a| a.program != "hermes"));
-    }
-
-    #[test]
-    fn allow_list_is_the_nine_built_ins_and_the_acp_list() {
+    fn allow_list_is_the_eight_built_ins_and_the_acp_list() {
         let ids: Vec<&str> = AGENTS.iter().map(|a| a.id).collect();
-        assert_eq!(ids, ["claude", "codex", "omo", "dsh", "omh", "pi", "omp", "grok", "opencode"]);
+        assert_eq!(ids, ["claude", "codex", "omo", "dsh", "pi", "omp", "grok", "opencode"]);
         let generic: Vec<&str> = crate::acp_agents::ACP_LIST.iter().map(|e| e.agent.id).collect();
         assert_eq!(generic, ["gemini", "qwen", "kimi", "copilot", "cline", "agy"]);
         for a in AGENTS.iter().chain(crate::acp_agents::ACP_LIST.iter().map(|e| &e.agent)) {
@@ -2482,7 +2354,6 @@ mod tests {
                 ("codex", Mode::Chat),
                 ("omo", Mode::Chat),
                 ("dsh", Mode::Chat),
-                ("omh", Mode::Hermes),
                 ("pi", Mode::Chat),
                 ("omp", Mode::Chat),
                 ("grok", Mode::Terminal),
@@ -2571,7 +2442,7 @@ mod tests {
         let user_app = PathBuf::from("/Users/k/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh");
         let same = |p: &Path| p.to_path_buf();
         // the plain lookup would start deepseek-bot
-        assert_eq!(resolve("dsh", &dirs, fs_of(&[&bot, &app]), Os::Unix), Some(bot.clone()));
+        assert_eq!(crate::accounts::resolve("dsh", &dirs, fs_of(&[&bot, &app]), Os::Unix), Some(bot.clone()));
         assert_eq!(dsh_harness(&env, &dirs, fs_of(&[&bot, &app]), same, Os::Unix), Some(app.clone()));
         assert_eq!(dsh_harness(&env, &dirs, fs_of(&[&bot, &user_app]), same, Os::Unix), Some(user_app));
         // deepseek-bot alone: DSH is not installed
@@ -2674,29 +2545,23 @@ mod tests {
         assert_eq!(s.count(), 0);
     }
 
-    /// An oh-my-hermes terminal and a TERMINALS Shell row get their row's link id as `OMHER_TERMINAL_LINK` (OMH reopens
-    /// the session it dropped in this terminal); no other agent gets it, and a link that is not 10 lowercase base32
-    /// characters is refused.
+    /// A TERMINALS Shell row gets its link id as `OMHER_TERMINAL_LINK`; other agents are refused.
     #[test]
-    fn terminal_env_gives_only_omh_and_a_shell_row_their_checked_link_id() {
-        assert_eq!(terminal_env("omh", None).unwrap(), Vec::<(String, String)>::new());
-        assert_eq!(terminal_env("claude", None).unwrap(), Vec::<(String, String)>::new());
-        assert_eq!(terminal_env("omh", Some("abcdefgh23")).unwrap(), vec![("OMHER_TERMINAL_LINK".to_string(), "abcdefgh23".to_string())]);
-        // a TERMINALS Shell row too: the person may type `omh` in it
-        assert_eq!(terminal_env("shell", Some("abcdefgh23")).unwrap(), vec![("OMHER_TERMINAL_LINK".to_string(), "abcdefgh23".to_string())]);
+    fn terminal_env_gives_only_a_shell_row_its_checked_link_id() {
         assert_eq!(terminal_env("shell", None).unwrap(), Vec::<(String, String)>::new());
+        assert_eq!(terminal_env("claude", None).unwrap(), Vec::<(String, String)>::new());
+        assert_eq!(terminal_env("shell", Some("abcdefgh23")).unwrap(), vec![("OMHER_TERMINAL_LINK".to_string(), "abcdefgh23".to_string())]);
         for agent in ["claude", "codex", "omo", "dsh", "pi", "omp", "grok", "opencode", "gemini", "Shell", "bash"] {
             assert!(terminal_env(agent, Some("abcdefgh23")).is_err(), "{agent}");
         }
         for bad in ["", "abcdefgh2", "abcdefgh234", "ABCDEFGH23", "abcdefgh18", "abcdefgh2 ", "abc/efgh23", "abcdefgh2\n", "abcdéfgh23"] {
-            assert!(terminal_env("omh", Some(bad)).is_err(), "{bad:?}");
             assert!(terminal_env("shell", Some(bad)).is_err(), "{bad:?}");
         }
         // refused before a program is looked up or a process exists
         let s = Sessions::default();
         let tmp = std::env::temp_dir();
         assert_eq!(s.start_agent("claude", &tmp, None, None, Some("abcdefgh23"), &[], false, 80, 24, |_| {}).unwrap_err(), "claude sessions are not given a terminal link");
-        assert_eq!(s.start_agent("omh", &tmp, None, None, Some("NOT-A-LINK"), &[], false, 80, 24, |_| {}).unwrap_err(), "not a terminal link id");
+        assert!(s.start_agent("omh", &tmp, None, None, None, &[], false, 80, 24, |_| {}).unwrap_err().contains("unknown agent"));
         assert_eq!(s.count(), 0);
     }
 
@@ -2709,16 +2574,16 @@ mod tests {
         assert!(env.contains(&("TERM_PROGRAM_VERSION".to_string(), env!("CARGO_PKG_VERSION").to_string())));
     }
 
-    /// The link variable is added beside the account's and the terminal's own, and nothing else changes.
+    /// The shell link variable is added beside the terminal's own, and nothing else changes.
     #[test]
-    fn the_link_is_the_one_variable_an_omh_terminal_adds() {
+    fn the_link_is_the_one_variable_a_shell_adds() {
         let cwd = std::env::temp_dir();
-        let argv = || vec![OsString::from("/x/omh")];
+        let argv = || vec![OsString::from("/bin/sh")];
         let extra = |cmd: &CommandBuilder| -> Vec<(String, String)> {
             cmd.iter_extra_env_as_str().map(|(k, v)| (k.to_string(), v.to_string())).collect()
         };
         let base = extra(&command_for(argv(), &cwd, None, &[]));
-        let cmd = command_for(argv(), &cwd, None, &terminal_env("omh", Some("q2w3e4r5t6")).unwrap());
+        let cmd = command_for(argv(), &cwd, None, &terminal_env("shell", Some("q2w3e4r5t6")).unwrap());
         let mut added: Vec<_> = extra(&cmd).into_iter().filter(|p| !base.contains(p)).collect();
         added.sort();
         assert_eq!(added, vec![("OMHER_TERMINAL_LINK".to_string(), "q2w3e4r5t6".to_string())]);
@@ -2760,7 +2625,7 @@ mod tests {
         assert_eq!(dirs[0], PathBuf::from("/usr/bin"));
         assert!(dirs.contains(&PathBuf::from("/Users/k/.local/bin")));
         assert!(dirs.contains(&PathBuf::from("/usr/local/bin")));
-        assert_eq!(dirs.iter().filter(|d| **d == PathBuf::from("/opt/homebrew/bin")).count(), 1);
+        assert_eq!(dirs.iter().filter(|d| d.as_path() == Path::new("/opt/homebrew/bin")).count(), 1);
         // the folders Grok's and pi's official installers use, which only a shell rc file puts on PATH
         assert!(dirs.contains(&PathBuf::from("/Users/k/.grok/bin")));
         assert!(dirs.contains(&PathBuf::from("/Users/k/.pi/agent/bin")));
@@ -2768,8 +2633,8 @@ mod tests {
         let pi = PathBuf::from("/Users/k/.pi/agent/bin/pi");
         let short = env_of(&[("PATH", "/usr/bin:/bin"), ("HOME", "/Users/k")]);
         let sdirs = search_dirs(&short, Os::Unix);
-        assert_eq!(resolve("grok", &sdirs, fs_of(&[&grok]), Os::Unix), Some(grok));
-        assert_eq!(resolve("pi", &sdirs, fs_of(&[&pi]), Os::Unix), Some(pi));
+        assert_eq!(crate::accounts::resolve("grok", &sdirs, fs_of(&[&grok]), Os::Unix), Some(grok));
+        assert_eq!(crate::accounts::resolve("pi", &sdirs, fs_of(&[&pi]), Os::Unix), Some(pi));
         let win = env_of(&[("USERPROFILE", r"C:\Users\k")]);
         let wdirs = search_dirs(&win, Os::Windows);
         assert!(wdirs.contains(&Path::new(r"C:\Users\k").join(".grok").join("bin")));
@@ -2787,13 +2652,13 @@ mod tests {
         let mac = PathBuf::from("/Users/k/.local/bin/agy");
         let short = env_of(&[("PATH", "/usr/bin:/bin"), ("HOME", "/Users/k")]);
         let sdirs = search_dirs(&short, Os::Unix);
-        assert_eq!(resolve("agy", &sdirs, fs_of(&[&mac]), Os::Unix), Some(mac.clone()));
+        assert_eq!(crate::accounts::resolve("agy", &sdirs, fs_of(&[&mac]), Os::Unix), Some(mac.clone()));
         assert_eq!(find_in_layouts("agy", "agy", &sdirs, &short, fs_of(&[&mac]), |p: &Path| p.to_path_buf(), Os::Unix), Some(mac));
         let win = env_of(&[("PATH", r"C:\Windows\System32"), ("USERPROFILE", r"C:\Users\k"), ("LOCALAPPDATA", r"C:\Users\k\AppData\Local")]);
         let wdirs = search_dirs(&win, Os::Windows);
         let exe = Path::new(r"C:\Users\k\AppData\Local").join("agy").join("bin").join("agy.exe");
         assert!(wdirs.contains(&Path::new(r"C:\Users\k\AppData\Local").join("agy").join("bin")));
-        assert_eq!(resolve("agy", &wdirs, fs_of(&[&exe]), Os::Windows), Some(exe));
+        assert_eq!(crate::accounts::resolve("agy", &wdirs, fs_of(&[&exe]), Os::Windows), Some(exe));
         // no layout row: nothing else is named agy, so the first `agy` found is it
         assert!(layout("agy").is_none());
     }
@@ -2824,7 +2689,7 @@ mod tests {
             let found = PathBuf::from(found);
             let real = |p: &Path| if p == found { PathBuf::from(leads_to) } else { p.to_path_buf() };
             // the plain lookup starts the shadow, the layout check the agent
-            assert_eq!(resolve(id, &dirs, fs_of(&[&shadow, &found]), Os::Unix), Some(shadow.clone()), "{id}");
+            assert_eq!(crate::accounts::resolve(id, &dirs, fs_of(&[&shadow, &found]), Os::Unix), Some(shadow.clone()), "{id}");
             assert_eq!(find_in_layouts(id, id, &dirs, &env, fs_of(&[&shadow, &found]), real, Os::Unix), Some(found.clone()), "{id} {leads_to}");
             assert!(in_install_layout(id, &found, Path::new(leads_to), &env, |_| false), "{id} {leads_to}");
             assert!(!in_install_layout(id, &shadow, &shadow, &env, |_| false), "{id}");
@@ -2877,7 +2742,7 @@ mod tests {
     /// The install line omher names when a program does not look like the agent is the one the menu shows.
     #[test]
     fn layout_install_lines_are_the_menus() {
-        let ts = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/sessions/agents.ts")).unwrap();
+        let ts = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/src/sessions/agents.ts")).unwrap();
         for l in &LAYOUTS {
             assert!(ts.contains(&format!("  {}: \"{}\",", l.id, l.install)), "{} {}", l.id, l.install);
             assert!(agent(l.id).is_some_and(|a| a.mode == Mode::Chat || a.mode == Mode::Terminal), "{}", l.id);
@@ -2904,8 +2769,8 @@ mod tests {
         // a real install wins over the ChatGPT app's copy; the copy is found when it is the only one
         let bundled = PathBuf::from("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex");
         let npm = PathBuf::from("/opt/homebrew/bin/codex");
-        assert_eq!(resolve("codex", &dirs, &fs_of(&[&bundled, &npm]), Os::Unix), Some(npm));
-        assert_eq!(resolve("codex", &dirs, &fs_of(&[&bundled]), Os::Unix), Some(bundled));
+        assert_eq!(crate::accounts::resolve("codex", &dirs, fs_of(&[&bundled, &npm]), Os::Unix), Some(npm));
+        assert_eq!(crate::accounts::resolve("codex", &dirs, fs_of(&[&bundled]), Os::Unix), Some(bundled));
         let home_only = env_of(&[("HOME", "/Users/k"), ("USERPROFILE", "C:/Users/k")]);
         assert!(!search_dirs(&home_only, Os::Windows).iter().any(|d| d.to_string_lossy().contains(".app")));
     }
@@ -2918,9 +2783,9 @@ mod tests {
         let claude = PathBuf::from("/Users/k/.local/bin/claude");
         let codex = PathBuf::from("/opt/homebrew/bin/codex");
         let fs = fs_of(&[&claude, &codex]);
-        assert_eq!(resolve("claude", &dirs, &fs, Os::Unix), Some(claude.clone()));
-        assert_eq!(resolve("codex", &dirs, &fs, Os::Unix), Some(codex));
-        assert_eq!(resolve("pi", &dirs, &fs, Os::Unix), None);
+        assert_eq!(crate::accounts::resolve("claude", &dirs, &fs, Os::Unix), Some(claude.clone()));
+        assert_eq!(crate::accounts::resolve("codex", &dirs, &fs, Os::Unix), Some(codex));
+        assert_eq!(crate::accounts::resolve("pi", &dirs, &fs, Os::Unix), None);
         assert_eq!(argv_for(&claude, Os::Unix).unwrap(), vec![OsString::from(claude.as_os_str())]);
     }
 
@@ -2938,8 +2803,8 @@ mod tests {
         let exe = PathBuf::from("C:/Users/k").join(".local").join("bin").join("claude.exe");
         let fs = fs_of(&[&shim, &script, &exe]);
         // never the extension-less shell script npm also writes
-        assert_eq!(resolve("codex", &dirs, &fs, Os::Windows), Some(shim.clone()));
-        assert_eq!(resolve("claude", &dirs, &fs, Os::Windows), Some(exe.clone()));
+        assert_eq!(crate::accounts::resolve("codex", &dirs, &fs, Os::Windows), Some(shim.clone()));
+        assert_eq!(crate::accounts::resolve("claude", &dirs, &fs, Os::Windows), Some(exe.clone()));
         assert_eq!(argv_for(&shim, Os::Windows).unwrap(), vec![OsString::from("cmd.exe"), OsString::from("/c"), shim.into_os_string()]);
         assert_eq!(argv_for(&exe, Os::Windows).unwrap(), vec![exe.into_os_string()]);
         assert_eq!(file_names("omp", Os::Windows), ["omp.exe", "omp.cmd", "omp.bat"]);
@@ -3135,7 +3000,7 @@ mod tests {
             std::fs::write(&p, body).unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let path = resolve("codex", &[bin.clone()], is_program_file, Os::Unix).expect("wrapper found");
+        let path = crate::accounts::resolve("codex", std::slice::from_ref(&bin), is_program_file, Os::Unix).expect("wrapper found");
         let argv = argv_for(&path, Os::Unix).unwrap();
         assert_eq!(argv, vec![OsString::from(bin.join("codex"))]);
         let s = Sessions::default();
@@ -3703,18 +3568,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(home);
     }
 
-    /// The rows this machine's shell would send. Ignored by default (reads the real machine): a machine without
-    /// `omh` is simulated with `env -i HOME=<scratch home> PATH=/usr/bin:/bin OMHER_HERMES_PYTHON=<hermes python>`,
-    /// `cargo test real_rows_without_omh -- --ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn real_rows_without_omh() {
-        let row = agents_on_this_machine(true).into_iter().find(|a| a.id == "omh").unwrap();
-        println!("omh row: {row:?}");
-        assert_eq!((row.label, row.via), ("Hermes", Some("hermes")));
-        assert!(launch_for("omh").is_err(), "no `omh` program to start");
-    }
-
     /// The real check on a developer machine: `claude --version` / `codex --version` through the same
     /// discovery and PTY path a session uses. Ignored by default (needs the programs installed):
     /// `cargo test real_agents_print_their_version -- --ignored --nocapture`.
@@ -3723,7 +3576,7 @@ mod tests {
     fn real_agents_print_their_version() {
         let s = Sessions::default();
         let mut ran = 0;
-        for info in agents_on_this_machine(true) {
+        for info in agents_on_this_machine() {
             println!("{:<7} {}", info.id, info.path.as_deref().unwrap_or("not installed"));
             if !matches!(info.id, "claude" | "codex") || info.path.is_none() {
                 continue;
@@ -3932,20 +3785,20 @@ mod tests {
             let s = Sessions::default();
             let out = Arc::new(Mutex::new(Vec::<u8>::new()));
             let o = out.clone();
-            let (id, at, missing) = s
-                .start_shell(Some(&wanted), None, None, &home, 120, 24, move |ev| {
+            let started = s
+                .start_shell_resumable(Some(&wanted), None, None, None, false, &home, 120, 24, move |ev| {
                     if let Output::Data(b) = ev {
                         o.lock().unwrap().extend(b);
                     }
                 })
                 .unwrap();
-            assert_eq!(&at, expect);
-            assert_eq!(missing, None);
+            assert_eq!(&started.cwd, expect);
+            assert_eq!(started.missing, None);
             assert_eq!(s.count(), 1);
-            s.write(id, b"echo \"at:$(pwd -P)\"\r").unwrap();
+            s.write(started.id, b"echo \"at:$(pwd -P)\"\r").unwrap();
             let want = format!("at:{}", std::fs::canonicalize(expect).unwrap().display());
             assert!(wait_for(|| String::from_utf8_lossy(&out.lock().unwrap()).contains(&want)), "{want}: {:?}", String::from_utf8_lossy(&out.lock().unwrap()));
-            s.close(id);
+            s.close(started.id);
             assert_eq!(s.count(), 0);
         }
         let _ = std::fs::remove_dir_all(&base);
@@ -4062,17 +3915,18 @@ mod tests {
     fn a_shell_row_is_told_its_checked_link() {
         let home = std::env::temp_dir();
         let s = Sessions::default();
-        assert_eq!(s.start_shell(None, None, Some("NOT-A-LINK"), &home, 80, 24, |_| {}).unwrap_err(), "not a terminal link id");
+        assert_eq!(s.start_shell_resumable(None, None, Some("NOT-A-LINK"), None, false, &home, 80, 24, |_| {}).err().as_deref(), Some("not a terminal link id"));
         assert_eq!(s.count(), 0);
         let out = Arc::new(Mutex::new(Vec::<u8>::new()));
         let o = out.clone();
-        let (id, _, _) = s
-            .start_shell(None, None, Some("q2w3e4r5t6"), &home, 120, 24, move |ev| {
+        let started = s
+            .start_shell_resumable(None, None, Some("q2w3e4r5t6"), None, false, &home, 120, 24, move |ev| {
                 if let Output::Data(b) = ev {
                     o.lock().unwrap().extend(b);
                 }
             })
             .unwrap();
+        let id = started.id;
         s.write(id, b"echo \"link:$OMHER_TERMINAL_LINK:\"\r").unwrap();
         assert!(wait_for(|| String::from_utf8_lossy(&out.lock().unwrap()).contains("link:q2w3e4r5t6:")), "{:?}", String::from_utf8_lossy(&out.lock().unwrap()));
         // the shell is in front at its prompt; a program it runs in the foreground is not the shell
@@ -4094,13 +3948,14 @@ mod tests {
         let s = Arc::new(Sessions::default());
         let out = Arc::new(Mutex::new(Vec::<u8>::new()));
         let o = out.clone();
-        let (id, _, _) = s
-            .start_shell(None, None, None, &home, 120, 24, move |ev| {
+        let id = s
+            .start_shell_resumable(None, None, None, None, false, &home, 120, 24, move |ev| {
                 if let Output::Data(b) = ev {
                     o.lock().unwrap().extend(b);
                 }
             })
-            .unwrap();
+            .unwrap()
+            .id;
         let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
         let w = seen.clone();
         s.watch_foreground(id, Duration::from_millis(50), move |_, other, _| w.lock().unwrap().push(other));
@@ -4114,7 +3969,7 @@ mod tests {
         // editor still holds it raw keep their carriage return, which is no end of line to the new shell (Linux)
         let polls = std::sync::atomic::AtomicU32::new(0);
         assert!(wait_for(|| {
-            if polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 25 == 0 {
+            if polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(25) {
                 s.write(id, b"echo \"s\"\"h-in\"\n").unwrap();
             }
             printed("sh-in")
@@ -4135,13 +3990,14 @@ mod tests {
         let s = Arc::new(Sessions::default());
         let out = Arc::new(Mutex::new(Vec::<u8>::new()));
         let o = out.clone();
-        let (id, _, _) = s
-            .start_shell(None, None, None, &home, 120, 24, move |ev| {
+        let id = s
+            .start_shell_resumable(None, None, None, None, false, &home, 120, 24, move |ev| {
                 if let Output::Data(b) = ev {
                     o.lock().unwrap().extend(b);
                 }
             })
-            .unwrap();
+            .unwrap()
+            .id;
         let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
         let w = seen.clone();
         s.watch_foreground(id, Duration::from_millis(50), move |_, other, _| w.lock().unwrap().push(other));
