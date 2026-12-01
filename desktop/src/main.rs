@@ -5,8 +5,10 @@ use std::{error::Error, io::ErrorKind, net::TcpListener};
 #[cfg(debug_assertions)]
 use std::path::PathBuf;
 
+use serde::Serialize;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, webview::NewWindowResponse};
 use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_updater::UpdaterExt;
 use uuid::Uuid;
 
 fn main() {
@@ -22,6 +24,12 @@ fn main() {
                 .open_js_links_on_click(false)
                 .build(),
         )
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .invoke_handler(tauri::generate_handler![
+            app_version,
+            check_update,
+            install_update
+        ])
         .setup(setup)
         .run(tauri::generate_context!());
     if let Err(error) = result {
@@ -100,6 +108,48 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn Error>> {
         })
         .build()?;
     Ok(())
+}
+
+#[derive(Serialize)]
+struct UpdateInfo {
+    version: String,
+    notes: String,
+}
+
+#[tauri::command]
+fn app_version(app: tauri::AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
+#[tauri::command]
+async fn check_update(app: tauri::AppHandle) -> Result<Option<UpdateInfo>, String> {
+    let updater = app
+        .updater_builder()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let update = updater.check().await.map_err(|error| error.to_string())?;
+    Ok(update.map(|update| UpdateInfo {
+        version: update.version,
+        notes: update.body.unwrap_or_default(),
+    }))
+}
+
+#[tauri::command]
+async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
+    let updater = app
+        .updater_builder()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let update = updater
+        .check()
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "No update is available.".to_owned())?;
+    update
+        .download_and_install(|_, _| {}, || {})
+        .await
+        .map_err(|error| error.to_string())?;
+    tauri::process::restart(&app.env());
 }
 
 fn is_relay_url(url: &url::Url, port: u16) -> bool {

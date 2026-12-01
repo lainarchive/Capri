@@ -33,6 +33,9 @@ jobs:
         with:
           workspaces: desktop
       - uses: tauri-apps/tauri-action@v0
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: desktop
           tauriScript: npx --yes @tauri-apps/cli@2
@@ -43,6 +46,7 @@ jobs:
           path: |
             desktop/target/release/bundle/**/*.exe
             desktop/target/release/bundle/**/*.msi
+            desktop/target/release/bundle/**/*.sig
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
@@ -63,9 +67,13 @@ jobs:
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: desktop
           tauriScript: npx --yes @tauri-apps/cli@2
+          includeUpdaterJson: true
+          updaterJsonPreferNsis: true
           tagName: ${{ github.ref_name }}
           releaseName: Relay ${{ github.ref_name }}
           releaseDraft: false
