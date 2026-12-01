@@ -7,14 +7,8 @@ export type BridgeStatus = "connecting" | "open" | "closed";
 
 export const DEFAULT_BRIDGE_URL = "ws://127.0.0.1:5308/?token=dev";
 
-/** Tauri app -> `bridge_url` command; e2e -> the page's `__OMHER_BRIDGE_URL__` stand-in for that command; browser ->
- *  VITE_OMHER_BRIDGE; else the dev default. Asked again before every dial: a bridge that died and came back listens
- *  on a new port with a new token. */
+/** The browser stand-in, configured endpoint or development default. */
 export async function resolveBridgeUrl(): Promise<string> {
-  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-    const { invoke } = await import("@tauri-apps/api/core");
-    return invoke<string>("bridge_url");
-  }
   const standIn = typeof window !== "undefined" ? (window as { __OMHER_BRIDGE_URL__?: () => Promise<string> }).__OMHER_BRIDGE_URL__ : undefined;
   if (standIn) return standIn();
   const fromEnv = import.meta.env?.VITE_OMHER_BRIDGE as string | undefined;

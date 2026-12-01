@@ -3,7 +3,6 @@
 // Forget); one that did is taken off. Nothing here makes, changes or removes a profile file itself.
 import { getStore } from "../state/store";
 import { facePicture } from "../addbot/faces";
-import { openGatewaySetup } from "../addbot/connectHost";
 import { applyTemplate, sendOnce } from "../addbot/pending";
 import { roleMessage } from "../addbot/templates";
 import { addPendingStep, clearPendingStep, type PendingStep } from "./spec";
@@ -22,8 +21,6 @@ export async function runStep(bot: string, step: PendingStep): Promise<boolean> 
         const text = roleMessage(step.role, step.style, step.own);
         return !!text && (await sendOnce(bot, text));
       }
-      case "connect":
-        return await openGatewaySetup(bot);
     }
   } catch {
     return false;

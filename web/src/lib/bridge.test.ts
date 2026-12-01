@@ -1,9 +1,6 @@
 // A bridge that died and came back listens on a new port with a new token: the client asks for the URL again before
 // every dial instead of retrying the one it had.
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-
-const invoke = vi.fn<(cmd: string) => Promise<string>>();
-vi.mock("@tauri-apps/api/core", () => ({ invoke: (cmd: string) => invoke(cmd) }));
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { BridgeClient } from "./bridge";
 
@@ -38,15 +35,9 @@ const OLD = "ws://127.0.0.1:51001/?token=aaa";
 const NEW = "ws://127.0.0.1:51002/?token=bbb";
 const win = globalThis as unknown as { window?: Record<string, unknown> };
 
-beforeAll(async () => {
-  // load the mocked module once, so the client's dynamic import of it resolves within a few microtasks
-  await import("@tauri-apps/api/core");
-});
-
 beforeEach(() => {
   vi.useFakeTimers();
   FakeSocket.all = [];
-  invoke.mockReset();
 });
 
 afterEach(() => {
@@ -57,37 +48,6 @@ afterEach(() => {
 const client = () => new BridgeClient({ WebSocketImpl: FakeSocket as unknown as typeof WebSocket, minDelay: 10, maxDelay: 40 });
 
 describe("reconnect after the bridge comes back", () => {
-  it("in the app: asks the shell's bridge_url again and dials the new port, not the dead one", async () => {
-    win.window = { __TAURI_INTERNALS__: {} };
-    invoke.mockResolvedValueOnce(OLD);
-    const b = client();
-    const opened = b.connect();
-    await vi.waitFor(() => expect(FakeSocket.all.map((s) => s.url)).toEqual([OLD]));
-    FakeSocket.all[0].open();
-    await opened;
-
-    // the bridge dies; while omher starts it again the shell says so, then names the new port
-    invoke.mockRejectedValueOnce("the bridge is still starting").mockResolvedValueOnce(NEW);
-    const seen: string[] = [];
-    b.onStatus((s) => seen.push(s));
-    FakeSocket.all[0].drop();
-    expect(b.status).toBe("closed");
-    await vi.waitFor(async () => {
-      await vi.advanceTimersByTimeAsync(10);
-      expect(FakeSocket.all.map((s) => s.url)).toEqual([OLD, NEW]);
-    });
-    expect(invoke.mock.calls.map((c) => c[0])).toEqual(["bridge_url", "bridge_url", "bridge_url"]);
-
-    FakeSocket.all[1].open();
-    expect(b.status).toBe("open");
-    expect(seen).toContain("open");
-    // requests go to the new bridge
-    void b.request("bots.list").catch(() => {});
-    expect(FakeSocket.all[1].sent).toHaveLength(1);
-    expect(FakeSocket.all[0].sent).toHaveLength(0);
-    b.close();
-  });
-
   it("in the e2e page: asks the __OMHER_BRIDGE_URL__ stand-in again", async () => {
     let url = OLD;
     const standIn = vi.fn(async () => url);

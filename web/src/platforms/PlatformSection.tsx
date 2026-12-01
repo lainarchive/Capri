@@ -14,8 +14,6 @@ import { useNow } from "../elsewhere/useNow";
 import { DISCORD_PORTAL, NOT_CONNECTED, PLATFORMS_POLL_MS, botRead, fixSteps, platformName, rowDown, rowWords, statusWords, whenText, whyWords, type FixStep, type PeerWhy } from "./platforms";
 import "./platforms.css";
 import { useState } from "react";
-import { openGatewaySetup } from "../addbot/connectHost";
-import { gatewaySetupCmd } from "../addbot/templates";
 import "../bots/bots.css";
 import { RestartAction, RestartLine } from "../sidebar/RestartLine";
 import { useMates } from "../sidebar/restart";
@@ -35,71 +33,6 @@ const PLACES = Object.keys(APP_PAGES) as Place[];
  *  keeps it in the bot's own settings, omher never sees it; with no terminal to open, the command is shown), 3 Restart:
  *  ONE Restart for the section (rule 29's), with the bots that restart with it named beside it. Only for a bot on this
  *  computer. */
-export function ConnectSteps({ bot }: { bot: Bot }) {
-  const read = useStore().platforms;
-  const [opened, setOpened] = useState(false);
-  const [shown, setShown] = useState(false);
-  // Restart restarts the gateway process that serves this bot: name every other bot that goes down with it first
-  const mates = useMates(bot.name);
-  if (bot.host) return null;
-  const r = botRead(read, bot.name);
-  const state = (p: Place) => {
-    if (!r.available) return t("pf.cs.unknown");
-    const row = r.entry?.platforms.find((x) => x.platform === p);
-    return !row ? t("pf.cs.not") : row.status === "connected" ? t("pf.cs.yes") : statusWords(row);
-  };
-  const terminal = async () => {
-    const ok = await openGatewaySetup(bot.name);
-    setOpened(ok);
-    setShown(!ok);
-  };
-  return (
-    <div className="pf-add" data-testid="pf-connect">
-      <ol className="cs-steps">
-        <li className="cs-step" data-testid="pf-step-make">
-          <span className="cs-step-t">{t("pf.cs.step1")}</span>
-          <ul className="cs-list">
-            {PLACES.map((p) => (
-              <li key={p} className="cs-row" data-testid={`pf-connect-${p}`}>
-                <b className="cs-p">{platformName(p)}</b>
-                <span className="cs-st" data-testid={`pf-connect-state-${p}`}>
-                  {state(p)}
-                </span>
-                <span className="cs-acts">
-                  <button type="button" className="st-btn cs-make" data-testid={`pf-make-${p}`} onClick={() => void openExternal(APP_PAGES[p])}>
-                    {t(p === "telegram" ? "pf.cs.makeBot" : "pf.cs.makeApp")}
-                  </button>
-                </span>
-              </li>
-            ))}
-          </ul>
-        </li>
-        <li className="cs-step" data-testid="pf-step-token">
-          <span className="cs-step-t">{t("pf.cs.step2")}</span>
-          <span className="cs-acts">
-            <button type="button" className="st-btn" data-testid="pf-token" onClick={() => void terminal()}>
-              {t("pf.cs.token")}
-            </button>
-          </span>
-          <p className="bp-note">{t("pf.cs.tokenWhere")}</p>
-          {opened && <span data-testid="pf-connect-opened">{t("pf.connectOpened")}</span>}
-          {shown && <span data-testid="pf-connect-run">{tx("pf.connectRun", { cmd: <code>{gatewaySetupCmd(bot.name)}</code> })}</span>}
-        </li>
-        <li className="cs-step" data-testid="pf-step-restart">
-          <span className="cs-step-t">{t("pf.cs.step3")}</span>
-          <span className="cs-acts cs-restart">
-            <RestartAction bot={bot} label={t("pf.cs.restart")} testId="pf-restart" />
-            <span className="bp-note" data-testid="pf-restart-scope">
-              {mates.length ? t("pf.cs.restartWith", { name: bot.display_name, list: listText(mates.map((m) => m.display_name)) }) : t("pf.cs.restartAlone", { name: bot.display_name })}
-            </span>
-          </span>
-          <RestartLine bot={bot} testId="pf-restart-line" />
-        </li>
-      </ol>
-    </div>
-  );
-}
-
 /** The sidebar row's platforms from what OMH last said, judged against the clock: it re-renders every
  *  PLATFORMS_POLL_MS, so a reconnect crosses ROW_RECONNECT_MS onto the row with no new answer. */
 export function RowPlatforms({ bot, read }: { bot: string; read: PlatformsRead | null }) {

@@ -15,7 +15,6 @@ import { pickTitle } from "./titles";
 import { TermRowMark, fgName } from "./TermRowMark";
 import { flowing, useTermFace, termActs } from "./termActivity";
 import { useAgentState } from "./agentState";
-import { usePendingRequests } from "./termShare";
 import { useSessions } from "./sessions";
 
 /** What the harness's own files say about its conversation (`cli.title`): title, model, start. Re-read while the
@@ -54,11 +53,10 @@ function useLiveState(rec: SessionRec): { key: Key; cls: string } | null {
   const ss = useSessions();
   const running = rec.status === "running" && !rec.paused;
   const { act, now } = useTermFace(rec.id, rec.startedAt, running);
-  const asked = usePendingRequests().some((r) => r.sessionId === rec.id);
   // what its Claude Code or Codex says it does (agentState.ts), as the header and the row read it
   const agentSt = useAgentState(rec.id);
   if (!running) return null;
-  const st = asked ? "bell" : termStatus({ status: rec.status, exitCode: rec.exitCode, busy: flowing(act, now) }, ss.unseen[rec.id], agentSt);
+  const st = termStatus({ status: rec.status, exitCode: rec.exitCode, busy: flowing(act, now) }, ss.unseen[rec.id], agentSt);
   return st === "busy" ? { key: "ss.working", cls: "busy" } : st === "bell" ? { key: "ss.needsYou", cls: "needs" } : { key: "ss.ready", cls: "idle" };
 }
 

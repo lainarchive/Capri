@@ -34,8 +34,8 @@ const SPEC: BotSpec = { name: "ops-bot", face: "pudding", role: "Watches deploys
 
 describe("BotSpec", () => {
   it("gives the steps after create in order, and the picture only when it is not the name's own face", () => {
-    expect(stepsOf(SPEC, "kitty").map((s) => s.id)).toEqual(["picture", "template", "message", "connect"]);
-    expect(stepsOf(SPEC, "pudding").map((s) => s.id)).toEqual(["template", "message", "connect"]);
+    expect(stepsOf(SPEC, "kitty").map((s) => s.id)).toEqual(["picture", "template", "message"]);
+    expect(stepsOf(SPEC, "pudding").map((s) => s.id)).toEqual(["template", "message"]);
     expect(stepsOf({ ...SPEC, face: null, template: "", role: "", style: null, connect: "none" }, "kitty")).toEqual([]);
   });
 
@@ -46,22 +46,20 @@ describe("BotSpec", () => {
     }
     expect(pendingSteps("ops-bot")).toEqual(stepsOf(SPEC, "kitty"));
     // one per id: a second one replaces the first
-    addPendingStep("ops-bot", { id: "connect", place: "discord" });
-    expect(pendingSteps("ops-bot").filter((s) => s.id === "connect")).toEqual([{ id: "connect", place: "discord" }]);
-    for (const bad of [null, 3, {}, { id: "picture", face: "dragon" }, { id: "template", template: "../x" }, { id: "connect", place: "none" },
-      { id: "connect", place: "irc" }, { id: "message", role: 1, style: null, own: "" }, { id: "message", role: "", style: "loud", own: "" }, { id: "rm" }])
+    for (const bad of [null, 3, {}, { id: "picture", face: "dragon" }, { id: "template", template: "../x" }, { id: "connect", place: "irc" },
+      { id: "message", role: 1, style: null, own: "" }, { id: "message", role: "", style: "loud", own: "" }, { id: "rm" }])
       expect(parseStep(bad), JSON.stringify(bad)).toBeNull();
-    expect(parseStore({ a: [{ id: "picture", face: "nope" }], b: "x", c: [{ id: "connect", place: "slack" }] })).toEqual({ c: [{ id: "connect", place: "slack" }] });
+    expect(parseStore({ a: [{ id: "picture", face: "nope" }], b: "x", c: [{ id: "connect", place: "slack" }] })).toEqual({});
   });
 
   it("clears one step, and a deleted bot's whole list", () => {
-    addPendingStep("a", { id: "connect", place: "slack" });
+    addPendingStep("a", { id: "template", template: "inbox-triage" });
     addPendingStep("a", { id: "picture", face: "cloud" });
-    addPendingStep("b", { id: "connect", place: "telegram" });
-    clearPendingStep("a", "connect");
+    addPendingStep("b", { id: "template", template: "other" });
+    clearPendingStep("a", "template");
     expect(pendingSteps("a")).toEqual([{ id: "picture", face: "cloud" }]);
     clearPendingStep("a", "picture");
-    expect(JSON.parse(mem.get(PENDING_STEPS_KEY)!)).toEqual({ b: [{ id: "connect", place: "telegram" }] });
+    expect(JSON.parse(mem.get(PENDING_STEPS_KEY)!)).toEqual({ b: [{ id: "template", template: "other" }] });
     forgetBot("b");
     expect(JSON.parse(mem.get(PENDING_STEPS_KEY)!)).toEqual({});
   });
@@ -69,9 +67,9 @@ describe("BotSpec", () => {
   it("moves New bot's old pending templates into pending steps once, then removes the old store", () => {
     mem.set(OLD_TEMPLATES_KEY, JSON.stringify({ "mail-bot": "inbox-triage", bad: "../../x", "ops-bot": 7 }));
     mem.set(PENDING_STEPS_KEY, JSON.stringify({ "mail-bot": [{ id: "connect", place: "slack" }] }));
-    expect(readSteps()).toEqual({ "mail-bot": [{ id: "connect", place: "slack" }, { id: "template", template: "inbox-triage" }] });
+    expect(readSteps()).toEqual({ "mail-bot": [{ id: "template", template: "inbox-triage" }] });
     expect(mem.has(OLD_TEMPLATES_KEY)).toBe(false);
-    expect(JSON.parse(mem.get(PENDING_STEPS_KEY)!)["mail-bot"]).toHaveLength(2);
+    expect(JSON.parse(mem.get(PENDING_STEPS_KEY)!)["mail-bot"]).toHaveLength(1);
     // an unreadable old store migrates nothing and is still removed
     mem.set(OLD_TEMPLATES_KEY, "{nope");
     expect(readSteps()["mail-bot"]).toHaveLength(2);

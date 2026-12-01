@@ -5,10 +5,9 @@
 //
 // - an agent that works: its terminal's output means work or it reports progress (termActivity.ts `flowing`), its
 //   Claude Code or Codex says it works (agentState.ts), or its chat runs a turn;
-// - an agent waiting on the person: its chat holds an open approval or question, a bot asks to type into its
-//   terminal (termShare.ts), or its terminal's Claude Code or Codex waits on a permission dialog or a question (on its
-//   screen or in its own words: termAsks.ts). A terminal waiting on a dialog is named as waiting even while its
-//   screen redraws;
+// - an agent waiting on the person: its chat holds an open approval or question, or its terminal's Claude Code or Codex
+//   waits on a permission dialog or a question (on its screen or in its own words: termAsks.ts). A terminal waiting
+//   on a dialog is named as waiting even while its screen redraws;
 // - a session reporting background work (Claude Code's own count: subagents and commands it runs in the background);
 // - a Shell row that runs a command: a program other than the shell is in its foreground (fg.ts `other`) and it is no
 //   agent CLI (an agent CLI stays in front even while idle, so it counts only by the cases above), or it prints as
@@ -17,8 +16,7 @@
 // Bot chats are not named: their turns run in the bot's own Hermes, which an omher restart does not stop. Nor, as at
 // risk, are the TERMINALS rows Restart to update keeps running (rule 69: Settings › Terminal "Keep running across
 // updates", macOS): the prompt names them apart, as going on through the restart (`keepLine`), so what it warns about
-// is only what the restart will interrupt. A conversation being moved to another computer (rule 70) is named on a line
-// of its own (`moveLine`): the restart cuts the move short, and its row is not counted among the sessions at risk.
+// is only what the restart will interrupt.
 import { t, type Key } from "../i18n";
 import { folderName, isShell, termCli, type AgentMode, type SessionRec } from "../sessions/agents";
 import { flowing, type TermAct } from "../sessions/termActivity";
@@ -59,7 +57,6 @@ export function restartRisks(i: RiskInput): Risk[] {
   const out: Risk[] = [];
   for (const rec of i.list) {
     if (rec.status !== "running" && rec.status !== "starting") continue;
-    if (rec.moving) continue; // named by `moveLine`
     const mode = i.modeOf(rec);
     if (mode !== "terminal" && mode !== "chat") continue;
     const a = i.act(rec.id);
@@ -86,13 +83,6 @@ export function keepLine(kept: readonly Risk[]): string {
   if (!kept.length) return "";
   const what = riskName(kept[0]!);
   return kept.length === 1 ? t("update.keeps", { what }) : t("update.keepsN", { what, n: kept.length - 1 });
-}
-
-/** The prompt's line for a conversation being moved to another computer (rule 70: one at a time): the restart cuts it
- *  short. "" when none moves. */
-export function moveLine(list: readonly SessionRec[]): string {
-  const m = list.find((r) => r.moving);
-  return m ? t("update.moving", { computer: m.moving! }) : "";
 }
 
 /** The line's start for one named session, and for one and more. */

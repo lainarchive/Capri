@@ -19,7 +19,6 @@ import { useStore } from "../state/store";
 import { listText, t } from "../i18n";
 import { Spinner } from "../ui";
 import { platformName } from "../platforms/platforms";
-import { ConnectSteps } from "../platforms/PlatformSection";
 import { withBridge } from "../addbot/bots";
 import { useServerMode } from "../app/remote";
 import { RestartAction, RestartLine } from "../sidebar/RestartLine";
@@ -338,7 +337,6 @@ export function WhereToReply({ bot }: { bot: Bot }) {
         <details className="wr-adv" data-testid="wr-adv">
           <summary>{t("wr.adv")}</summary>
           <p className="bp-note">{t("wr.advWhy")}</p>
-          <ConnectSteps bot={bot} />
         </details>
       </div>
     </>

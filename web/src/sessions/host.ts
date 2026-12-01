@@ -242,18 +242,6 @@ export class TauriHost implements SessionHost {
     exit.onmessage = (c) => onExit(c);
     return invoke<number>("session_start", { agent, cwd, sessionId: sessionId ?? null, resume: resume ?? null, link: link ?? null, account: account ?? null, hooks: hooks === true, cols, rows, onData: data, onExit: exit });
   }
-  async rtermStart(on: string, link: string, cols: number, rows: number, onData: (d: Uint8Array) => void, onExit: (c: number | null) => void, moved?: MovedConv) {
-    const { invoke, Channel } = await this.core();
-    const data = new Channel<ArrayBuffer>();
-    data.onmessage = (b) => onData(new Uint8Array(b));
-    const exit = new Channel<number | null>();
-    exit.onmessage = (c) => onExit(c);
-    return invoke<number>("rterm_start", { on, link, cols, rows, moved: moved ?? null, onData: data, onExit: exit });
-  }
-  async rtermEnd(on: string, link: string) {
-    const { invoke } = await this.core();
-    return invoke<boolean>("rterm_end", { on, link });
-  }
   async keptAttach(link: string, remote: boolean, onData: (d: Uint8Array) => void, onExit: (c: number | null) => void) {
     const { invoke, Channel } = await this.core();
     const data = new Channel<ArrayBuffer>();
@@ -261,14 +249,6 @@ export class TauriHost implements SessionHost {
     const exit = new Channel<number | null>();
     exit.onmessage = (c) => onExit(c);
     return invoke<{ id: number; cols: number; rows: number; started?: number }>("kept_attach", { link, remote, onData: data, onExit: exit });
-  }
-  async moveCheck(on: string, conv: string, pty: number) {
-    const { invoke } = await this.core();
-    return invoke<MoveChecked>("move_check", { on, conv, pty });
-  }
-  async moveSend(on: string, conv: string, pty: number) {
-    const { invoke } = await this.core();
-    return invoke<MoveSent>("move_send", { on, conv, pty });
   }
   async chatStart(agent: AgentId, cwd: string, onEvent: (ev: ChatEvent) => void, resume?: string, account?: string, session?: string) {
     const { invoke, Channel } = await this.core();

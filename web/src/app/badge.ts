@@ -6,7 +6,6 @@
 import { useEffect } from "react";
 import { selectAsks, selectUnreadTotal, useStore } from "../state/store";
 import { getHost } from "../sessions/host";
-import { usePendingRequests } from "../sessions/termShare";
 import { useTermAsks } from "../sessions/termAsks";
 
 /** The number shown: every open ask, at most 99 (the Dock cuts longer labels). */
@@ -14,11 +13,9 @@ export const badgeCount = (asks: number) => Math.min(Math.max(0, asks), 99);
 
 export function useAsksBadge(): void {
   const s = useStore();
-  // a bot waiting to type into a terminal waits on the person too
-  const bots = usePendingRequests().length;
   // a terminal agent stopped on its permission dialog or a choice menu
   const terms = useTermAsks().length;
-  const n = badgeCount(selectAsks(s).length + selectUnreadTotal(s) + bots + terms);
+  const n = badgeCount(selectAsks(s).length + selectUnreadTotal(s) + terms);
   useEffect(() => {
     void getHost()
       .badge(n)

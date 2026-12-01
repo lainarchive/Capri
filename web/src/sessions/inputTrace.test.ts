@@ -221,12 +221,9 @@ describe("every writer to a terminal's program goes through writePty", () => {
 
   it("no other code writes: every write form in the page is one listed here", () => {
     // A new write must be added here on purpose. The pty hosts' `write` is reached only from writePty; the others
-    // write elsewhere: xterm's screen (engine.ts, the Terminal preview, the read-only viewer in sessions.ts), the
-    // TERMINALS status files bots read (termShare.ts's host, rule 34, which is not a terminal's input), the key hold's
-    // own write function (termDeliver.ts, handed writePty by sessions.ts), and the hosts' own definitions of `write`.
+    // write elsewhere: xterm's screen (engine.ts, the Terminal preview, the read-only viewer in sessions.ts), and
+    // the hosts' own definitions of `write`.
     expect(writeCalls()).toEqual(EXPECTED_WRITES);
-    const share = readFileSync(join(SRC, "sessions", "termShare.ts"), "utf-8");
-    expect(share).toMatch(/await host\.write\(rec\.linkId!, s\)/);
   });
 
   it("the shell's write command is invoked only by the two hosts, in any quote", () => {
@@ -270,16 +267,14 @@ const EXPECTED_WRITES: Record<string, number> = {
   "terminal/host.ts": 3,
   // writePty itself: its parameter type, the call, and a comment
   "sessions/inputTrace.ts": 3,
-  // the key hold's write function (sessions.ts hands it writePty): Enter and the held keys
-  "sessions/termDeliver.ts": 2,
+  // local terminal's input safety checks
+  "sessions/termDeliver.ts": 0,
   // xterm's own screen: the read-only viewer, and a comment
   "sessions/sessions.ts": 2,
   "sessions/term/engine.ts": 6,
   "settings/terminal/TermPreview.tsx": 1,
   // a comment naming panelTrace's write
   "terminal/terms.ts": 1,
-  // the TERMINALS status files bots read (rule 34), not a terminal's input: the interface, two hosts, the call
-  "sessions/termShare.ts": 4,
   // localStorage helpers named `write`
   "lib/power.ts": 4,
   "onboarding/omhPrompt.ts": 3,

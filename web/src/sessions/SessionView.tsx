@@ -30,7 +30,6 @@ import { SessionFace } from "./SessionFace";
 import { agentDef, agentLabel, continues, GONE, isCustom, isGone, STOPS_BACKGROUND, draftOpen, folderChoices, folderName, hermesOnly, missingNote, opensAs, parentPath, sessionMode, termFallbackName, termMarkAgent, terminalNote, termStatus, tildePath, type AgentId, type OpenAs, type SessionRec, type Unseen } from "./agents";
 import { flowing, useTermFace } from "./termActivity";
 import { useAgentState } from "./agentState";
-import { usePendingRequests } from "./termShare";
 import { pickTitle } from "./titles";
 import { t as tr, tx, type Key } from "../i18n";
 import { windowWatched } from "../lib/notify";
@@ -50,7 +49,6 @@ import { closeLone, leaveSplit, pressPane, SplitView, splitWith, useSplit, useSp
 import { getSplit, groupOf } from "./splitState";
 import { mergePartner, mergeTargetAt, pressToSplit } from "./splitDrag";
 import { isCopyLinkKey, LINK_COPIED_EVENT } from "./termLink";
-import { TermShareCards } from "./TermShareCard";
 
 const STATUS: Record<string, Key> = { starting: "ss.starting", running: "ss.running", exited: "ss.ended", failed: "ss.couldNotStart" };
 
@@ -129,7 +127,6 @@ function TerminalPane({ rec, splits }: { rec: SessionRec; splits?: boolean }) {
           {t("tlink.copied")}
         </div>
       )}
-      <TermShareCards sessionId={rec.id} title={pickTitle(rec, termFallbackName(rec, getSessions().getState().agents)).title} />
     </div>
   );
 }
@@ -646,8 +643,6 @@ function TerminalIdle({ rec }: { rec: SessionRec }) {
     <div className="pane ss-chat ss-idle" data-testid="session-idle" data-session={rec.id}>
       {rec.paused ? <PausedHistory rec={rec} /> : <div className="chat-empty">{tr("ss.agentEnded", { agent: label })}</div>}
       {rec.paused ? <Paused rec={rec} /> : <Ended rec={rec} />}
-      {/* a bot's request waits here too: Deny, or Resume and send (termShare.ts) */}
-      <TermShareCards sessionId={rec.id} title={pickTitle(rec, termFallbackName(rec, getSessions().getState().agents)).title} />
     </div>
   );
 }
@@ -855,10 +850,9 @@ function SessionModel({ rec, options, note }: { rec: SessionRec; options: ModelO
  *  with a still dot. A process that is alive but idle at its prompt is not shown as busy. */
 function TermHeadState({ rec, unseen }: { rec: SessionRec; unseen: Unseen | undefined }) {
   const { act, now } = useTermFace(rec.id, rec.startedAt, true);
-  const asked = usePendingRequests().some((r) => r.sessionId === rec.id);
   // what its Claude Code or Codex says it does (agentState.ts)
   const agentSt = useAgentState(rec.id);
-  const st = asked ? "bell" : termStatus({ status: rec.status, exitCode: rec.exitCode, busy: flowing(act, now) }, unseen, agentSt);
+  const st = termStatus({ status: rec.status, exitCode: rec.exitCode, busy: flowing(act, now) }, unseen, agentSt);
   const [cls, key]: [string, Key] = st === "busy" ? ["running", "ss.working"] : st === "bell" ? ["running idle needs", "ss.needsYou"] : ["running idle", "ss.ready"];
   const text = tr(key);
   return (

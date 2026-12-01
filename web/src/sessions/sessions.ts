@@ -53,7 +53,7 @@ import { modeKnown, remoteOnly } from "../app/remote";
 import { folderKey, getStore, notifyEnabled, notifySessionEvent, notifySessionNote, onBridgeEvent, selectAsks, setChatRoute, setSessionKeyLookup, setTermAskOpen, type OutFile, type SentFile, type Store } from "../state/store";
 import { ASK_AGENTS, createAskDebounce, menuKeys, onceOnly, screenAsk, screenMenu, screenPicks, type ScreenAskKind, type ScreenMenu } from "./term/screenAsk";
 import { BOX_AGENTS, boxScreen, inputBox } from "./term/inputBox";
-import { cleanPrompt, createKeyHold, HOLD_MAX_MS, leavesDraft, passiveReport, type FreshFront, type KeyHold, type Look } from "./termDeliver";
+import { leavesDraft, passiveReport } from "./termDeliver";
 import { keyOrPaste, writePty, type TraceMeta, type Writer } from "./inputTrace";
 import { clearTermAsk, markTermAskUnsent, notifyTermAsk, screenAskOf, setTermAsk, termAsks, type TermAskMenu } from "./termAsks";
 import { agentStateOf, needsYou, startAgentStatePoll, STATE_AGENTS } from "./agentState";
@@ -190,10 +190,6 @@ interface Term {
   rev: number;
   /** The person's last key left a line unfinished (termDeliver.ts `leavesDraft`). */
   draftKey: boolean;
-  /** A bot prompt's delivery is between its paste and its Enter (`typeAllowed`): the person's keys wait here, in order,
-   *  and go to the program right after the Enter (or when the hold ends without one, at most HOLD_MAX_MS:
-   *  termDeliver.ts `createKeyHold`). */
-  keyHold?: KeyHold;
 }
 
 /** The PTY calls a terminal makes once its program runs. */
@@ -2282,10 +2278,8 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
       const wire = (term: Terminal) => {
         term.onData((d) => {
           if (tt.hostId === null || tt.closed || tt.held) return;
-          // the terminal's own reports go at once; the person's input waits while a bot prompt's delivery holds it
-          // (from its paste to its Enter: typeAllowed), and is otherwise counted for the delivery's checks
+          // the terminal's own reports go at once; the person's input updates the line state
           if (!passiveReport(d)) {
-            if (tt.keyHold?.take(d)) return;
             tt.rev++;
             tt.draftKey = leavesDraft(d);
           }
@@ -2448,78 +2442,10 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
     // a row on another computer: a path of this computer names nothing there (rule 68)
     if (!t || t.hostId === null || t.closed || t.held || isRemote(rec(id))) return;
     pressed(id, t);
-    // while a bot prompt's delivery holds the person's keys, the path is held with them (typeAllowed)
-    if (t.keyHold?.take(text)) return t.term.focus();
     t.rev++;
     t.draftKey = true;
     await omherTypes(id, t.io, t.hostId, text, "drop");
     t.term.focus();
-  };
-
-  /** Type a bot's prompt the person allowed (termShare.ts: the card's Allow, each request its own) into session `id`'s
-   *  terminal, in the steps termDeliver.ts takes it through. `paste`: the prompt alone, as one bracketed paste when the
-   *  program turned that on (a parked terminal keeps the mode it had: term/engine.ts `bracketedPaste`), else as typed
-   *  and only when it is one line; from then on the person's keys (and a dropped file's path) in this terminal are held
-   *  (`keyHold`); `rev` is the terminal's input count from before the write (termDeliver.ts compares it). `enter`:
-   *  Enter as its own write, then, once it resolved, the held keys. `text`: the held keys' safe part only, no Enter
-   *  (the echo never showed; termDeliver.ts `safeText`). `drop`: none of them (a dialog came up, the program changed,
-   *  the terminal stopped). A terminal that no longer takes input (closed, in its undo window) gets nothing at all,
-   *  whatever the part. `dropped`: keys of the person's were not sent. Control characters and invisible format
-   *  characters never reach the program (the prompt is cleaned before and here). Nothing else calls this. */
-  const typeAllowed = async (id: string, part: "paste" | "enter" | "text" | "drop", prompt = ""): Promise<{ rev: number | null; dropped: boolean }> => {
-    const none = { rev: null, dropped: false };
-    const t = terms.get(id);
-    if (!t) return none;
-    const live = () => t.hostId !== null && !t.closed && !t.held;
-    if (part !== "paste") {
-      const hold = t.keyHold;
-      if (!hold) return none;
-      // keys keep going to the hold until it has written what it sends, so none overtakes them
-      const how = live() ? part : "drop";
-      const r = await hold.end(how);
-      if (t.keyHold === hold) t.keyHold = undefined;
-      return { rev: how === "enter" && r.ok ? t.rev : null, dropped: r.dropped };
-    }
-    // a row on another computer takes no bot prompt: `ssh` is in front, and what runs behind it cannot be seen (rule 68)
-    if (!live() || t.keyHold?.holding() || isRemote(rec(id))) return none;
-    const text = cleanPrompt(prompt);
-    if (!text.trim()) return none;
-    const bracketed = bracketedPaste(t.raw);
-    if (!bracketed && text.includes("\n")) return none;
-    // a prompt typed first: the restore line is not typed after it (typeRestore)
-    if (t.restore !== undefined) dropRestore(id, t);
-    const pty = t.hostId!;
-    // the hold writes only while this terminal may still be typed into: not once it closed into its undo window, its
-    // program was replaced or the computer's session started ending
-    const open = () => terms.get(id) === t && t.hostId === pty && !t.closed && !t.held && !sessionEnding();
-    t.keyHold = createKeyHold((d, part) => omherTypes(id, t.io, pty, d, part === "enter" ? "prompt" : "held"), (fn, ms) => setTimeout(fn, ms), (h) => clearTimeout(h as ReturnType<typeof setTimeout>), HOLD_MAX_MS, open);
-    const rev = t.rev;
-    return omherTypes(id, t.io, pty, bracketed ? `\x1b[200~${text}\x1b[201~` : text, "prompt").then(() => ({ rev, dropped: false }), () => none);
-  };
-
-  /** A fresh look at the program in front of session `id`'s terminal, right before a bot's prompt is pasted or
-   *  submitted there (termDeliver.ts `FreshFront`): for the shell, whether it is itself in front now
-   *  (`session_shell_in_front`, as typeRestore asks: only the pty id goes out, only that answer comes back); for Claude
-   *  Code or Codex, the conversation it holds now, asked as findFgId asks (only the pty id goes out, only a UUID comes
-   *  back). Any other program: nothing to ask. Null when the terminal takes no input. Reads only. */
-  const deliverFront = async (id: string): Promise<FreshFront | null> => {
-    const r = rec(id);
-    const t = terms.get(id);
-    if (!r || !t || t.hostId === null || t.closed || t.held) return null;
-    const pty = t.hostId;
-    // a row on another computer is `ssh`, never the shell (rterm.ts RTERM): the delivery refuses it
-    const agent = isRemote(r) ? RTERM : (termMarkAgent(r) ?? SHELL);
-    if (agent === SHELL) {
-      const alone = await getShellHost().shellInFront(pty).then(
-        (v) => v,
-        () => null,
-      );
-      return alone === null ? {} : { other: !alone };
-    }
-    const ask = agent === "claude" ? host.claudeConversation : agent === "codex" ? host.codexConversation : undefined;
-    if (!ask) return {};
-    const got = await ask.call(host, pty).catch(() => null);
-    return { conv: isUuid(got) ? got.toLowerCase() : null };
   };
 
   /** When each row's dialog was last answered from its card (ANSWER_GAP_MS). */
@@ -2539,7 +2465,7 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
   const answerTermAsk = async (id: string, menuKey: string, pick: number | "dismiss"): Promise<boolean> => {
     const t = terms.get(id);
     const r = rec(id);
-    if (!t || !r || t.hostId === null || t.closed || t.held || t.keyHold?.holding() || isRemote(r)) return false;
+    if (!t || !r || t.hostId === null || t.closed || t.held || isRemote(r)) return false;
     const agent = termMarkAgent(r);
     const look = () => {
       const term = t.term;
@@ -2577,7 +2503,7 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
       return omherTypes(id, t.io, pty, d, "answer");
     };
     // still this terminal, the same program, taking input, and no bot prompt's keys held
-    const same = () => terms.get(id) === t && t.run === run && !t.closed && !t.held && t.hostId === pty && !t.keyHold?.holding();
+    const same = () => terms.get(id) === t && t.run === run && !t.closed && !t.held && t.hostId === pty;
     const wait = (ms: number) => new Promise((res) => setTimeout(res, ms));
     /** The same menu shows its cursor on option `n` within ANSWER_STEP_MS. */
     const cursorOn = async (n: number) => {
@@ -2619,44 +2545,6 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
     } catch {
       return false;
     }
-  };
-
-  /** One look at session `id`'s terminal for a bot prompt's delivery (termDeliver.ts `Look`): whether it takes input,
-   *  the program in front (its kind, the conversation omher knows it holds, which run), bracketed paste, an open IME
-   *  composition, the working signal, the person's last key, and, read from omher's own buffer only when asked, whether a
-   *  dialog or menu is on screen and what the input box holds. Reads only; null when the session is gone. */
-  const deliverLook = (id: string): Look | null => {
-    const r = rec(id);
-    if (!r) return null;
-    const t = terms.get(id);
-    const runs = !!t && t.hostId !== null && !t.closed;
-    // a row on another computer is `ssh`, never the shell (rterm.ts RTERM): the delivery refuses it
-    const agent = isRemote(r) ? RTERM : (termMarkAgent(r) ?? SHELL);
-    const act = termActs.get(id);
-    return {
-      running: runs && !t!.held,
-      // a Shell row: whether the foreground watcher last saw a program other than the shell in front (termDeliver.ts)
-      front: { agent, conv: (r.fgAgent ? r.fgSession : r.agentSession) || undefined, run: runs ? t!.run : -1, ...(agent === SHELL && act.fgOther ? { other: true, ...(act.fgUnsure ? { unsure: true } : {}) } : {}) },
-      bracketed: !!t && bracketedPaste(t.raw),
-      composing: !!t?.el.querySelector(".composition-view.active"),
-      working: flowing(act, Date.now()),
-      agent: agentStateOf(id) ?? null,
-      keyAt: act.keyAt ?? 0,
-      draftKey: !!t?.draftKey,
-      rev: t?.rev ?? 0,
-      holding: !!t?.keyHold?.holding(),
-      screen: () => {
-        const term = t!.term;
-        const b = term.buffer.active;
-        const lines: string[] = [];
-        for (let y = 0; y < term.rows; y++) lines.push(b.getLine(b.baseY + y)?.translateToString(true) ?? "");
-        const box = BOX_AGENTS.includes(agent) ? inputBox(boxScreen(term), agent) : null;
-        // Claude Code and Codex: only their input box shows the paste (not found: not seen yet); any other program:
-        // the lines at the cursor
-        const shown = box ? (box.found ? box.text : null) : lines.slice(Math.max(0, b.cursorY - 5), b.cursorY + 1).join("\n");
-        return { dialog: screenPicks(lines, agent), box, shown };
-      },
-    };
   };
 
   /** Session `id`'s restore line will not be typed: it and what its row kept for it go. */
@@ -3481,15 +3369,7 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
     send,
     sendFiles,
     dropOnTerminal,
-    typeAllowed,
-    deliverLook,
-    deliverFront,
     answerTermAsk,
-    /** Session `id`'s terminal program runs and takes input now (what `typeAllowed` needs). */
-    canType: (id: string): boolean => {
-      const t = terms.get(id);
-      return !!t && t.hostId !== null && !t.closed && !t.held;
-    },
     /** The ↵ ↓ × buttons of a waiting message (steer queue sessions): Send now or Steer, Edit, Delete. */
     queuePick,
     /** Esc / Stop: the agent's own interrupt. */

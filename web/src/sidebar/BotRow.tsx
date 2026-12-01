@@ -15,7 +15,6 @@ import { useMates } from "./restart";
 import { SshMarker } from "../peers/SshMarker";
 import type { RowDrag } from "./useRowDrag";
 import { NewThreadIcon } from "../threads/NewThreadIcon";
-import { termLinkText } from "../sessions/termShare";
 import { DeleteBotDialog, useDeleteBlock } from "../bots/DeleteBot";
 
 /** The newest thing said in a bot's threads: when, and the line. The bot row shows it when it is newer than the main
@@ -79,7 +78,7 @@ function LiveStep({ chat, text }: { chat: Chat | undefined; text: string }) {
  *  terminal's title (as its chip reads), never the raw `omher://terminal/…` address. */
 export const plain = (raw: string) => {
   const { text, paths } = splitMedia(raw);
-  return text ? flat(termLinkText(text)) : paths.map(fileName).join(", ");
+  return text ? flat(text) : paths.map(fileName).join(", ");
 };
 const flat = (t: string) =>
   t

@@ -7,7 +7,7 @@
 // only: an empty or unreadable store offers nothing. The edits a bot's page sends later (role, speech style) are built
 // here too, and so is the typed-name check of Delete bot (BOUNDARY rule 76).
 import { isFaceId, type FaceId } from "../ui/Avatar";
-import { CONNECTS, oneLine, PROFILE_NAME, quoted, roleMessage, STYLE_LINE, STYLES, type Connect, type Style } from "../addbot/templates";
+import { oneLine, PROFILE_NAME, quoted, roleMessage, STYLE_LINE, STYLES, type Connect, type Style } from "../addbot/templates";
 
 /** What a person asks for when they make a bot; edits change one field of it at a time. */
 export interface BotSpec {
@@ -25,15 +25,14 @@ export interface BotSpec {
 }
 
 /** The steps after `bots.create`, in the order they run. `create` (with its `description`) is the bridge's own run. */
-export const STEP_IDS = ["picture", "template", "message", "connect"] as const;
+export const STEP_IDS = ["picture", "template", "message"] as const;
 export type StepId = (typeof STEP_IDS)[number];
 export type Place = Exclude<Connect, "none">;
 
 export type PendingStep =
   | { id: "picture"; face: FaceId }
   | { id: "template"; template: string }
-  | { id: "message"; role: string; style: Style | null; own: string }
-  | { id: "connect"; place: Place };
+  | { id: "message"; role: string; style: Style | null; own: string };
 
 const TEMPLATE_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
@@ -43,7 +42,6 @@ export function stepsOf(spec: BotSpec, nameFace: FaceId): PendingStep[] {
   if (spec.face && spec.face !== nameFace) out.push({ id: "picture", face: spec.face });
   if (spec.template) out.push({ id: "template", template: spec.template });
   if (roleMessage(spec.role, spec.style, spec.own)) out.push({ id: "message", role: oneLine(spec.role), style: spec.style, own: oneLine(spec.own) });
-  if (spec.connect !== "none") out.push({ id: "connect", place: spec.connect });
   return out;
 }
 
@@ -61,8 +59,6 @@ export function parseStep(v: unknown): PendingStep | null {
       if (typeof o.role !== "string" || typeof o.own !== "string" || style === undefined) return null;
       return { id: "message", role: oneLine(o.role), style, own: oneLine(o.own) };
     }
-    case "connect":
-      return typeof o.place === "string" && o.place !== "none" && (CONNECTS as readonly string[]).includes(o.place) ? { id: "connect", place: o.place as Place } : null;
     default:
       return null;
   }

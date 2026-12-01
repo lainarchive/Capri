@@ -9,14 +9,12 @@ import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } fro
 import type { Bot } from "../lib/protocol";
 import { t, tx, type Key } from "../i18n";
 import { sendOnce } from "../addbot/pending";
-import { checkLine, gatewaySetupCmd, LINE_MAX, oneLine, STYLES, type Style } from "../addbot/templates";
+import { checkLine, LINE_MAX, oneLine, STYLES, type Style } from "../addbot/templates";
 import { clearPendingStep, pendingSteps, roleChangeMessage, STEPS_EVENT, styleChangeMessage, type PendingStep } from "./spec";
 import { runAndRecord } from "./steps";
 import "./bots.css";
 
 const STYLE_KEY: Record<Style, Key> = { polite: "nb.style.polite", casual: "nb.style.casual", english: "nb.style.english", own: "nb.style.own" };
-const PLACE_KEY = { slack: "nb.connect.slack", discord: "nb.connect.discord", telegram: "nb.connect.telegram" } as const;
-
 const subscribe = (f: () => void) => {
   window.addEventListener(STEPS_EVENT, f);
   window.addEventListener("storage", f);
@@ -33,14 +31,12 @@ export function usePendingSteps(bot: string): PendingStep[] {
 }
 
 /** One pending step in words. */
-export function stepLine(bot: string, step: PendingStep): ReactNode {
+export function stepLine(step: PendingStep): ReactNode {
   switch (step.id) {
     case "picture":
       return t("ps.picture");
     case "message":
       return t("ps.message");
-    case "connect":
-      return tx("ps.connect", { place: t(PLACE_KEY[step.place]), cmd: <code>{gatewaySetupCmd(bot)}</code> });
     case "template":
       return t("ps.template", { id: step.template });
   }
@@ -72,7 +68,7 @@ export function PendingSteps({ bot }: { bot: Bot }) {
         {steps.map((step) => (
           <li key={step.id} className="ps-row" data-testid={`bp-pending-${step.id}`}>
             <span className="ps-l">
-              {stepLine(bot.name, step)}
+              {stepLine(step)}
               {failed.includes(step.id) && <span className="ps-bad">{t("ps.stillFailed")}</span>}
             </span>
             <button type="button" className="st-btn" data-testid={`bp-pending-forget-${step.id}`} disabled={busy !== null} onClick={() => clearPendingStep(bot.name, step.id)}>
