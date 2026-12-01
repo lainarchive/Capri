@@ -53,10 +53,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindowBuilder, WindowEvent};
-use tauri_plugin_opener::OpenerExt;
-use url::Url;
+use tauri::{AppHandle, Manager, Runtime, WebviewWindowBuilder, WindowEvent};
 
 /// The file is about a hundred bytes; anything larger is not one omher wrote.
 pub const MAX_FILE: u64 = 4096;
@@ -488,9 +485,8 @@ fn seen<R: Runtime>(w: &tauri::WebviewWindow<R>, positions: bool) -> Option<Seen
 }
 
 /// Make the main window from the config, at the saved frame when there is a usable one, and start saving it.
-pub fn make_main<R: Runtime>(app: &AppHandle<R>, home: Option<PathBuf>, url: Url, port: u16) -> tauri::Result<()> {
-    let mut conf = app.config().app.windows.iter().find(|w| w.label == "main").cloned().unwrap_or_default();
-    conf.url = WebviewUrl::External(url.clone());
+pub fn make_main<R: Runtime>(app: &AppHandle<R>, home: Option<PathBuf>) -> tauri::Result<()> {
+    let conf = app.config().app.windows.iter().find(|w| w.label == "main").cloned().unwrap_or_default();
     let positions = positions_work();
     let saved = home.as_deref().and_then(read);
     let monitors = app.available_monitors().unwrap_or_default();
@@ -516,32 +512,8 @@ pub fn make_main<R: Runtime>(app: &AppHandle<R>, home: Option<PathBuf>, url: Url
     let min = (conf.min_width.unwrap_or(0.0), conf.min_height.unwrap_or(0.0));
     // the page learns how the last run ended before its first script (run_mark.rs)
     let make_builder = || {
-        let opener = app.clone();
-        let new_window_opener = app.clone();
         WebviewWindowBuilder::from_config(app, &conf)
-            .map(|builder| {
-                builder
-                    .initialization_script(crate::run_mark::page_script())
-                    .on_navigation({
-                        let opener = opener.clone();
-                        move |url| {
-                            if is_capri_url(url, port) {
-                                true
-                            } else {
-                                open_external_url(&opener, url);
-                                false
-                            }
-                        }
-                    })
-                    .on_new_window(move |url, _| {
-                        if is_capri_url(&url, port) {
-                            NewWindowResponse::Allow
-                        } else {
-                            open_external_url(&new_window_opener, &url);
-                            NewWindowResponse::Deny
-                        }
-                    })
-            })
+            .map(|builder| builder.initialization_script(crate::run_mark::page_script()))
     };
     let mut b = make_builder()?;
     let plan = plan(saved.as_ref(), &screens, primary, Units::HERE, min, (conf.width, conf.height), positions, RESTORE_FULLSCREEN);
@@ -620,16 +592,6 @@ pub fn make_main<R: Runtime>(app: &AppHandle<R>, home: Option<PathBuf>, url: Url
     // once the window has settled, its frame as made is saved (a centred fallback, for one)
     app.state::<Arc<WindowState>>().bump();
     Ok(())
-}
-
-fn is_capri_url(url: &Url, port: u16) -> bool {
-    url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port() == Some(port)
-}
-
-fn open_external_url<R: Runtime>(app: &AppHandle<R>, url: &Url) {
-    if let Err(error) = app.opener().open_url(url.as_str(), None::<&str>) {
-        eprintln!("Capri could not open external link: {error}");
-    }
 }
 
 /// Save the main window's frame now (the window closes or hides, omher quits), dropping a pending save.

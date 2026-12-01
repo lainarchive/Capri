@@ -1442,7 +1442,7 @@ pub fn claude_hook_capri(args: &[std::ffi::OsString]) -> Option<i32> {
 
 fn start_capri_server<R: tauri::Runtime>(
     app: &AppHandle<R>,
-) -> Result<(String, u16, String), Box<dyn std::error::Error>> {
+) -> Result<(u16, String), Box<dyn std::error::Error>> {
     let data_dir = capri::server::default_data_dir()?;
     let resource_dir = app.path().resource_dir()?;
     let bundled_web = resource_dir.join("web");
@@ -1485,11 +1485,7 @@ fn start_capri_server<R: tauri::Runtime>(
             handle.exit(1);
         }
     });
-    Ok((
-        format!("http://127.0.0.1:{port}/?token={token}"),
-        port,
-        token,
-    ))
+    Ok((port, token))
 }
 
 pub fn run() {
@@ -1635,8 +1631,8 @@ pub fn run() {
                 }
             }
             // the main window, made at the frame it was left at (tauri.conf.json does not make it: window_state.rs)
-            let (url, port, token) = start_capri_server(app.handle())?;
-            window_state::make_main(app.handle(), user_home().ok(), url.parse()?, port)?;
+            let (port, token) = start_capri_server(app.handle())?;
+            window_state::make_main(app.handle(), user_home().ok())?;
             // Linux: WebKitGTK's media capture is off until the webview's `enable-media-stream` is on (rule 54)
             #[cfg(target_os = "linux")]
             if let Some(w) = app.get_webview_window("main") {
