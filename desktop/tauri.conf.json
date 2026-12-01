@@ -4,7 +4,10 @@
   "version": "0.1.0",
   "identifier": "com.lainarchive.relay",
   "build": {
-    "beforeBuildCommand": "npm --prefix ../web ci && npm --prefix ../web run build",
+    "beforeBuildCommand": {
+      "script": "npm ci && npm run build",
+      "cwd": "../web"
+    },
     "frontendDist": "../web/dist"
   },
   "app": {
