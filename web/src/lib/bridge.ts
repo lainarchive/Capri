@@ -21,7 +21,13 @@ export async function resolveBridgeUrl(): Promise<string> {
   if (standIn) return standIn();
   if (host?.__TAURI_INTERNALS__) return invoke<string>("capri_bridge_endpoint");
   const fromEnv = import.meta.env?.VITE_CAPRI_BRIDGE as string | undefined;
-  return fromEnv || DEFAULT_BRIDGE_URL;
+  if (fromEnv) return fromEnv;
+  if (typeof window !== "undefined" && /^https?:$/.test(window.location.protocol)) {
+    const scheme = window.location.protocol === "https:" ? "wss" : "ws";
+    const token = new URLSearchParams(window.location.search).get("token");
+    return `${scheme}://${window.location.host}/bridge${token === null ? "" : `?token=${encodeURIComponent(token)}`}`;
+  }
+  return DEFAULT_BRIDGE_URL;
 }
 
 const REQUEST_TIMEOUT_MS = 30_000;

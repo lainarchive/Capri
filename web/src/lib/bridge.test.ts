@@ -49,6 +49,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllEnvs();
   delete win.window;
 });
 
@@ -61,6 +62,19 @@ describe("reconnect after the bridge comes back", () => {
     win.window = { __TAURI_INTERNALS__: {} };
     await expect(resolveBridgeUrl()).resolves.toBe(endpoint);
     expect(invokeMock).toHaveBeenCalledWith("capri_bridge_endpoint");
+  });
+
+  it("resolves standalone HTTP and HTTPS pages to their same-host bridge", async () => {
+    win.window = { location: { protocol: "http:", host: "localhost:5207", search: "?token=launch%20token" } };
+    await expect(resolveBridgeUrl()).resolves.toBe("ws://localhost:5207/bridge?token=launch%20token");
+    win.window = { location: { protocol: "https:", host: "capri.example", search: "" } };
+    await expect(resolveBridgeUrl()).resolves.toBe("wss://capri.example/bridge");
+  });
+
+  it("keeps the configured endpoint ahead of the browser location", async () => {
+    vi.stubEnv("VITE_CAPRI_BRIDGE", "wss://configured.example/bridge");
+    win.window = { location: { protocol: "https:", host: "capri.example", search: "" } };
+    await expect(resolveBridgeUrl()).resolves.toBe("wss://configured.example/bridge");
   });
 
   it("in the e2e page: asks the __CAPRI_BRIDGE_URL__ stand-in again", async () => {
