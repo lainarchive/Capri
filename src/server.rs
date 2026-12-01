@@ -71,7 +71,11 @@ async fn token_bootstrap(
     }
     let cookie_name = format!(
         "relay_token_{}",
-        access_token.chars().take(8).collect::<String>()
+        access_token
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(8)
+            .collect::<String>()
     );
     let Ok(cookie) = HeaderValue::from_str(&format!(
         "{cookie_name}={access_token}; HttpOnly; SameSite=Strict; Path=/"
@@ -140,6 +144,10 @@ mod tests {
     use super::*;
 
     async fn token_test_app() -> (Router, tempfile::TempDir) {
+        token_test_app_with_token("secret").await
+    }
+
+    async fn token_test_app_with_token(token: &str) -> (Router, tempfile::TempDir) {
         let directory = tempfile::tempdir().expect("temporary directory");
         let web_dir = directory.path().join("web");
         std::fs::create_dir(&web_dir).expect("web directory");
@@ -148,7 +156,7 @@ mod tests {
             &directory.path().join("data"),
             &web_dir,
             Vec::new(),
-            Some("secret".into()),
+            Some(token.into()),
         )
         .await
         .expect("app");
@@ -221,5 +229,31 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("/")
         );
+    }
+
+    #[tokio::test]
+    async fn separator_token_bootstrap_cookie_passes_the_guard() {
+        let token = "a=b=c-secret";
+        let (app, _directory) = token_test_app_with_token(token).await;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/?token=a%3Db%3Dc-secret")
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let set_cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .expect("set-cookie header");
+        let cookie = set_cookie.split(';').next().expect("cookie pair");
+        assert_eq!(cookie, "relay_token_abcsecre=a=b=c-secret");
+        assert_eq!(api_health(app, Some(cookie)).await, StatusCode::OK);
     }
 }
