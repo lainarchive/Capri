@@ -97,6 +97,7 @@ pub struct SkillSource {
     pub description: String,
     pub root: PathBuf,
     pub path: String,
+    pub body: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -453,7 +454,13 @@ pub async fn enabled(store: &Store, notes: &mut Vec<String>) -> Vec<LoadedPlugin
 }
 
 pub async fn skill_sources(store: &Store, notes: &mut Vec<String>) -> Vec<SkillSource> {
-    let mut skills = Vec::new();
+    let mut skills = vec![SkillSource {
+        name: "plugin-development".into(),
+        description: "Create Capri plugins with tools, skills, MCP servers, and panels.".into(),
+        root: PathBuf::new(),
+        path: String::new(),
+        body: Some(include_str!("../skills/plugin-development/SKILL.md")),
+    }];
     for plugin in enabled(store, notes).await {
         for skill in plugin.manifest.skills {
             skills.push(SkillSource {
@@ -461,6 +468,7 @@ pub async fn skill_sources(store: &Store, notes: &mut Vec<String>) -> Vec<SkillS
                 description: skill.description,
                 root: plugin.root.clone(),
                 path: skill.path,
+                body: None,
             });
         }
     }
@@ -500,9 +508,46 @@ pub async fn skill_sources(store: &Store, notes: &mut Vec<String>) -> Vec<SkillS
             description,
             root: root.clone(),
             path: file_name.to_owned(),
+            body: None,
         });
     }
     skills
+}
+
+pub async fn resolve_project_plugin_path(
+    project_dir: &Path,
+    relative: &str,
+) -> Result<PathBuf, PluginError> {
+    let relative_path = Path::new(relative);
+    if relative_path.is_absolute()
+        || relative_path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(PluginError::Invalid(
+            "Plugin path must be a project-relative folder.".into(),
+        ));
+    }
+    let project_dir = fs::canonicalize(project_dir).await?;
+    let resolved = fs::canonicalize(project_dir.join(relative_path)).await?;
+    if !resolved.starts_with(&project_dir) || !resolved.is_dir() {
+        return Err(PluginError::Invalid(
+            "Plugin path must resolve to a folder inside the project.".into(),
+        ));
+    }
+    Ok(resolved)
+}
+
+pub async fn installed_manifest(
+    store: &Store,
+    id: &str,
+) -> Result<(PathBuf, PluginManifest), PluginError> {
+    let directory = installed_plugin_dir(store, id).await?;
+    let manifest = read_manifest(&directory).await?;
+    Ok((directory, manifest))
 }
 
 pub async fn inspect(store: &Store, id: &str) -> Result<PluginView, PluginError> {

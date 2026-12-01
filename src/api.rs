@@ -1462,6 +1462,7 @@ enum BuiltinTool {
     RunCommand,
     AskUser,
     LoadSkill,
+    PluginManager,
 }
 
 #[derive(Clone)]
@@ -1511,7 +1512,7 @@ struct AgentAttempt<'a> {
     provider: &'a Provider,
     model: &'a str,
     thread: &'a Thread,
-    toolset: &'a AgentToolset,
+    toolset: &'a mut AgentToolset,
     messages: &'a [ChatMessage],
     attempt_notes: &'a mut Vec<String>,
     sender: &'a UnboundedSender<String>,
@@ -1625,6 +1626,27 @@ async fn agent_toolset(
         ToolTarget::Builtin(BuiltinTool::LoadSkill),
     );
     toolset.definitions.push(load_skill);
+    if mode == Mode::Creator {
+        let plugin_manager = provider::ProviderTool {
+            name: "plugin_manager".into(),
+            description: "Manage Capri plugins in the current project.".into(),
+            input_schema: json!({
+                "type":"object",
+                "properties":{
+                    "action":{"type":"string","enum":["install","reload","list","inspect","enable","disable","remove"]},
+                    "path":{"type":"string"},
+                    "id":{"type":"string"},
+                    "replace":{"type":"boolean"}
+                },
+                "required":["action"]
+            }),
+        };
+        toolset.targets.insert(
+            plugin_manager.name.clone(),
+            ToolTarget::Builtin(BuiltinTool::PluginManager),
+        );
+        toolset.definitions.push(plugin_manager);
+    }
     let mut skill_notes = Vec::new();
     for skill in crate::plugin::skill_sources(&state.store, &mut skill_notes).await {
         toolset.skills.entry(skill.name.clone()).or_insert(skill);
@@ -1632,7 +1654,8 @@ async fn agent_toolset(
     notes.extend(skill_notes);
     if project_dir.is_some() {
         for (target, definition) in builtin_definitions().into_iter().filter(|(target, _)| {
-            mode == Mode::Build || matches!(target, BuiltinTool::ReadFile | BuiltinTool::ListDir)
+            matches!(mode, Mode::Build | Mode::Creator)
+                || matches!(target, BuiltinTool::ReadFile | BuiltinTool::ListDir)
         }) {
             toolset
                 .targets
@@ -1900,6 +1923,9 @@ async fn agent_system_prompt(state: &AppState, thread: &Thread) -> Option<String
                 .into(),
         );
     }
+    if thread.mode == Mode::Creator {
+        parts.push("Creator mode: the user wants a Capri plugin. Load the plugin-development skill first, then build the plugin in .capri/plugins/<id>/ in this project, install it with plugin_manager, and test every new tool before you finish.".into());
+    }
     let mut notes = Vec::new();
     let skills = crate::plugin::skill_sources(&state.store, &mut notes).await;
     if !skills.is_empty() {
@@ -1913,6 +1939,148 @@ async fn agent_system_prompt(state: &AppState, thread: &Thread) -> Option<String
         ));
     }
     (!parts.is_empty()).then(|| parts.join("\n\n"))
+}
+
+async fn plugin_manager_approval_summary(
+    state: &AppState,
+    thread: &Thread,
+    arguments: &Value,
+) -> std::result::Result<Value, String> {
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let manifest = if action == "install" {
+        let project_dir = thread
+            .project_dir
+            .as_deref()
+            .ok_or_else(|| "Project folder is required.".to_owned())?;
+        let path = arguments
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Plugin path is required.".to_owned())?;
+        let directory = crate::plugin::resolve_project_plugin_path(Path::new(project_dir), path)
+            .await
+            .map_err(|error| error.to_string())?;
+        crate::plugin::read_manifest(&directory)
+            .await
+            .map_err(|error| error.to_string())?
+    } else {
+        let id = arguments
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Plugin id is required.".to_owned())?;
+        crate::plugin::installed_manifest(&state.store, id)
+            .await
+            .map_err(|error| error.to_string())?
+            .1
+    };
+    Ok(json!({
+        "tools":manifest.tools.iter().map(|tool| json!({"name":tool.name,"argv":tool.command})).collect::<Vec<_>>(),
+        "mcp":manifest.mcp.iter().map(|server| json!({"id":server.id,"name":server.name,"transport":server.transport})).collect::<Vec<_>>(),
+        "panels":manifest.panels.iter().map(|panel| json!({"id":panel.id,"title":panel.title})).collect::<Vec<_>>()
+    }))
+}
+
+async fn run_plugin_manager(
+    state: &AppState,
+    thread: &Thread,
+    arguments: &Value,
+) -> (std::result::Result<String, String>, bool) {
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let id = arguments
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match action {
+        "install" => {
+            let result = async {
+                let project_dir = thread
+                    .project_dir
+                    .as_deref()
+                    .ok_or_else(|| "Project folder is required.".to_owned())?;
+                let path = arguments
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Plugin path is required.".to_owned())?;
+                let source =
+                    crate::plugin::resolve_project_plugin_path(Path::new(project_dir), path)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                let plugin = crate::plugin::install(
+                    &state.store,
+                    &source,
+                    arguments.get("replace").and_then(Value::as_bool) == Some(true),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+                crate::plugin::toggle(&state.store, &plugin.id, true)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let plugin = crate::plugin::inspect(&state.store, &plugin.id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                serde_json::to_string(&plugin).map_err(|error| error.to_string())
+            }
+            .await;
+            let refresh = result.is_ok();
+            (result, refresh)
+        }
+        "reload" => {
+            let result = crate::plugin::reload(&state.store)
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|plugins| {
+                    serde_json::to_string(&plugins).map_err(|error| error.to_string())
+                });
+            let refresh = result.is_ok();
+            (result, refresh)
+        }
+        "list" => {
+            let result = crate::plugin::list(&state.store)
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|plugins| {
+                    serde_json::to_string(&plugins).map_err(|error| error.to_string())
+                });
+            (result, false)
+        }
+        "inspect" => {
+            let result = crate::plugin::inspect(&state.store, id)
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|plugin| {
+                    serde_json::to_string(&plugin).map_err(|error| error.to_string())
+                });
+            (result, false)
+        }
+        "enable" | "disable" => {
+            let enabled = action == "enable";
+            let result = async {
+                crate::plugin::toggle(&state.store, id, enabled)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let plugin = crate::plugin::inspect(&state.store, id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                serde_json::to_string(&plugin).map_err(|error| error.to_string())
+            }
+            .await;
+            let refresh = enabled && result.is_ok();
+            (result, refresh)
+        }
+        "remove" => {
+            let result = crate::plugin::remove(&state.store, id)
+                .await
+                .map_err(|error| error.to_string())
+                .map(|()| json!({"id":id,"removed":true}).to_string());
+            (result, false)
+        }
+        _ => (Err("Unknown plugin_manager action.".into()), false),
+    }
 }
 
 async fn provider_chat_messages(thread: &Thread, system_prompt: Option<&str>) -> Vec<ChatMessage> {
@@ -2103,6 +2271,9 @@ async fn run_builtin(tool: BuiltinTool, args: &Value, project_dir: &str) -> mcp:
             BuiltinTool::LoadSkill => Err(Error::Invalid(
                 "The load_skill tool requires an active chat turn.".into(),
             )),
+            BuiltinTool::PluginManager => Err(Error::Invalid(
+                "The plugin_manager tool requires an active chat turn.".into(),
+            )),
         }
     }
     .await;
@@ -2185,7 +2356,7 @@ async fn execute_agent_tool(
     context: &AgentToolContext<'_>,
     call: &provider::ToolCall,
     execution: &mut AgentToolRunState,
-) -> (bool, String) {
+) -> (bool, String, bool) {
     let AgentToolContext {
         state,
         thread,
@@ -2196,17 +2367,36 @@ async fn execute_agent_tool(
     } = context;
     let auto_approve = thread_auto_approve(state, &thread.id).await;
     let target = toolset.targets.get(&call.name);
-    let safe_args = redact_tool_args(&call.arguments, provider.api_key.as_deref());
-    let requires_approval = match target {
+    let mut safe_args = redact_tool_args(&call.arguments, provider.api_key.as_deref());
+    let mut requires_approval = match target {
         Some(ToolTarget::Builtin(
             BuiltinTool::ReadFile
             | BuiltinTool::ListDir
             | BuiltinTool::AskUser
             | BuiltinTool::LoadSkill,
         )) => false,
+        Some(ToolTarget::Builtin(BuiltinTool::PluginManager)) => matches!(
+            call.arguments.get("action").and_then(Value::as_str),
+            Some("install" | "enable" | "remove")
+        ),
         Some(_) => true,
         None => false,
     };
+    if requires_approval
+        && matches!(
+            target,
+            Some(ToolTarget::Builtin(BuiltinTool::PluginManager))
+        )
+    {
+        match plugin_manager_approval_summary(state, thread, &call.arguments).await {
+            Ok(summary) => {
+                if let Some(args) = safe_args.as_object_mut() {
+                    args.insert("manifest_summary".into(), summary);
+                }
+            }
+            Err(_) => requires_approval = false,
+        }
+    }
     if requires_approval
         && !auto_approve
         && !request_tool_approval(
@@ -2221,7 +2411,7 @@ async fn execute_agent_tool(
         .await
     {
         if cancellation.is_cancelled() {
-            return (false, String::new());
+            return (false, String::new(), false);
         }
         let output = "The user declined this tool call.".to_owned();
         emit(
@@ -2235,16 +2425,17 @@ async fn execute_agent_tool(
             ok: false,
             output: output.clone(),
         });
-        return (false, output);
+        return (false, output, false);
     }
 
     if cancellation.is_cancelled() {
-        return (false, String::new());
+        return (false, String::new(), false);
     }
     emit(
         sender,
         json!({"type":"tool","id":call.id,"name":call.name,"args":safe_args}),
     );
+    let mut refresh_toolset = false;
     let result = tokio::select! {
         result = async {
             match target {
@@ -2273,12 +2464,29 @@ async fn execute_agent_tool(
                             .and_then(Value::as_str)
                             .unwrap_or_default();
                         match toolset.skills.get(name) {
-                            Some(skill) => match crate::plugin::skill_body(&skill.root, &skill.path).await {
-                                Ok(output) => mcp::ToolResult { ok: true, output },
-                                Err(error) => mcp::ToolResult { ok: false, output: error.to_string() },
-                            },
+                            Some(skill) => {
+                                let body = match skill.body {
+                                    Some(body) => Ok(body.to_owned()),
+                                    None => crate::plugin::skill_body(&skill.root, &skill.path)
+                                        .await
+                                        .map_err(|error| error.to_string()),
+                                };
+                                match body {
+                                    Ok(output) => mcp::ToolResult { ok: true, output },
+                                    Err(output) => mcp::ToolResult { ok: false, output },
+                                }
+                            }
                             None => mcp::ToolResult { ok: false, output: "Skill not found.".into() },
                         }
+                    } else if matches!(tool, BuiltinTool::PluginManager) {
+                        execution.tools_ran = true;
+                        let (result, refresh) =
+                            run_plugin_manager(state, thread, &call.arguments).await;
+                        refresh_toolset = refresh;
+                        result.map_or_else(
+                            |output| mcp::ToolResult { ok: false, output },
+                            |output| mcp::ToolResult { ok: true, output },
+                        )
                     } else if let Some(project_dir) = thread.project_dir.as_deref() {
                         execution.tools_ran = true;
                         run_builtin(*tool, &call.arguments, project_dir).await
@@ -2348,7 +2556,7 @@ async fn execute_agent_tool(
                 },
             }
         } => result,
-        _ = cancellation.cancelled() => return (false, String::new()),
+        _ = cancellation.cancelled() => return (false, String::new(), false),
     };
     let visible_output = truncate_output(&result.output, 4 * 1024);
     emit(
@@ -2362,7 +2570,7 @@ async fn execute_agent_tool(
         ok: result.ok,
         output: visible_output,
     });
-    (result.ok, result.output)
+    (result.ok, result.output, refresh_toolset)
 }
 
 async fn run_agent_attempt(
@@ -2563,11 +2771,23 @@ async fn run_agent_attempt(
                 state,
                 thread,
                 provider,
-                toolset,
+                toolset: &*toolset,
                 sender,
                 cancellation,
             };
-            let (ok, output) = execute_agent_tool(&context, &call, &mut execution).await;
+            let (ok, output, refresh_tools) =
+                execute_agent_tool(&context, &call, &mut execution).await;
+            if refresh_tools {
+                let mut refresh_notes = Vec::new();
+                *toolset = agent_toolset(
+                    state,
+                    thread.project_dir.as_deref(),
+                    thread.mode,
+                    &mut refresh_notes,
+                )
+                .await;
+                attempt_notes.extend(refresh_notes);
+            }
             if cancellation.is_cancelled() {
                 return Err(AgentFailure {
                     error: Error::Upstream("Stopped.".into()),
@@ -2712,7 +2932,7 @@ async fn run_route(
         .map(Path::new)
         .filter(|directory| directory.is_dir());
     let mut notes = Vec::new();
-    let mut toolset: Option<Arc<AgentToolset>> = None;
+    let mut toolset: Option<AgentToolset> = None;
 
     for (index, entry) in route.iter().enumerate() {
         if sender.is_closed() {
@@ -2803,7 +3023,7 @@ async fn run_route(
         if candidate.kind != ProviderKind::Cli && toolset.is_none() {
             toolset = tokio::select! {
                 tools = agent_toolset(&state, thread.project_dir.as_deref(), thread.mode, &mut notes) => {
-                    Some(Arc::new(tools))
+                    Some(tools)
                 },
                 _ = cancellation.cancelled() => {
                     save_stopped_message(
@@ -2825,7 +3045,6 @@ async fn run_route(
                 _ = sender.closed() => return,
             };
         }
-        let attempt_toolset = toolset.clone();
         let mut messages = base_messages.clone();
         if candidate.kind != ProviderKind::Cli
             && let Some(system_prompt) = system_prompt.as_deref()
@@ -2879,7 +3098,7 @@ async fn run_route(
                     }),
                 }
             } else {
-                match attempt_toolset.as_deref() {
+                match toolset.as_mut() {
                     Some(toolset) => {
                         run_agent_attempt(AgentAttempt {
                             state: &state,
@@ -4470,7 +4689,7 @@ data: [DONE]
     }
 
     #[tokio::test]
-    async fn plugin_tools_are_enabled_only_in_build_and_load_skill_is_read_only() {
+    async fn plugin_tools_are_enabled_in_build_and_creator_and_load_skill_is_read_only() {
         let data = tempfile::tempdir().expect("data directory");
         let store = Store::open(data.path()).await.expect("store");
         let example =
@@ -4497,6 +4716,7 @@ data: [DONE]
                 .targets
                 .contains_key("plugin__word-count__count_words")
         );
+        assert!(!build.targets.contains_key("plugin_manager"));
         assert!(build.targets.contains_key("load_skill"));
         let prompt = agent_system_prompt(
             &state,
@@ -4532,7 +4752,7 @@ data: [DONE]
             sender: &sender,
             cancellation: &CancellationToken::new(),
         };
-        let (ok, skill) =
+        let (ok, skill, _) =
             execute_agent_tool(&context, &call, &mut AgentToolRunState::default()).await;
         assert!(ok);
         assert!(skill.contains("plugin__word-count__count_words"));
@@ -4540,7 +4760,54 @@ data: [DONE]
         let mut plan_notes = Vec::new();
         let plan = agent_toolset(&state, Some(&project_dir), Mode::Plan, &mut plan_notes).await;
         assert!(!plan.targets.contains_key("plugin__word-count__count_words"));
+        assert!(!plan.targets.contains_key("plugin_manager"));
         assert!(plan.targets.contains_key("load_skill"));
+
+        let mut creator_notes = Vec::new();
+        let creator = agent_toolset(
+            &state,
+            Some(&project_dir),
+            Mode::Creator,
+            &mut creator_notes,
+        )
+        .await;
+        assert!(creator.targets.contains_key("plugin_manager"));
+        assert!(
+            creator
+                .targets
+                .contains_key("plugin__word-count__count_words")
+        );
+        let creator_prompt = agent_system_prompt(
+            &state,
+            &Thread {
+                mode: Mode::Creator,
+                ..thread.clone()
+            },
+        )
+        .await
+        .expect("creator prompt");
+        assert!(creator_prompt.contains("Creator mode: the user wants a Capri plugin. Load the plugin-development skill first, then build the plugin in .capri/plugins/<id>/ in this project, install it with plugin_manager, and test every new tool before you finish."));
+        let builtin_call = provider::ToolCall {
+            id: "builtin-skill".into(),
+            name: "load_skill".into(),
+            arguments: serde_json::json!({"name":"plugin-development"}),
+        };
+        let creator_thread = Thread {
+            mode: Mode::Creator,
+            ..thread.clone()
+        };
+        let context = AgentToolContext {
+            state: &state,
+            thread: &creator_thread,
+            provider: &provider,
+            toolset: &creator,
+            sender: &sender,
+            cancellation: &CancellationToken::new(),
+        };
+        let (ok, body, _) =
+            execute_agent_tool(&context, &builtin_call, &mut AgentToolRunState::default()).await;
+        assert!(ok);
+        assert!(body.contains("Capri plugin"));
 
         crate::plugin::toggle(&store, "word-count", false)
             .await
@@ -4553,6 +4820,378 @@ data: [DONE]
                 .targets
                 .contains_key("plugin__word-count__count_words")
         );
+    }
+
+    #[tokio::test]
+    async fn creator_plugin_manager_install_is_approved_and_can_be_denied() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let source = project.path().join(".capri/plugins/approval-plugin");
+        tokio::fs::create_dir_all(&source)
+            .await
+            .expect("plugin source");
+        let manifest = serde_json::json!({
+            "id":"approval-plugin",
+            "name":"Approval Plugin",
+            "version":"1.0.0",
+            "description":"Approval test plugin.",
+            "tools":[{
+                "name":"run",
+                "description":"Run a tool.",
+                "command":["cat"],
+                "input_schema":{"type":"object"}
+            }],
+            "skills":[],
+            "mcp":[],
+            "panels":[]
+        });
+        tokio::fs::write(
+            source.join("capri-plugin.json"),
+            serde_json::to_vec(&manifest).expect("manifest json"),
+        )
+        .await
+        .expect("write manifest");
+        let store = Store::open(data.path()).await.expect("store");
+        let mut thread = Thread::new(
+            "Thread".into(),
+            Some(project.path().to_string_lossy().into_owned()),
+            Vec::new(),
+        );
+        thread.id = "thread".into();
+        thread.mode = Mode::Creator;
+        store.state.lock().await.threads.push(thread.clone());
+        let state = AppState {
+            store: store.clone(),
+            client: reqwest::Client::new(),
+            running: Arc::new(Mutex::new(HashMap::new())),
+            approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        };
+        let provider = Provider {
+            id: "provider".into(),
+            kind: ProviderKind::Openai,
+            name: "Provider".into(),
+            enabled: true,
+            base_url: Some("http://127.0.0.1".into()),
+            api_key: None,
+            models: vec!["model".into()],
+            cli: None,
+        };
+        let mut notes = Vec::new();
+        let toolset = agent_toolset(
+            &state,
+            thread.project_dir.as_deref(),
+            Mode::Creator,
+            &mut notes,
+        )
+        .await;
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let task_state = state.clone();
+        let task_thread = thread.clone();
+        let task_toolset = toolset;
+        let task_sender = sender.clone();
+        let task_provider = provider.clone();
+        let task = tokio::spawn(async move {
+            let context = AgentToolContext {
+                state: &task_state,
+                thread: &task_thread,
+                provider: &task_provider,
+                toolset: &task_toolset,
+                sender: &task_sender,
+                cancellation: &CancellationToken::new(),
+            };
+            execute_agent_tool(
+                &context,
+                &provider::ToolCall {
+                    id: "install".into(),
+                    name: "plugin_manager".into(),
+                    arguments: serde_json::json!({
+                        "action":"install",
+                        "path":".capri/plugins/approval-plugin"
+                    }),
+                },
+                &mut AgentToolRunState::default(),
+            )
+            .await
+        });
+        let approval: Value = serde_json::from_str(
+            receiver
+                .recv()
+                .await
+                .expect("approval event")
+                .trim_start_matches("data: ")
+                .trim(),
+        )
+        .expect("approval json");
+        assert_eq!(approval["type"], "approval");
+        assert_eq!(
+            approval["args"]["manifest_summary"]["tools"][0]["argv"],
+            serde_json::json!(["cat"])
+        );
+        respond_bridge_approval(&state, "thread", "install", false)
+            .await
+            .expect("deny plugin install");
+        let (ok, output, refresh) = task.await.expect("plugin manager task");
+        assert!(!ok);
+        assert!(!refresh);
+        assert!(output.contains("declined"));
+        assert!(
+            crate::plugin::list(&store)
+                .await
+                .expect("plugins")
+                .is_empty()
+        );
+
+        let mut notes = Vec::new();
+        let toolset = agent_toolset(
+            &state,
+            thread.project_dir.as_deref(),
+            Mode::Creator,
+            &mut notes,
+        )
+        .await;
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let task_state = state.clone();
+        let task_thread = thread.clone();
+        let task_provider = provider.clone();
+        let task = tokio::spawn(async move {
+            let context = AgentToolContext {
+                state: &task_state,
+                thread: &task_thread,
+                provider: &task_provider,
+                toolset: &toolset,
+                sender: &sender,
+                cancellation: &CancellationToken::new(),
+            };
+            execute_agent_tool(
+                &context,
+                &provider::ToolCall {
+                    id: "install-approved".into(),
+                    name: "plugin_manager".into(),
+                    arguments: serde_json::json!({
+                        "action":"install",
+                        "path":".capri/plugins/approval-plugin"
+                    }),
+                },
+                &mut AgentToolRunState::default(),
+            )
+            .await
+        });
+        let _approval = receiver.recv().await.expect("install approval");
+        respond_bridge_approval(&state, "thread", "install-approved", true)
+            .await
+            .expect("approve plugin install");
+        let (ok, output, refresh) = task.await.expect("approved plugin manager task");
+        assert!(ok, "{output}");
+        assert!(refresh);
+        assert!(
+            crate::plugin::list(&store)
+                .await
+                .expect("installed plugins")
+                .iter()
+                .any(|plugin| plugin.id == "approval-plugin" && plugin.enabled)
+        );
+    }
+
+    #[tokio::test]
+    async fn creator_plugin_manager_rejects_paths_outside_the_project() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let store = Store::open(data.path()).await.expect("store");
+        let mut thread = Thread::new(
+            "Thread".into(),
+            Some(project.path().to_string_lossy().into_owned()),
+            Vec::new(),
+        );
+        thread.id = "thread".into();
+        thread.mode = Mode::Creator;
+        store.state.lock().await.threads.push(thread.clone());
+        let state = AppState {
+            store: store.clone(),
+            client: reqwest::Client::new(),
+            running: Arc::new(Mutex::new(HashMap::new())),
+            approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        };
+        let mut notes = Vec::new();
+        let toolset = agent_toolset(
+            &state,
+            thread.project_dir.as_deref(),
+            Mode::Creator,
+            &mut notes,
+        )
+        .await;
+        let provider = Provider {
+            id: "provider".into(),
+            kind: ProviderKind::Openai,
+            name: "Provider".into(),
+            enabled: true,
+            base_url: Some("http://127.0.0.1".into()),
+            api_key: None,
+            models: vec!["model".into()],
+            cli: None,
+        };
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let context = AgentToolContext {
+            state: &state,
+            thread: &thread,
+            provider: &provider,
+            toolset: &toolset,
+            sender: &sender,
+            cancellation: &CancellationToken::new(),
+        };
+        let (ok, output, _) = execute_agent_tool(
+            &context,
+            &provider::ToolCall {
+                id: "install".into(),
+                name: "plugin_manager".into(),
+                arguments: serde_json::json!({"action":"install","path":"../outside"}),
+            },
+            &mut AgentToolRunState::default(),
+        )
+        .await;
+        assert!(!ok);
+        assert!(output.contains("project-relative"));
+        assert!(
+            crate::plugin::list(&store)
+                .await
+                .expect("plugins")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn creator_install_exposes_the_plugin_tool_on_the_next_model_step() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let source = project.path().join(".capri/plugins/same-turn");
+        tokio::fs::create_dir_all(&source)
+            .await
+            .expect("plugin source");
+        let manifest = serde_json::json!({
+            "id":"same-turn",
+            "name":"Same Turn",
+            "version":"1.0.0",
+            "description":"Same turn test.",
+            "tools":[{
+                "name":"echo",
+                "description":"Echo JSON input.",
+                "command":["cat"],
+                "input_schema":{"type":"object"}
+            }],
+            "skills":[],
+            "mcp":[],
+            "panels":[]
+        });
+        tokio::fs::write(
+            source.join("capri-plugin.json"),
+            serde_json::to_vec(&manifest).expect("manifest json"),
+        )
+        .await
+        .expect("write manifest");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let saw_plugin_tool = Arc::new(AtomicBool::new(false));
+        let fake = Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let requests = Arc::clone(&requests);
+                let saw_plugin_tool = Arc::clone(&saw_plugin_tool);
+                move |Json(body): Json<Value>| {
+                    let step = requests.fetch_add(1, Ordering::SeqCst);
+                    if step == 1 {
+                        saw_plugin_tool.store(
+                            body["tools"].as_array().is_some_and(|tools| {
+                                tools.iter().any(|tool| {
+                                    tool["function"]["name"] == "plugin__same-turn__echo"
+                                })
+                            }),
+                            Ordering::SeqCst,
+                        );
+                    }
+                    async move {
+                        let stream = match step {
+                            0 => r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"install","type":"function","function":{"name":"plugin_manager","arguments":"{\"action\":\"install\",\"path\":\".capri/plugins/same-turn\"}"}}]}}]}
+
+data: [DONE]
+
+"#,
+                            1 => r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"plugin-tool","type":"function","function":{"name":"plugin__same-turn__echo","arguments":"{\"value\":\"ok\"}"}}]}}]}
+
+data: [DONE]
+
+"#,
+                            _ => "data: {\"choices\":[{\"delta\":{\"content\":\"Plugin tested.\"}}]}\n\ndata: [DONE]\n\n",
+                        };
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(stream))
+                            .expect("fake response")
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, fake).await.expect("fake server");
+        });
+        let store = Store::open(data.path()).await.expect("store");
+        let route = vec![RouteEntry {
+            provider_id: "mock".into(),
+            model: "m".into(),
+        }];
+        let mut thread = Thread::new(
+            "Thread".into(),
+            Some(project.path().to_string_lossy().into_owned()),
+            route.clone(),
+        );
+        thread.id = "thread".into();
+        thread.mode = Mode::Creator;
+        thread.auto_approve = true;
+        thread
+            .messages
+            .push(stored_message("user", "user", "Install and test it."));
+        {
+            let mut stored = store.state.lock().await;
+            stored.providers.push(Provider {
+                id: "mock".into(),
+                kind: ProviderKind::Openai,
+                name: "Mock".into(),
+                enabled: true,
+                base_url: Some(format!("http://{address}/v1")),
+                api_key: None,
+                models: vec!["m".into()],
+                cli: None,
+            });
+            stored.threads.push(thread.clone());
+            store.save(&stored).await.expect("save fixture");
+        }
+        let state = AppState {
+            store: store.clone(),
+            client: reqwest::Client::new(),
+            running: Arc::new(Mutex::new(HashMap::new())),
+            approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        };
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        run_route(state, thread, route, sender, CancellationToken::new()).await;
+        assert!(saw_plugin_tool.load(Ordering::SeqCst));
+        let stored = store.state.lock().await;
+        let assistant = stored.threads[0]
+            .messages
+            .last()
+            .expect("assistant response");
+        assert_eq!(assistant.content, "Plugin tested.");
+        assert!(
+            assistant
+                .tools
+                .iter()
+                .any(|tool| tool.name == "plugin__same-turn__echo" && tool.ok)
+        );
+        server.abort();
     }
 
     #[tokio::test]
@@ -4653,7 +5292,7 @@ data: [DONE]
         respond_bridge_approval(&state, "thread", "call", false)
             .await
             .expect("deny plugin tool");
-        let (ok, output) = task.await.expect("tool task");
+        let (ok, output, _) = task.await.expect("tool task");
         assert!(!ok);
         assert!(output.contains("declined"));
         let result: Value = serde_json::from_str(

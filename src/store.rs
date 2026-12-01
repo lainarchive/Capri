@@ -45,6 +45,7 @@ pub enum Mode {
     #[default]
     Build,
     Plan,
+    Creator,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

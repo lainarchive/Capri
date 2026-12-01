@@ -871,9 +871,11 @@ async fn dispatch(
             {"name":"model","description":"Change the model","prefix":"/"},
             {"name":"plan","description":"Switch to Plan mode","prefix":"/"},
             {"name":"build","description":"Switch to Build mode","prefix":"/"},
+            {"name":"creator","description":"Switch to Creator mode","prefix":"/"},
             {"name":"compact","description":"Compact the conversation","prefix":"/"},
             {"name":"rewind","description":"Rewind the last turn","prefix":"/"}
         ]})),
+        "skills.list" => skills_list(state, request).await,
         "chat.open" => {
             let mut opened = chat_open(state, request).await?;
             if let Some(session) = opened.get("session_id").and_then(Value::as_str) {
@@ -1342,17 +1344,17 @@ async fn chat_command(
                 .unwrap_or("not set");
             format!("Current model: {model}")
         }
-        "plan" | "build" => {
+        "plan" | "build" | "creator" => {
             let mut stored = state.store.state.lock().await;
             let thread = stored
                 .threads
                 .iter_mut()
                 .find(|thread| thread.id == thread_id)
                 .ok_or(("not_found", "Chat not found.".into()))?;
-            thread.mode = if name == "plan" {
-                Mode::Plan
-            } else {
-                Mode::Build
+            thread.mode = match name {
+                "plan" => Mode::Plan,
+                "creator" => Mode::Creator,
+                _ => Mode::Build,
             };
             state
                 .store
@@ -1662,7 +1664,8 @@ async fn chat_open(state: &AppState, request: &Value) -> Result<Value, (&'static
     let session = thread.id.clone();
     let result = json!({
         "session_id":session,"messages":messages,"running":false,
-        "model":model,"provider":provider,"reasoning":"","reasoning_wire":""
+        "model":model,"provider":provider,"reasoning":"","reasoning_wire":"",
+        "mode":match thread.mode { Mode::Build => "build", Mode::Plan => "plan", Mode::Creator => "creator" }
     });
     state
         .store
@@ -1670,6 +1673,17 @@ async fn chat_open(state: &AppState, request: &Value) -> Result<Value, (&'static
         .await
         .map_err(|error| ("internal", error.to_string()))?;
     Ok(result)
+}
+
+async fn skills_list(state: &AppState, _request: &Value) -> Result<Value, BridgeError> {
+    let mut notes = Vec::new();
+    let skills = crate::plugin::skill_sources(&state.store, &mut notes).await;
+    Ok(json!({
+        "skills":skills.into_iter().map(|skill| json!({
+            "name":skill.name,
+            "description":skill.description
+        })).collect::<Vec<_>>()
+    }))
 }
 
 fn default_agent() -> Agent {
