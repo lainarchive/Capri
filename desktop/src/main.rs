@@ -10,6 +10,7 @@ use std::{
 use std::path::PathBuf;
 
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use uuid::Uuid;
 
 fn main() {
     let result = tauri::Builder::default()
@@ -39,10 +40,12 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn Error>> {
     };
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
+    let access_token = Uuid::new_v4().to_string();
     let router = tauri::async_runtime::block_on(relay::server::app(
         &data_dir,
         &web_dir,
         Vec::new(),
+        Some(access_token.clone()),
     ))?;
     let app_handle = app.handle().clone();
     tauri::async_runtime::spawn(async move {
@@ -60,7 +63,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn Error>> {
         }
     });
 
-    let url = format!("http://127.0.0.1:{port}").parse()?;
+    let url = format!("http://127.0.0.1:{port}/?token={access_token}").parse()?;
     WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
         .title("Relay")
         .decorations(false)

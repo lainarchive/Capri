@@ -11,3 +11,4 @@ axum = "0.8"
 relay = { package = "relay-workspace", path = ".." }
 tauri = { version = "2", features = [] }
 tokio = { version = "1", features = ["net"] }
+uuid = { version = "1", features = ["v4"] }

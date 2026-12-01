@@ -35,6 +35,7 @@ For UI work, run `cargo run` and `npm run dev` in `web/` side by side; Vite prox
 | `RELAY_DATA_DIR` | `%APPDATA%\Relay` on Windows; `$XDG_DATA_HOME/relay`, or `~/.local/share/relay` elsewhere | |
 | `RELAY_WEB_DIR` | `./web/dist` | |
 | `RELAY_ALLOWED_HOSTS` | *(none)* | Extra hostnames allowed to reach the API, for when you put Relay behind a proxy. |
+| `RELAY_TOKEN` | *(none)* | Require a matching `relay_token` cookie for API requests; open `/?token=<value>` to set it. |
 
 Threads and endpoints live in `state.json` in the data directory. API keys are stored there too, with the file readable only by you, and they never leave the server once saved. Relay listens on localhost by default. If you bind it to another address, anyone who can reach it can use your keys and run your CLI agents, so put it behind something that checks who they are.
 

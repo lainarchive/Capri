@@ -26,7 +26,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .filter(|host| !host.is_empty())
         .map(str::to_owned)
         .collect();
-    let app = server::app(&data_dir, &web_dir, allowed_hosts).await?;
+    let access_token = std::env::var("RELAY_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty());
+    let app = server::app(&data_dir, &web_dir, allowed_hosts, access_token).await?;
     let listener = TcpListener::bind(address).await?;
     println!("Relay listening on http://{address}");
     axum::serve(listener, app).await?;

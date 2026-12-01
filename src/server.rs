@@ -1,16 +1,106 @@
 use std::path::{Path, PathBuf};
 
-use axum::Router;
+use axum::{
+    body::Body,
+    extract::State,
+    http::{Method, StatusCode, header::{self, HeaderValue}},
+    middleware::{self, Next},
+    response::{IntoResponse, Redirect, Response},
+    Router,
+};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::{Result, api, store::Store};
 
-pub async fn app(data_dir: &Path, web_dir: &Path, allowed_hosts: Vec<String>) -> Result<Router> {
+pub async fn app(
+    data_dir: &Path,
+    web_dir: &Path,
+    allowed_hosts: Vec<String>,
+    access_token: Option<String>,
+) -> Result<Router> {
+    if access_token
+        .as_deref()
+        .is_some_and(|token| !valid_cookie_token(token))
+    {
+        return Err(crate::Error::Invalid(
+            "RELAY_TOKEN must use cookie-safe characters.".into(),
+        ));
+    }
     let store = Store::open(data_dir).await?;
     let api = api::router(store, allowed_hosts)?;
     let static_files =
         ServeDir::new(web_dir).not_found_service(ServeFile::new(web_dir.join("index.html")));
-    Ok(api.fallback_service(static_files))
+    Ok(api
+        .fallback_service(static_files)
+        .layer(middleware::from_fn_with_state(
+            access_token.clone(),
+            token_guard,
+        ))
+        .layer(middleware::from_fn_with_state(access_token, token_bootstrap)))
+}
+
+fn valid_cookie_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.bytes().all(|byte| {
+            matches!(
+                byte,
+                0x21 | 0x23..=0x2b | 0x2d..=0x3a | 0x3c..=0x5b | 0x5d..=0x7e
+            )
+        })
+}
+
+async fn token_bootstrap(
+    State(access_token): State<Option<String>>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let Some(access_token) = access_token else {
+        return next.run(request).await;
+    };
+    let supplied_token = request.uri().query().is_some_and(|query| {
+        url::form_urlencoded::parse(query.as_bytes())
+            .any(|(key, value)| key == "token" && value == access_token)
+    });
+    if request.method() != Method::GET || request.uri().path() != "/" || !supplied_token {
+        return next.run(request).await;
+    }
+    let Ok(cookie) = HeaderValue::from_str(&format!(
+        "relay_token={access_token}; HttpOnly; SameSite=Strict; Path=/"
+    )) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let mut response = Redirect::to("/").into_response();
+    *response.status_mut() = StatusCode::SEE_OTHER;
+    response.headers_mut().insert(header::SET_COOKIE, cookie);
+    response
+}
+
+async fn token_guard(
+    State(access_token): State<Option<String>>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let Some(access_token) = access_token else {
+        return next.run(request).await;
+    };
+    let path = request.uri().path();
+    if path != "/api" && !path.starts_with("/api/") {
+        return next.run(request).await;
+    }
+    let authorized = request
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|cookies| {
+            cookies.split(';').filter_map(|cookie| cookie.trim().split_once('=')).any(
+                |(name, value)| name == "relay_token" && value == access_token,
+            )
+        });
+    if authorized {
+        next.run(request).await
+    } else {
+        StatusCode::UNAUTHORIZED.into_response()
+    }
 }
 
 pub fn default_data_dir() -> Result<PathBuf> {
@@ -27,4 +117,82 @@ pub fn default_data_dir() -> Result<PathBuf> {
     std::env::var_os("HOME")
         .map(|path| PathBuf::from(path).join(".local/share/relay"))
         .ok_or_else(|| crate::Error::Invalid("HOME is not set.".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode, header},
+    };
+    use tower::ServiceExt;
+
+    use super::*;
+
+    async fn token_test_app() -> (Router, tempfile::TempDir) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let web_dir = directory.path().join("web");
+        std::fs::create_dir(&web_dir).expect("web directory");
+        std::fs::write(web_dir.join("index.html"), "Relay").expect("index file");
+        let app = app(
+            &directory.path().join("data"),
+            &web_dir,
+            Vec::new(),
+            Some("secret".into()),
+        )
+        .await
+        .expect("app");
+        (app, directory)
+    }
+
+    async fn api_health(app: Router, cookie: Option<&str>) -> StatusCode {
+        let mut request = Request::builder()
+            .uri("/api/health")
+            .header(header::HOST, "localhost");
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        app.oneshot(request.body(Body::empty()).expect("request"))
+            .await
+            .expect("response")
+            .status()
+    }
+
+    #[tokio::test]
+    async fn api_requires_the_access_token_cookie() {
+        let (app, _directory) = token_test_app().await;
+        assert_eq!(api_health(app.clone(), None).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            api_health(app.clone(), Some("relay_token=wrong")).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            api_health(app, Some("relay_token=secret")).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn matching_query_token_sets_cookie_and_redirects() {
+        let (app, _directory) = token_test_app().await;
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/?token=secret")
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers().get(header::SET_COOKIE).and_then(|value| value.to_str().ok()),
+            Some("relay_token=secret; HttpOnly; SameSite=Strict; Path=/")
+        );
+        assert_eq!(
+            response.headers().get(header::LOCATION).and_then(|value| value.to_str().ok()),
+            Some("/")
+        );
+    }
 }
