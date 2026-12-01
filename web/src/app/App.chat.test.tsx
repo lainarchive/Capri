@@ -65,4 +65,12 @@ describe("App chat route", () => {
     expect(markup).toContain('aria-hidden="false"');
     expect(markup).toContain("BOT_DETAILS");
   });
+
+  it("opens the global local-plugin manager from its route", () => {
+    mocks.state.ui.view = "plugins";
+    const markup = renderToStaticMarkup(<App />);
+    expect(markup).toContain('data-testid="plugins-page"');
+    expect(markup).toContain('id="plugin-folder"');
+    mocks.state.ui.view = "chat";
+  });
 });

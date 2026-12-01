@@ -1,6 +1,6 @@
 // The bot page's sections under its picture and name: its messaging platforms (BOUNDARY rule 43), where it replies
-// (rule 75, read-only, with Advanced: its own app), Persona
-// (`SOUL.md`), Memory (Hermes' built-in targets), its Automations, where else it is talking, and its open threads. Persona and memory are files of the bot's own profile,
+// (rule 75, read-only, with Advanced: its own app), Persona (`SOUL.md`), Memory (Hermes' built-in targets), where
+// else it is talking, and its open threads. Persona and memory are files of the bot's own profile,
 // read through `bots.page` when the page opens and on Read again (BOUNDARY rule 42); a bot on another computer is read
 // there by its own bridge. Nothing here writes: Edit opens the bot's main chat with a request in the composer, and
 // only the person sends it. File text is shown as plain text, never as HTML.
@@ -13,20 +13,15 @@ import { fileSize } from "../chat/parts/mediaLines";
 import { openExternal } from "../lib/openExternal";
 import { awayTime, sourceName } from "../elsewhere/format";
 import { useNow } from "../elsewhere/useNow";
-import { scheduleWords } from "../pages/schedule";
-import { statusOf } from "../pages/Automations";
 import { errorLine } from "../pages/kit";
 import { rowStatus } from "../threads/ThreadTree";
 import { StatusGlyph } from "../threads/StatusGlyph";
-import { botAutomations, botElsewhere, editDraft, fileProblem, memoryUse, type DraftKind } from "./botPage";
+import { botElsewhere, editDraft, fileProblem, memoryUse, type DraftKind } from "./botPage";
 import { PlatformsSection } from "../platforms/PlatformSection";
-import { PendingTemplate } from "../addbot/PendingTemplate";
 import { BotTraits, PendingSteps } from "../bots/BotEdits";
 import { DeleteBotDialog, useDeleteBlock } from "../bots/DeleteBot";
 import { WhereToReply } from "../bots/WhereToReply";
 import { useBotInfo } from "./BotIdentity";
-
-const AUTO_STATUS = { ok: "bp.autoOk", failed: "bp.autoFailed", never: "bp.autoNever", paused: "bp.autoPaused" } as const;
 
 export function BotSections({ bot }: { bot: Bot }) {
   const s = useStore();
@@ -51,7 +46,6 @@ export function BotSections({ bot }: { bot: Bot }) {
       },
     );
     void s.loadElsewhere(bot.name);
-    void s.loadAutomations();
     // a bot on another computer is read there (rule 45): Read again re-asks this bridge, which never forwards `fresh`
     void s.loadPlatforms(!remote && seq > 0);
     void s.loadThreads(bot.name);
@@ -72,7 +66,6 @@ export function BotSections({ bot }: { bot: Bot }) {
         </button>
       </div>
 
-      <PendingTemplate bot={bot} />
       <PendingSteps bot={bot} />
 
       <PlatformsSection bot={bot} />
@@ -107,7 +100,6 @@ export function BotSections({ bot }: { bot: Bot }) {
         )}
       </div>
 
-      <Automations bot={bot} />
       <Elsewhere bot={bot} />
       <Threads bot={bot} />
       <DeleteSection bot={bot} />
@@ -236,45 +228,6 @@ function Memory({ m, onEdit }: { m: MemoryTarget; onEdit: () => void }) {
         </ol>
       )}
     </section>
-  );
-}
-
-function Automations({ bot }: { bot: Bot }) {
-  const s = useStore();
-  const list = botAutomations(s.automations, bot.name);
-  return (
-    <>
-      <div className="st-gh bp-gh">
-        <span>{t("bp.automations")}</span>
-        <button
-          type="button"
-          className="bp-link"
-          onClick={() => s.openAutomations(null, list.length ? bot.name : null)}
-          data-testid="bp-open-automations"
-        >
-          {t("bp.openAutomations")}
-        </button>
-      </div>
-      <div className="st-grp bp-grp" data-testid="bp-automations">
-        {s.automations === null ? (
-          <Loading />
-        ) : list.length === 0 ? (
-          <p className="bp-empty">{t("bp.noAutomations")}</p>
-        ) : (
-          <ul className="bp-rows">
-            {list.map((a) => (
-              <li key={a.id}>
-                <button type="button" className="bp-row" onClick={() => s.openAutomations(`${a.bot}:${a.id}`, bot.name)} data-testid="bp-automation">
-                  <span className="bp-row-t">{a.name}</span>
-                  <span className="bp-row-s">{scheduleWords(a.schedule)}</span>
-                  <span className={`bp-row-st ${statusOf(a)}`}>{t(AUTO_STATUS[statusOf(a)])}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
-    </>
   );
 }
 

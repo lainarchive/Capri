@@ -42,7 +42,7 @@ export function addsOf(p: { tools: number; hooks: number; category: string }): s
   return out;
 }
 
-export function PluginsPage() {
+export function LegacyPluginsPage() {
   const s = useStore();
   const bots = s.bots;
   const scope = bots.find((b) => b.name === s.ui.pluginsBot) ?? bots.find((b) => b.name === s.selectedBot) ?? bots[0];
@@ -345,6 +345,8 @@ export function PluginsPage() {
   );
 }
 
+export { LocalPluginsPage as PluginsPage } from "./LocalPluginsPage";
+
 function CardShell({
   category,
   name,
@@ -621,7 +623,7 @@ function InstallSheet({ entry, bot, onClose, onInstalled }: { entry: CatalogEntr
     setSt({ step: "installing", ins });
     try {
       const r = await s.pluginsInstall(bot.name, entry.name, ins.sha);
-      const env = r.missing_env.join(", ");
+      const env = r.missing_env?.join(", ") ?? "";
       setSt({
         step: "done",
         // the title says it is installed; the body says only what is new: off until a value is set, or when it loads

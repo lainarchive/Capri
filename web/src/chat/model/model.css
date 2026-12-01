@@ -1,4 +1,8 @@
 /* Model + reasoning pill (header right) and its popover. Selection states are gray. */
+.mp-pop {
+  background: var(--pop);
+  color: var(--ink);
+}
 .mp-wrap {
   position: relative;
 }

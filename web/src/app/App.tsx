@@ -11,6 +11,7 @@ import { DetailsFallback } from "./DetailsFallback";
 import { PanelResizer } from "./PanelResizer";
 import { TermMenu } from "../sessions/term/TermMenu";
 import { SettingsView } from "./SettingsView";
+import { LocalPluginsPage } from "../pages/LocalPluginsPage";
 import { useLookAttributes, useThemeAttribute } from "./theme";
 import { useShortcuts } from "./shortcuts";
 import { useAsksBadge } from "./badge";
@@ -70,7 +71,7 @@ export function App() {
     <div className={`window${panelOpen ? " panel-open" : ""}${panelMax ? " panel-max" : ""}`} data-testid="window" lang={s.ui.lang}>
       <Sidebar />
       <main className="main" inert={panelMax} aria-hidden={panelMax || undefined}>
-        {s.ui.view === "settings" ? <SettingsView /> : s.ui.view === "session" ? (
+        {s.ui.view === "settings" ? <SettingsView /> : s.ui.view === "plugins" ? <LocalPluginsPage /> : s.ui.view === "session" ? (
           <Suspense fallback={null}>
             <SessionView />
           </Suspense>

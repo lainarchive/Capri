@@ -371,6 +371,18 @@ export interface PluginRow {
   needs_env: string[];
 }
 
+export interface PluginManagerEntry {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  enabled: boolean;
+  tools: { name: string; description: string; input_schema: Record<string, unknown> }[];
+  skills: { name: string; description: string; path: string }[];
+  mcp: { id: string; name: string; enabled: boolean; transport: "stdio" | "http" }[];
+  panels: { id: string; title: string; path: string }[];
+}
+
 /** One entry of Hermes' MCP catalog for one bot (`apps.list`, BOUNDARY rule 41). `state` comes from the bot's
  *  `mcp_servers` and whether Hermes keeps a sign-in for it; `unknown` when the bot's config could not be read. */
 export type AppState = "available" | "installed" | "disabled" | "needs_signin" | "unknown";
@@ -754,27 +766,38 @@ export interface OpMap {
   "automations.pause": { params: { bot: string; job: string }; result: { job: string } };
   "automations.resume": { params: { bot: string; job: string }; result: { job: string } };
   "automations.remove": { params: { bot: string; job: string }; result: { job: string } };
-  /** The bot's installed plugins, through its own `plugins.manage list`. */
-  "plugins.list": { params: { bot: string }; result: { plugins: PluginRow[] } };
-  /** The curated catalog from the profile's cache file (read-only), official tier first. */
+  "plugins.list": { params: { bot?: string }; result: { plugins: PluginManagerEntry[] } };
   "plugins.catalog": {
-    params: { bot: string; query?: string; category?: string; limit?: number };
+    params: { bot?: string; query?: string; category?: string; limit?: number };
     result: CatalogResult;
   };
-  /** Hermes reads the catalog entry at its pin (installs nothing); `sha` goes back with `plugins.install`. Only a
-   *  name the catalog cache lists is accepted: no Git URL, no `owner/repo`. */
-  "plugins.inspect": { params: { bot: string; catalog_name: string }; result: InspectResult };
-  "plugins.install": {
-    params: { bot: string; catalog_name: string; inspected_sha: string };
-    result: { name: string; enabled: boolean; restart_required: boolean; warnings: string[]; missing_env: string[] } & PluginLoad;
+  "plugins.inspect": {
+    params: { bot?: string; id?: string; catalog_name?: string };
+    result: { plugin: PluginManagerEntry };
   };
-  "plugins.toggle": { params: { bot: string; key: string; enable: boolean }; result: { name: string; restart_required: boolean } & PluginLoad };
+  "plugins.install": {
+    params: { bot?: string; path: string; replace?: boolean };
+    result: { plugin: PluginManagerEntry } & Partial<PluginLoad> & {
+      name?: string;
+      enabled?: boolean;
+      restart_required?: boolean;
+      warnings?: string[];
+      missing_env?: string[];
+    };
+  };
+  "plugins.toggle": {
+    params: { bot?: string; id?: string; key?: string; enabled?: boolean; enable?: boolean };
+    result: { id: string; enabled: boolean } & Partial<PluginLoad> & {
+      name?: string;
+      restart_required?: boolean;
+      restart_bot?: string;
+    };
+  };
   "plugins.update": {
     params: { bot: string; name: string };
     result: { name: string; unchanged: boolean; restart_required: boolean } & PluginLoad;
   };
-  /** Hermes' own `reload-plugins` on the bot's gateway: restarts nothing, interrupts nothing. */
-  "plugins.reload": { params: { bot: string; name?: string }; result: { load: "live" | "restart" | "failed"; line?: string; missing?: string[]; restart_bot?: string } };
+  "plugins.reload": { params: { bot?: string; name?: string }; result: { plugins: PluginManagerEntry[] } & Partial<PluginLoad> };
   /** Hermes' own `hermes -p <gateway> gateway restart` of the process that serves `bot` (`--yes` only with
    *  `interrupt`, right after a refusal); ok names every bot that went down with it. */
   "bots.restart": { params: { bot: string; interrupt?: boolean }; result: RestartResult };
@@ -785,7 +808,8 @@ export interface OpMap {
   /** The shell's link to a peer is up: its bots join bots.list as `<peer>:<name>`. */
   "peers.attach": { params: { peer: string; label: string; host: string; url: string }; result: { peer: string; bots: Bot[] } };
   "peers.detach": { params: { peer: string }; result: Record<string, never> };
-  "plugins.remove": { params: { bot: string; name: string }; result: { name: string } };
+  "plugins.remove": { params: { bot?: string; id?: string; name?: string }; result: { id: string } };
+  "plugins.panel": { params: { bot?: string; id: string; panel: string }; result: { html: string } };
   /** Hermes' MCP catalog with each entry's state for `bot`, and its integration skills (files only). */
   "apps.list": { params: { bot: string }; result: { catalog: boolean; apps: AppRow[]; skills: AppSkill[] } };
   /** `hermes -p <bot> mcp install <name>`, `mcp login <name>` (Hermes' own browser sign-in) and `mcp remove <name>`:

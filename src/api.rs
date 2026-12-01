@@ -1461,11 +1461,16 @@ enum BuiltinTool {
     WriteFile,
     RunCommand,
     AskUser,
+    LoadSkill,
 }
 
 #[derive(Clone)]
 enum ToolTarget {
     Builtin(BuiltinTool),
+    Plugin {
+        directory: PathBuf,
+        tool: crate::plugin::PluginTool,
+    },
     Mcp {
         server_id: String,
         tool_name: String,
@@ -1477,6 +1482,7 @@ struct AgentToolset {
     targets: HashMap<String, ToolTarget>,
     connections: HashMap<String, mcp::Connection>,
     servers: HashMap<String, McpServer>,
+    skills: HashMap<String, crate::plugin::SkillSource>,
 }
 
 struct AgentOutcome {
@@ -1585,6 +1591,7 @@ async fn agent_toolset(
         targets: HashMap::new(),
         connections: HashMap::new(),
         servers: HashMap::new(),
+        skills: HashMap::new(),
     };
     let mut aliases = HashSet::new();
     let ask_user = provider::ProviderTool {
@@ -1604,6 +1611,25 @@ async fn agent_toolset(
         ToolTarget::Builtin(BuiltinTool::AskUser),
     );
     toolset.definitions.push(ask_user);
+    let load_skill = provider::ProviderTool {
+        name: "load_skill".into(),
+        description: "Load the markdown body of an available skill.".into(),
+        input_schema: json!({
+            "type":"object",
+            "properties":{"name":{"type":"string"}},
+            "required":["name"]
+        }),
+    };
+    toolset.targets.insert(
+        load_skill.name.clone(),
+        ToolTarget::Builtin(BuiltinTool::LoadSkill),
+    );
+    toolset.definitions.push(load_skill);
+    let mut skill_notes = Vec::new();
+    for skill in crate::plugin::skill_sources(&state.store, &mut skill_notes).await {
+        toolset.skills.entry(skill.name.clone()).or_insert(skill);
+    }
+    notes.extend(skill_notes);
     if project_dir.is_some() {
         for (target, definition) in builtin_definitions().into_iter().filter(|(target, _)| {
             mode == Mode::Build || matches!(target, BuiltinTool::ReadFile | BuiltinTool::ListDir)
@@ -1617,7 +1643,36 @@ async fn agent_toolset(
     if mode == Mode::Plan {
         return toolset;
     }
-    let servers = state.store.state.lock().await.mcp_servers.clone();
+    let enabled_plugins = crate::plugin::enabled(&state.store, notes).await;
+    let mut servers = state.store.state.lock().await.mcp_servers.clone();
+    for plugin in enabled_plugins {
+        for tool in &plugin.manifest.tools {
+            let alias = format!("plugin__{}__{}", plugin.manifest.id, tool.name);
+            if !aliases.insert(alias.clone()) {
+                notes.push(format!("Plugin tool alias {alias} is already in use."));
+                continue;
+            }
+            toolset.targets.insert(
+                alias.clone(),
+                ToolTarget::Plugin {
+                    directory: plugin.root.clone(),
+                    tool: tool.clone(),
+                },
+            );
+            toolset.definitions.push(provider::ProviderTool {
+                name: alias,
+                description: tool.description.clone(),
+                input_schema: tool.input_schema.clone(),
+            });
+        }
+        for mut server in plugin.manifest.mcp {
+            if server.enabled {
+                server.id = format!("plugin__{}__{}", plugin.manifest.id, server.id);
+                server.name = format!("{} · {}", plugin.manifest.name, server.name);
+                servers.push(server);
+            }
+        }
+    }
     // shortcut: connect per run; pool only if startup latency becomes measurable.
     for server in servers.into_iter().filter(|server| server.enabled) {
         let connection = match mcp::connect(&server).await {
@@ -1845,6 +1900,18 @@ async fn agent_system_prompt(state: &AppState, thread: &Thread) -> Option<String
                 .into(),
         );
     }
+    let mut notes = Vec::new();
+    let skills = crate::plugin::skill_sources(&state.store, &mut notes).await;
+    if !skills.is_empty() {
+        parts.push(format!(
+            "Available skills:\n{}",
+            skills
+                .iter()
+                .map(|skill| format!("- {}: {}", skill.name, skill.description))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
     (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
@@ -2033,6 +2100,9 @@ async fn run_builtin(tool: BuiltinTool, args: &Value, project_dir: &str) -> mcp:
             BuiltinTool::AskUser => Err(Error::Invalid(
                 "The ask_user tool requires an active chat turn.".into(),
             )),
+            BuiltinTool::LoadSkill => Err(Error::Invalid(
+                "The load_skill tool requires an active chat turn.".into(),
+            )),
         }
     }
     .await;
@@ -2129,7 +2199,10 @@ async fn execute_agent_tool(
     let safe_args = redact_tool_args(&call.arguments, provider.api_key.as_deref());
     let requires_approval = match target {
         Some(ToolTarget::Builtin(
-            BuiltinTool::ReadFile | BuiltinTool::ListDir | BuiltinTool::AskUser,
+            BuiltinTool::ReadFile
+            | BuiltinTool::ListDir
+            | BuiltinTool::AskUser
+            | BuiltinTool::LoadSkill,
         )) => false,
         Some(_) => true,
         None => false,
@@ -2193,9 +2266,47 @@ async fn execute_agent_tool(
                             },
                             |output| mcp::ToolResult { ok: true, output },
                         )
+                    } else if matches!(tool, BuiltinTool::LoadSkill) {
+                        let name = call
+                            .arguments
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        match toolset.skills.get(name) {
+                            Some(skill) => match crate::plugin::skill_body(&skill.root, &skill.path).await {
+                                Ok(output) => mcp::ToolResult { ok: true, output },
+                                Err(error) => mcp::ToolResult { ok: false, output: error.to_string() },
+                            },
+                            None => mcp::ToolResult { ok: false, output: "Skill not found.".into() },
+                        }
                     } else if let Some(project_dir) = thread.project_dir.as_deref() {
                         execution.tools_ran = true;
                         run_builtin(*tool, &call.arguments, project_dir).await
+                    } else {
+                        mcp::ToolResult {
+                            ok: false,
+                            output: "Project folder is required.".into(),
+                        }
+                    }
+                }
+                Some(ToolTarget::Plugin { directory, tool }) => {
+                    if let Some(project_dir) = thread.project_dir.as_deref() {
+                        execution.tools_ran = true;
+                        match crate::plugin::run_tool(
+                            directory,
+                            tool,
+                            Path::new(project_dir),
+                            &call.arguments,
+                            cancellation,
+                        )
+                        .await
+                        {
+                            Ok(output) => mcp::ToolResult { ok: true, output },
+                            Err(error) => mcp::ToolResult {
+                                ok: false,
+                                output: error.to_string(),
+                            },
+                        }
                     } else {
                         mcp::ToolResult {
                             ok: false,
@@ -3952,7 +4063,7 @@ data: [DONE]
             .iter()
             .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
             .collect();
-        assert_eq!(names, ["ask_user", "read_file", "list_dir"]);
+        assert_eq!(names, ["ask_user", "load_skill", "read_file", "list_dir"]);
         fake.server.abort();
     }
 
@@ -4356,5 +4467,211 @@ data: [DONE]
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].content, "first");
         assert_eq!(messages[1].content, "answer");
+    }
+
+    #[tokio::test]
+    async fn plugin_tools_are_enabled_only_in_build_and_load_skill_is_read_only() {
+        let data = tempfile::tempdir().expect("data directory");
+        let store = Store::open(data.path()).await.expect("store");
+        let example =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/plugins/word-count");
+        crate::plugin::install(&store, &example, false)
+            .await
+            .expect("install example plugin");
+        crate::plugin::toggle(&store, "word-count", true)
+            .await
+            .expect("enable example plugin");
+        let state = AppState {
+            store: store.clone(),
+            client: reqwest::Client::new(),
+            running: Arc::new(Mutex::new(HashMap::new())),
+            approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        };
+        let project = tempfile::tempdir().expect("project directory");
+        let project_dir = project.path().to_string_lossy().into_owned();
+        let mut notes = Vec::new();
+        let build = agent_toolset(&state, Some(&project_dir), Mode::Build, &mut notes).await;
+        assert!(
+            build
+                .targets
+                .contains_key("plugin__word-count__count_words")
+        );
+        assert!(build.targets.contains_key("load_skill"));
+        let prompt = agent_system_prompt(
+            &state,
+            &Thread::new("Thread".into(), Some(project_dir.clone()), Vec::new()),
+        )
+        .await
+        .expect("skill prompt");
+        assert!(prompt.contains("word-count"));
+        assert!(prompt.contains("Use the word-count tool"));
+        assert!(!prompt.contains("Use `plugin__word-count__count_words`"));
+        let thread = Thread::new("Thread".into(), Some(project_dir.clone()), Vec::new());
+        let provider = Provider {
+            id: "provider".into(),
+            kind: ProviderKind::Openai,
+            name: "Provider".into(),
+            enabled: true,
+            base_url: Some("http://127.0.0.1".into()),
+            api_key: None,
+            models: vec!["model".into()],
+            cli: None,
+        };
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let call = provider::ToolCall {
+            id: "skill-call".into(),
+            name: "load_skill".into(),
+            arguments: serde_json::json!({"name":"word-count"}),
+        };
+        let context = AgentToolContext {
+            state: &state,
+            thread: &thread,
+            provider: &provider,
+            toolset: &build,
+            sender: &sender,
+            cancellation: &CancellationToken::new(),
+        };
+        let (ok, skill) =
+            execute_agent_tool(&context, &call, &mut AgentToolRunState::default()).await;
+        assert!(ok);
+        assert!(skill.contains("plugin__word-count__count_words"));
+
+        let mut plan_notes = Vec::new();
+        let plan = agent_toolset(&state, Some(&project_dir), Mode::Plan, &mut plan_notes).await;
+        assert!(!plan.targets.contains_key("plugin__word-count__count_words"));
+        assert!(plan.targets.contains_key("load_skill"));
+
+        crate::plugin::toggle(&store, "word-count", false)
+            .await
+            .expect("disable plugin");
+        let mut disabled_notes = Vec::new();
+        let disabled =
+            agent_toolset(&state, Some(&project_dir), Mode::Build, &mut disabled_notes).await;
+        assert!(
+            !disabled
+                .targets
+                .contains_key("plugin__word-count__count_words")
+        );
+    }
+
+    #[tokio::test]
+    async fn plugin_tool_waits_for_approval_and_returns_a_denial_to_the_model() {
+        let data = tempfile::tempdir().expect("data directory");
+        let store = Store::open(data.path()).await.expect("store");
+        let source = tempfile::tempdir().expect("plugin source");
+        let manifest = serde_json::json!({
+            "id":"approval-plugin",
+            "name":"Approval Plugin",
+            "version":"1.0.0",
+            "description":"Approval test plugin.",
+            "tools":[{
+                "name":"run",
+                "description":"Run an approved command.",
+                "command":["node","-e","process.stdout.write('ran')"],
+                "input_schema":{"type":"object"}
+            }],
+            "skills":[],
+            "mcp":[],
+            "panels":[]
+        });
+        tokio::fs::write(
+            source.path().join("capri-plugin.json"),
+            serde_json::to_vec(&manifest).expect("manifest json"),
+        )
+        .await
+        .expect("write manifest");
+        crate::plugin::install(&store, source.path(), false)
+            .await
+            .expect("install plugin");
+        crate::plugin::toggle(&store, "approval-plugin", true)
+            .await
+            .expect("enable plugin");
+
+        let mut thread = Thread::new(
+            "Thread".into(),
+            Some(source.path().to_string_lossy().into_owned()),
+            Vec::new(),
+        );
+        thread.id = "thread".into();
+        store.state.lock().await.threads.push(thread.clone());
+        let state = AppState {
+            store: store.clone(),
+            client: reqwest::Client::new(),
+            running: Arc::new(Mutex::new(HashMap::new())),
+            approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        };
+        let provider = Provider {
+            id: "provider".into(),
+            kind: ProviderKind::Openai,
+            name: "Provider".into(),
+            enabled: true,
+            base_url: Some("http://127.0.0.1".into()),
+            api_key: None,
+            models: vec!["model".into()],
+            cli: None,
+        };
+        let cancellation = CancellationToken::new();
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let task_state = state.clone();
+        let task_thread = thread.clone();
+        let task_project = thread.project_dir.clone().expect("project directory");
+        let task_provider = provider.clone();
+        let task_sender = sender.clone();
+        let task_cancellation = cancellation.clone();
+        let call = provider::ToolCall {
+            id: "call".into(),
+            name: "plugin__approval-plugin__run".into(),
+            arguments: serde_json::json!({}),
+        };
+        let task = tokio::spawn(async move {
+            let mut notes = Vec::new();
+            let toolset =
+                agent_toolset(&task_state, Some(&task_project), Mode::Build, &mut notes).await;
+            let context = AgentToolContext {
+                state: &task_state,
+                thread: &task_thread,
+                provider: &task_provider,
+                toolset: &toolset,
+                sender: &task_sender,
+                cancellation: &task_cancellation,
+            };
+            execute_agent_tool(&context, &call, &mut AgentToolRunState::default()).await
+        });
+        let approval: Value = serde_json::from_str(
+            receiver
+                .recv()
+                .await
+                .expect("approval event")
+                .trim_start_matches("data: ")
+                .trim(),
+        )
+        .expect("approval json");
+        assert_eq!(approval["type"], "approval");
+        assert_eq!(approval["name"], "plugin__approval-plugin__run");
+        respond_bridge_approval(&state, "thread", "call", false)
+            .await
+            .expect("deny plugin tool");
+        let (ok, output) = task.await.expect("tool task");
+        assert!(!ok);
+        assert!(output.contains("declined"));
+        let result: Value = serde_json::from_str(
+            receiver
+                .recv()
+                .await
+                .expect("tool result event")
+                .trim_start_matches("data: ")
+                .trim(),
+        )
+        .expect("tool result json");
+        assert_eq!(result["type"], "tool_result");
+        assert_eq!(result["ok"], false);
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("declined")
+        );
     }
 }

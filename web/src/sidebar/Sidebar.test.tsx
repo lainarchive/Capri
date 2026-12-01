@@ -59,5 +59,6 @@ describe("Sidebar bot list", () => {
     expect(section).toBeTruthy();
     expect(section).not.toContain("hidden");
     expect(html).toContain("Capri");
+    expect(html).toContain('data-testid="nav-plugins"');
   });
 });

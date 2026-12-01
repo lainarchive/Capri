@@ -737,6 +737,60 @@
   gap: 10px 12px;
   align-items: start;
 }
+.pl-local-install {
+  margin: 16px 0;
+  padding: 14px;
+  border: 1px solid var(--line-soft);
+  border-radius: 12px;
+  background: var(--raise);
+  color: var(--ink);
+}
+.pl-local-install > label {
+  display: block;
+  margin-bottom: 8px;
+  color: var(--body);
+  font-size: 12px;
+  font-weight: 600;
+}
+.pl-local-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.pl-local-controls > input {
+  flex: 1 1 260px;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--ink);
+}
+.pl-local-replace {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.pl-local-details {
+  position: relative;
+  grid-column: 1 / -1;
+  padding: 12px 28px 4px 0;
+  border-top: 1px solid var(--line-soft);
+  color: var(--body);
+}
+.pl-local-details h3 {
+  margin: 10px 0 4px;
+  color: var(--ink);
+  font-size: 12px;
+}
+.pl-local-details p {
+  margin: 4px 0;
+  font-size: 12px;
+}
 .pl-card .pl-pic {
   grid-row: span 2;
 }

@@ -54,6 +54,7 @@ import type {
   InspectResult,
   OpMap,
   PluginRow,
+  PluginManagerEntry,
   AppRun,
   ComputerDriverRun,
   ComputerStatus,
@@ -2555,6 +2556,13 @@ export interface Actions {
   pluginsToggle(bot: string, key: string, enable: boolean): Promise<OpMap["plugins.toggle"]["result"]>;
   pluginsUpdate(bot: string, name: string): Promise<OpMap["plugins.update"]["result"]>;
   pluginsRemove(bot: string, name: string): Promise<void>;
+  pluginManagerList(): Promise<PluginManagerEntry[]>;
+  pluginManagerInspect(id: string): Promise<PluginManagerEntry>;
+  pluginManagerInstall(path: string, replace: boolean): Promise<PluginManagerEntry>;
+  pluginManagerToggle(id: string, enabled: boolean): Promise<void>;
+  pluginManagerRemove(id: string): Promise<void>;
+  pluginManagerReload(): Promise<PluginManagerEntry[]>;
+  pluginManagerPanel(id: string, panel: string): Promise<string>;
   /** Apps (BOUNDARY rule 41): Hermes' MCP catalog and the bot's integration skills, read from files; a press runs one
    *  of `hermes -p <bot> mcp install|login|remove <name>`. */
   appsList(bot: string): Promise<OpMap["apps.list"]["result"]>;
@@ -3716,15 +3724,44 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       await loadAutomations();
       return r;
     },
-    pluginsList: async (bot) => (await bridge.request("plugins.list", { bot })).plugins,
+    pluginsList: async (bot) => (await bridge.request("plugins.list", { bot })).plugins as unknown as PluginRow[],
     pluginsCatalog: (bot, query, category) =>
       bridge.request("plugins.catalog", { bot, ...(query ? { query } : {}), ...(category ? { category } : {}) }),
-    pluginsInspect: (bot, catalogName) => bridge.request("plugins.inspect", { bot, catalog_name: catalogName }),
-    pluginsInstall: (bot, catalogName, sha) => bridge.request("plugins.install", { bot, catalog_name: catalogName, inspected_sha: sha }),
-    pluginsToggle: (bot, key, enable) => bridge.request("plugins.toggle", { bot, key, enable }),
+    pluginsInspect: async (bot, catalogName) =>
+      (await bridge.request("plugins.inspect", { bot, catalog_name: catalogName })) as unknown as InspectResult,
+    pluginsInstall: async (bot, catalogName, sha) =>
+      (await bridge.request("plugins.install", { bot, catalog_name: catalogName, inspected_sha: sha } as never)) as unknown as OpMap["plugins.install"]["result"],
+    pluginsToggle: async (bot, key, enable) =>
+      (await bridge.request("plugins.toggle", { bot, key, enable })) as unknown as OpMap["plugins.toggle"]["result"],
     pluginsUpdate: (bot, name) => bridge.request("plugins.update", { bot, name }),
     async pluginsRemove(bot, name) {
       await bridge.request("plugins.remove", { bot, name });
+    },
+    async pluginManagerList() {
+      const result = await bridge.request("plugins.list", { bot: "" });
+      return result.plugins as unknown as PluginManagerEntry[];
+    },
+    async pluginManagerInspect(id) {
+      const result = await bridge.request("plugins.inspect", { bot: "", catalog_name: id });
+      return (result as unknown as { plugin: PluginManagerEntry }).plugin;
+    },
+    async pluginManagerInstall(path, replace) {
+      const result = await bridge.request("plugins.install", { bot: "", path, replace } as never);
+      return (result as unknown as { plugin: PluginManagerEntry }).plugin;
+    },
+    async pluginManagerToggle(id, enabled) {
+      await bridge.request("plugins.toggle", { bot: "", key: id, enable: enabled });
+    },
+    async pluginManagerRemove(id) {
+      await bridge.request("plugins.remove", { bot: "", name: id });
+    },
+    async pluginManagerReload() {
+      const result = await bridge.request("plugins.reload", { bot: "" });
+      return (result as unknown as { plugins: PluginManagerEntry[] }).plugins;
+    },
+    async pluginManagerPanel(id, panel) {
+      const result = await bridge.request("plugins.panel", { bot: "", id, panel });
+      return result.html;
     },
     appsList: (bot) => bridge.request("apps.list", { bot }),
     appsRun: (verb, bot, name) =>

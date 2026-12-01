@@ -22,6 +22,14 @@ pub struct State {
     pub mcp_servers: Vec<McpServer>,
     #[serde(default)]
     pub agents: Vec<Agent>,
+    #[serde(default)]
+    pub plugins: Vec<PluginRecord>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PluginRecord {
+    pub id: String,
+    pub enabled: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -195,6 +203,7 @@ impl Thread {
 pub struct Store {
     pub state: Arc<Mutex<State>>,
     state_path: PathBuf,
+    data_dir: PathBuf,
 }
 
 impl Store {
@@ -209,7 +218,12 @@ impl Store {
         Ok(Self {
             state: Arc::new(Mutex::new(state)),
             state_path,
+            data_dir: data_dir.to_path_buf(),
         })
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     pub async fn save(&self, state: &State) -> Result<()> {

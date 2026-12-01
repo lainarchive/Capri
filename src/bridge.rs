@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::{
     api::{AppState, PostMessage},
+    plugin,
     store::{Agent, Image, Mode, RouteEntry, Store, Thread},
 };
 
@@ -552,6 +553,18 @@ async fn run_turns(
                 };
                 for event in translate_core_event(&pending.bot, &source, &mut tool_names) {
                     let mut event = event;
+                    if event.get("event").and_then(Value::as_str) == Some("turn.end")
+                        && !finish_open_tools(
+                            &outgoing,
+                            &pending.bot,
+                            &pending.thread_id,
+                            is_main,
+                            &mut tool_names,
+                        )
+                    {
+                        crate::api::interrupt_bridge_thread(&state, &pending.thread_id).await;
+                        return;
+                    }
                     if !is_main {
                         event["session"] = json!(pending.thread_id);
                     }
@@ -564,6 +577,15 @@ async fn run_turns(
             }
         }
         if !ended {
+            if !finish_open_tools(
+                &outgoing,
+                &pending.bot,
+                &pending.thread_id,
+                is_main,
+                &mut tool_names,
+            ) {
+                break;
+            }
             let message = "The chat stream ended before the turn completed.".to_owned();
             let mut message_event =
                 json!({"event":"message","bot":pending.bot,"id":"error-1","text":message});
@@ -644,6 +666,28 @@ async fn run_turns(
             receiver,
         };
     }
+}
+
+fn finish_open_tools(
+    outgoing: &mpsc::UnboundedSender<Message>,
+    bot: &str,
+    thread_id: &str,
+    is_main: bool,
+    tool_names: &mut HashMap<String, String>,
+) -> bool {
+    for (tool_id, name) in tool_names.drain() {
+        let mut event = json!({
+            "event":"tool.end","bot":bot,"tool_id":tool_id,"name":name,
+            "ok":false,"ms":0,"error":"The turn ended before this tool completed."
+        });
+        if !is_main {
+            event["session"] = json!(thread_id);
+        }
+        if !send_event(outgoing, event) {
+            return false;
+        }
+    }
+    true
 }
 
 async fn is_main_thread(state: &AppState, thread_id: &str) -> bool {
@@ -918,8 +962,95 @@ async fn dispatch(
                 .map_err(|error| ("not_found", error))?;
             Ok(json!({}))
         }
+        "plugins.list" => {
+            Ok(json!({"plugins":plugin::list(&state.store).await.map_err(plugin_bridge_error)?}))
+        }
+        "plugins.catalog" => {
+            Ok(json!({"total":0,"matched":0,"entries":[],"categories":{},"generated_at":null}))
+        }
+        "plugins.inspect" => {
+            let id = plugin_id_param(request)?;
+            Ok(
+                json!({"plugin":plugin::inspect(&state.store, &id).await.map_err(plugin_bridge_error)?}),
+            )
+        }
+        "plugins.install" => {
+            let path = request
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|path| !path.trim().is_empty())
+                .ok_or((
+                    "bad_request",
+                    "A local plugin folder path is required.".into(),
+                ))?;
+            let replace = request
+                .get("replace")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let plugin = plugin::install(&state.store, Path::new(path), replace)
+                .await
+                .map_err(plugin_bridge_error)?;
+            Ok(json!({"plugin":plugin}))
+        }
+        "plugins.toggle" => {
+            let id = plugin_id_param(request)?;
+            let enabled = request
+                .get("enabled")
+                .or_else(|| request.get("enable"))
+                .and_then(Value::as_bool)
+                .ok_or(("bad_request", "An enabled state is required.".into()))?;
+            plugin::toggle(&state.store, &id, enabled)
+                .await
+                .map_err(plugin_bridge_error)?;
+            Ok(json!({"id":id,"enabled":enabled}))
+        }
+        "plugins.remove" => {
+            let id = plugin_id_param(request)?;
+            plugin::remove(&state.store, &id)
+                .await
+                .map_err(plugin_bridge_error)?;
+            Ok(json!({"id":id}))
+        }
+        "plugins.reload" => {
+            Ok(json!({"plugins":plugin::reload(&state.store).await.map_err(plugin_bridge_error)?}))
+        }
+        "plugins.panel" => {
+            let id = plugin_id_param(request)?;
+            let panel = request
+                .get("panel")
+                .or_else(|| request.get("panel_id"))
+                .and_then(Value::as_str)
+                .ok_or(("bad_request", "A panel id is required.".into()))?;
+            let html = plugin::panel_html(&state.store, &id, panel)
+                .await
+                .map_err(plugin_bridge_error)?;
+            Ok(json!({"html":html}))
+        }
         _ => not_available(op),
     }
+}
+
+fn plugin_id_param(request: &Value) -> Result<String, BridgeError> {
+    request
+        .get("id")
+        .or_else(|| request.get("plugin_id"))
+        .or_else(|| request.get("name"))
+        .or_else(|| request.get("key"))
+        .or_else(|| request.get("catalog_name"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or(("bad_request", "A plugin id is required.".into()))
+}
+
+fn plugin_bridge_error(error: plugin::PluginError) -> BridgeError {
+    let code = match &error {
+        plugin::PluginError::NotFound => "not_found",
+        plugin::PluginError::Exists => "conflict",
+        plugin::PluginError::State(_) => "internal",
+        _ => "bad_request",
+    };
+    (code, error.to_string())
 }
 
 async fn thread_list(
@@ -2088,6 +2219,58 @@ mod tests {
                 "turn.end",
                 "bot.status"
             ]
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn interrupted_tool_emits_tool_end_before_turn_end() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (state, server) = mock_chat_state(directory.path(), directory.path(), Vec::new()).await;
+        let (sender, receiver) = mpsc::unbounded_channel();
+        sender
+            .send("data: {\"type\":\"tool\",\"id\":\"read-1\",\"name\":\"read_file\"}\n\n".into())
+            .expect("tool event");
+        sender
+            .send("data: {\"type\":\"done\",\"message\":{\"id\":\"stopped\",\"content\":\"\",\"notes\":[\"Stopped.\"]}}\n\n".into())
+            .expect("interrupt event");
+        drop(sender);
+        let (outgoing, mut output) = mpsc::unbounded_channel();
+        run_turns(
+            state,
+            BridgeRuntime::default(),
+            outgoing,
+            PendingTurn {
+                bot: "bot".into(),
+                thread_id: "thread".into(),
+                receiver,
+            },
+        )
+        .await;
+        let events = std::iter::from_fn(|| output.try_recv().ok())
+            .filter_map(|message| match message {
+                Message::Text(text) => serde_json::from_str::<Value>(&text).ok(),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let tool_end = events
+            .iter()
+            .position(|event| event["event"] == "tool.end")
+            .expect("closed tool event");
+        let turn_end = events
+            .iter()
+            .position(|event| event["event"] == "turn.end")
+            .expect("turn end event");
+        assert!(tool_end < turn_end);
+        assert_eq!(events[tool_end]["tool_id"], "read-1");
+        assert_eq!(events[tool_end]["ok"], false);
+        assert_eq!(events[turn_end]["outcome"], "interrupted");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["event"] == "turn.end")
+                .count(),
+            1
         );
         server.abort();
     }

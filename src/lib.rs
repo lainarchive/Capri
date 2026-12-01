@@ -2,6 +2,7 @@ pub mod api;
 pub mod bridge;
 pub mod command_path;
 pub mod mcp;
+pub mod plugin;
 pub mod provider;
 pub mod server;
 pub mod store;

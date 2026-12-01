@@ -1451,6 +1451,13 @@ fn start_capri_server<R: tauri::Runtime>(
 ) -> Result<(u16, String), Box<dyn std::error::Error>> {
     let data_dir = capri::server::default_data_dir()?;
     let resource_dir = app.path().resource_dir()?;
+    let bundled_skills = resource_dir.join("skills");
+    let skills_dir = if bundled_skills.is_dir() {
+        bundled_skills
+    } else {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../skills")
+    };
+    std::env::set_var("CAPRI_SKILLS_DIR", skills_dir);
     let bundled_web = resource_dir.join("web");
     #[cfg(debug_assertions)]
     let web_dir = if bundled_web.join("index.html").is_file() {

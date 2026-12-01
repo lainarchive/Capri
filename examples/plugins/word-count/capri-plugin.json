@@ -1,0 +1,35 @@
+{
+  "id": "word-count",
+  "name": "Word Count",
+  "version": "1.0.0",
+  "description": "Count words in a project file.",
+  "tools": [
+    {
+      "name": "count_words",
+      "description": "Count the words in a project file.",
+      "command": ["node", "${PLUGIN_DIR}/count.mjs"],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string", "description": "A project-relative file path." }
+        },
+        "required": ["path"]
+      }
+    }
+  ],
+  "skills": [
+    {
+      "name": "word-count",
+      "description": "Use the word-count tool for file counts.",
+      "path": "SKILL.md"
+    }
+  ],
+  "mcp": [],
+  "panels": [
+    {
+      "id": "summary",
+      "title": "Word Count",
+      "path": "panel.html"
+    }
+  ]
+}

@@ -32,6 +32,7 @@
     "active": true,
     "resources": {
       "../web/dist/": "web",
+      "../skills/": "skills",
       "../NOTICE": "NOTICE"
     },
     "targets": ["nsis", "msi"],

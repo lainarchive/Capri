@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import "./sidebar.css";
 import { selectAsks, selectSidebarBots, useStore } from "../state/store";
 import { openNewSessionMenu, SessionList, SessionsHeader } from "../sessions/SessionsSection";
-import { GearIcon, IconButton, PlusIcon, SearchIcon } from "../ui";
+import { GearIcon, IconButton, PlugIcon, PlusIcon, SearchIcon } from "../ui";
 import { BotRow, threadsLatest } from "./BotRow";
 import { threadKey } from "../threads/types";
 import { useRowDrag } from "./useRowDrag";
@@ -24,6 +24,7 @@ import { useAutoSplit } from "./autoSplit";
 import { DiskChip } from "./DiskChip";
 import { CpuChip } from "./CpuChip";
 import { matchesSearch, searchKey } from "../lib/textMatch";
+import type { PluginManagerEntry } from "../lib/protocol";
 
 const sessionBackground = (target: EventTarget) => target instanceof Element && !target.closest(".ss-row, .tg-h, button, input, textarea, select, a, [contenteditable], [role=menu], [role=menuitem]");
 
@@ -58,6 +59,8 @@ export function Sidebar() {
   // the bots whose threads all show ("Show N more" pressed): the rest of a bot's threads are out of view, so their
   // unread answers count on its row
   const [allThreads, setAllThreads] = useState<readonly string[]>([]);
+  const [panelPlugins, setPanelPlugins] = useState<PluginManagerEntry[]>([]);
+  const [panelContent, setPanelContent] = useState<{ title: string; html: string } | null>(null);
   const needle = searchKey(q.trim());
   const listed = selectSidebarBots(s);
   const bots = needle
@@ -84,6 +87,16 @@ export function Sidebar() {
   const split = useSideSplit(botSec, termSec);
   // auto (nothing dragged, no search): each region as tall as its rows, or cut on a whole row (autoSplit.ts)
   useAutoSplit(botSec, termSec, SESSIONS_ENTRY && !needle && split.share === null);
+  const refreshPanels = useCallback(() => {
+    void s.pluginManagerList().then(setPanelPlugins).catch(() => setPanelPlugins([]));
+  }, [s.pluginManagerList]);
+  useEffect(() => {
+    if (s.conn === "open") refreshPanels();
+  }, [s.conn, s.ui.view, refreshPanels]);
+  useEffect(() => {
+    window.addEventListener("capri-plugins-change", refreshPanels);
+    return () => window.removeEventListener("capri-plugins-change", refreshPanels);
+  }, [refreshPanels]);
 
   return (
     <aside className="side" data-testid="sidebar">
@@ -112,6 +125,31 @@ export function Sidebar() {
         />
       </label>
       <NeedsStrip asks={asks} />
+      {panelPlugins.some((plugin) => plugin.enabled && plugin.panels.length > 0) && (
+        <section className="side-sec plugin-panels" data-testid="sidebar-panels">
+          <div className="side-sh">Panels</div>
+          {panelPlugins.filter((plugin) => plugin.enabled).flatMap((plugin) => plugin.panels.map((panel) => (
+            <button
+              className="plugin-panel-link"
+              key={`${plugin.id}:${panel.id}`}
+              type="button"
+              onClick={() => {
+                void s.pluginManagerPanel(plugin.id, panel.id)
+                  .then((html) => setPanelContent({ title: panel.title, html }))
+                  .catch(() => setPanelContent(null));
+              }}
+            >
+              {panel.title}
+            </button>
+          )))}
+          {panelContent && (
+            <div className="plugin-panel-content">
+              <div className="side-sh">{panelContent.title}</div>
+              <iframe title={panelContent.title} srcDoc={panelContent.html} sandbox="allow-scripts" />
+            </div>
+          )}
+        </section>
+      )}
       <section ref={botSec} className={`side-sec${needle && bots.length === 0 ? " side-sec-fit" : ""}`} data-testid="side-bots" style={needle ? undefined : split.bots}>
         <div className="side-sh">{t("nav.bots")}</div>
         <nav ref={botNav} className="bot-list" aria-label={t("nav.bots")} role="tree">
@@ -196,6 +234,16 @@ export function Sidebar() {
         <CpuChip />
         {/* one compact row with Settings and usage */}
         <div className="foot-row" data-testid="foot-row">
+          <button
+            type="button"
+            className={`nav nav-i${s.ui.view === "plugins" ? " on" : ""}`}
+            title={t("nav.plugins")}
+            onClick={() => (s.ui.view === "plugins" ? s.closeSettings() : s.openPlugins())}
+            data-testid="nav-plugins"
+          >
+            <PlugIcon />
+            <span className="vh">{t("nav.plugins")}</span>
+          </button>
           <button
             type="button"
             className={`nav nav-i${inSettings && s.ui.settingsPage !== "accounts" ? " on" : ""}`}
