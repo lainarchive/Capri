@@ -63,7 +63,7 @@ describe("parseDrafts", () => {
     expect(parseDrafts(block({ ...CURSOR, program: "/usr/local/bin/kilo" }))[0].why).toBe("kilo");
     for (const p of ["claude", "codex", "gemini", "cline"]) expect(botRefusal(p), p).toBe("builtin");
     expect(t("ag.why.opencode")).toBe("Use the built-in OpenCode.");
-    expect(t("ag.why.interp")).toBe("A bot may not propose a shell or an interpreter as the program.");
+    expect(t("ag.why.interp")).toBe("An agent may not propose a shell or an interpreter as the program.");
   });
 });
 

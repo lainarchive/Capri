@@ -61,7 +61,6 @@ export interface SettingsSlotProps {
 export interface AddBotSlotProps {
   onClose: () => void;
   /** Connect over SSH was picked: the popover closes and the sidebar opens the confirm card (it outlives the popover). */
-  onSsh?: () => void;
 }
 
 export interface SlotProps {

@@ -5,7 +5,6 @@ import { useStore } from "../../state/store";
 import { fileName, fileSize, mediaKind, type MediaKind } from "./mediaLines";
 import "./media.css";
 import { t } from "../../i18n";
-import { remoteOnly } from "../../app/remote";
 import { isTopDialog } from "../../lib/topDialog";
 
 type Loaded =

@@ -18,7 +18,6 @@ import { reasoningPill } from "../chat/model/levels";
 import { Appearance } from "./Appearance";
 import { AccountsPage } from "./accounts/AccountsPage";
 import { TerminalPage } from "./terminal/TerminalPage";
-import { SshMarker } from "../peers/SshMarker";
 import { setBar, useTasks } from "../tasks/state";
 import { DISK_WARN_CHOICES, diskWarn, setDiskWarn } from "../lib/disk";
 import { cpuWarn, setCpuWarn } from "../lib/cpu";
@@ -61,9 +60,8 @@ export default function Settings({ page }: SlotProps["settings"]) {
   const list = useRef<HTMLDivElement>(null);
   const body = useRef<HTMLDivElement>(null);
   // the conditions the pages show their rows under (search.ts `when`)
-  const remote = false;
   const shells = useShells();
-  const entries = settingsEntries({ mac: isMacPlatform(), remote, shells: !!shells?.length, bots: [] }).filter((entry) =>
+  const entries = settingsEntries({ mac: isMacPlatform(), shells: !!shells?.length, bots: [] }).filter((entry) =>
     APP_PAGES.some((candidate) => candidate.id === entry.page),
   );
   const results = q.trim()
@@ -341,7 +339,6 @@ function BotPage({ bot }: { bot: Bot }) {
           <span className="be-sub">
             <i className={`st-dot ${live ? "working" : bot.status}`} aria-hidden="true" />
             <span className="be-st">{live ? t("bot.working") : statusText(bot.status)}</span>
-            {bot.host && <SshMarker bot={bot} full testId="page-ssh" />}
           </span>
           {bot.description && <p className="be-desc">{bot.description}</p>}
           <div className="be-acts">
@@ -475,11 +472,7 @@ function BotCard({ bot }: { bot: Bot }) {
             <span className="bc-st" title={stWord} data-testid={`bot-status-${bot.name}`}>
               {stWord}
             </span>
-            {bot.host ? (
-              <SshMarker bot={bot} testId={`card-ssh-${bot.name}`} />
-            ) : (
-              bot.name !== bot.display_name.toLowerCase() && <code title={bot.name}>{bot.name}</code>
-            )}
+            {bot.name !== bot.display_name.toLowerCase() && <code title={bot.name}>{bot.name}</code>}
           </span>
         </span>
       </span>

@@ -33,7 +33,6 @@ const TerminalPanel = lazy(() => import("../terminal/Panel").then((m) => ({ defa
 
 export function App() {
   const s = useStore();
-  const remote = false;
   useThemeAttribute(s.ui.theme);
   useLookAttributes(s.ui.look);
   useShortcuts();
@@ -66,7 +65,7 @@ export function App() {
   // a bot's chat shows its Details and Plans; a SESSIONS chat shows Plans for that session alone
   // on a server (rule 47) a session of this computer has no Plans panel: its agent's records are here, not there
   const onSession = s.ui.view === "session" && !!s.ui.session;
-  const panelOpen = s.ui.panelOpen && ((s.ui.view === "chat" && !!bot) || (onSession && !remote));
+  const panelOpen = s.ui.panelOpen && ((s.ui.view === "chat" && !!bot) || onSession);
   // maximised in place: the panel takes the chat column's room; the chat stays mounted (draft, scroll, stream)
   const panelMax = panelOpen && !onSession && s.ui.panelMax;
   const Details = slots.detailsPanel;

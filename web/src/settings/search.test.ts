@@ -1,13 +1,12 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { DICT, LANGS, setLang, type Key } from "../i18n";
+import { describe, expect, it } from "vitest";
+import { DICT, LANGS, type Key } from "../i18n";
 import { rank, searchSettings, settingsEntries, SETTING_ROWS, type SearchCtx, type SearchEntry, type When } from "./search";
 import { SHORTCUTS } from "./shortcuts";
 
 const ctx = (over: Partial<SearchCtx> = {}): SearchCtx => ({
   mac: true,
-  remote: false,
   shells: true,
   bots: [{ name: "kami", display_name: "Kami" }],
   ...over,
@@ -16,8 +15,6 @@ const titles = (q: string, c = ctx()) => searchSettings(settingsEntries(c), q).m
 const entry = (title: string, where = "", alias = ""): SearchEntry => ({ id: title, page: "general", title, where, alias });
 
 describe("Settings search: matching and ranking", () => {
-  afterEach(() => setLang("en"));
-
   it("finds a page and its settings, the page first", () => {
     const got = titles("terminal");
     expect(got[0]).toBe("Terminal · App");
@@ -49,29 +46,19 @@ describe("Settings search: matching and ranking", () => {
     expect(got.indexOf("Right-click pastes")).toBeLessThan(got.indexOf("Confirm multi-line paste"));
   });
 
-  it("ignores white space, so Korean matches with and without spaces", () => {
-    setLang("ko");
-    // the theme row's alias holds "다크 모드"
-    for (const q of ["다크 모드", "다크모드", "다크  모드"]) expect(titles(q), q).toContain("테마 · 일반");
-    // a title written with a space, typed without one
-    expect(titles("줄높이")).toContain("줄 높이 · 터미널");
-    expect(titles("줄 높이")[0]).toBe("줄 높이 · 터미널");
+  it("ignores white space in a query and the matching alias", () => {
+    for (const q of ["dark mode", "darkmode", "dark  mode"]) expect(titles(q), q).toContain("Theme · General");
   });
 
   it("matches a decomposed (NFD) query and letter case as typed", () => {
-    setLang("ko");
-    const nfd = "글꼴".normalize("NFD");
-    expect(nfd).not.toBe("글꼴");
-    expect(titles(nfd)[0]).toBe("글꼴 · 터미널");
-    setLang("en");
+    const normalized = entry("Café", "General");
+    expect(searchSettings([normalized], "cafe\u0301").map((e) => e.title)).toEqual(["Café"]);
     expect(titles("FoNt")[0]).toBe("Font · Terminal");
   });
 
-  it("finds English words in every language through the aliases", () => {
-    setLang("ja");
-    expect(titles("font")).toContain("フォント · ターミナル");
-    setLang("zh");
-    expect(titles("clipboard")).toContain("剪贴板 · 终端");
+  it("finds English words through the aliases", () => {
+    expect(titles("font")).toContain("Font · Terminal");
+    expect(titles("clipboard")).toContain("Clipboard · Terminal");
   });
 
   it("puts alias-only hits after title hits", () => {
@@ -82,8 +69,8 @@ describe("Settings search: matching and ranking", () => {
     expect(rank(got.find((e) => e.title === "When the window closes")!, "tray")).toBe(4);
   });
 
-  it("offers each bot's page and its settings under the bot's name", () => {
-    expect(titles("kami")[0]).toBe("Kami · Bots");
+  it("offers each agent's page and its settings under the agent's name", () => {
+    expect(titles("kami")[0]).toBe("Kami · Agents");
     expect(titles("persona")).toContain("Persona · Kami");
     expect(titles("main model")).toEqual(["Main chat model · Kami"]);
     expect(titles("persona", ctx({ bots: [] }))).toEqual([]);
@@ -96,11 +83,9 @@ describe("Settings search: only what is shown is offered", () => {
     expect(titles("option", ctx({ mac: false }))).not.toContain("Option as Meta · Terminal");
   });
 
-  it("offers the server rows in remote-only mode and the computer sections off it", () => {
+  it("offers the computer sections", () => {
     expect(titles("change server")).toEqual([]);
-    expect(titles("change server", ctx({ remote: true }))[0]).toBe("Change server · General");
     expect(titles("this computer")).toContain("This computer · Computer");
-    expect(titles("this computer", ctx({ remote: true }))).not.toContain("This computer · Computer");
   });
 
   it("offers Default shell once this computer's shells are known", () => {
@@ -114,8 +99,8 @@ describe("Settings search: only what is shown is offered", () => {
     expect(titles("shortcut split")).toContain("Split the terminal right · down · General");
   });
 
-  it("gives every entry a unique id and a title and alias in all four languages", () => {
-    const ids = settingsEntries(ctx({ remote: false })).map((e) => e.id);
+  it("gives every entry a unique id and a title and alias in English", () => {
+    const ids = settingsEntries(ctx()).map((e) => e.id);
     expect(new Set(ids).size).toBe(ids.length);
     for (const defs of Object.values(SETTING_ROWS)) {
       for (const d of defs) {
@@ -123,9 +108,6 @@ describe("Settings search: only what is shown is offered", () => {
         for (const l of LANGS) {
           expect(DICT[l][d.title], `${l} ${d.title}`).toBeTruthy();
           expect(DICT[l][d.alias], `${l} ${d.alias}`).toBeTruthy();
-          // the other languages carry the English words too (Korean says 셸, never "shell": i18n.test.ts)
-          if (l !== "en")
-            for (const w of DICT.en[d.alias].split(" ")) if (!(l === "ko" && w === "shell")) expect(DICT[l][d.alias], `${l} ${d.alias}`).toContain(w);
         }
       }
     }
@@ -151,7 +133,7 @@ const between = (text: string, from: string, to?: string) => {
 const PAGE_SOURCE: Record<keyof typeof SETTING_ROWS, string[]> = {
   accounts: [read("settings/accounts/AccountsPage.tsx"), read("settings/accounts/GithubAccounts.tsx")],
   bot: [read("settings/BotSections.tsx"), between(slot, "function BotPage(", "function BotsPage(")],
-  general: [between(slot, "function GeneralPage("), read("settings/Appearance.tsx"), read("peers/RemoteMachines.tsx")],
+  general: [between(slot, "function GeneralPage("), read("settings/Appearance.tsx")],
   terminal: [read("settings/terminal/TerminalPage.tsx")],
   agents: [read("settings/agents/AgentsPage.tsx")],
   computer: [read("settings/computer/ComputerPage.tsx")],
@@ -202,13 +184,6 @@ function guard(f: Found): When | undefined {
   const before = f.text.slice(Math.max(0, f.at - 160), f.at);
   if (/isMac(Platform)?\(\) && \(\s*$/.test(before)) return "mac";
   if (/shells && shells\.length > 0 && \(\s*$/.test(before)) return "shells";
-  // the else side of a `{remote ? (…) : (` in the lines just before
-  const tern = f.text.lastIndexOf("{remote ? (", f.at);
-  if (tern >= 0 && f.at - tern < 600 && f.text.slice(tern, f.at).includes(") : (")) return "local";
-  // the Computer page returns early in remote-only mode: what follows that branch's own return is shown off it only
-  const remoteBranch = f.text.indexOf("if (remote) {\n    return (");
-  if (remoteBranch >= 0 && f.at > f.text.indexOf("return (", f.text.indexOf("return (", remoteBranch) + 1)) return "local";
-  if (f.text.startsWith("function GeneralPage(") && f.at > f.text.indexOf("function ServerBlock(")) return "remote";
   return undefined;
 }
 

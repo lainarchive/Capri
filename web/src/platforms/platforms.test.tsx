@@ -17,7 +17,7 @@ const state = (over: Partial<PlatformState> = {}): PlatformState => ({
   reason_kind: "discord_privileged_intents",
   unknown_why: "",
   reason: "Shard ID None is requesting privileged intents that have not been explicitly enabled in the developer portal.",
-  guidance: "Hermes is requesting: - Message Content Intent - Server Members Intent (required for DISCORD_ALLOWED_ROLES)",
+  guidance: "Relay is requesting: - Message Content Intent - Server Members Intent (required for DISCORD_ALLOWED_ROLES)",
   restart: "hermes -p default gateway restart",
   intents: ["Message Content", "Server Members"],
   ...over,
@@ -91,24 +91,24 @@ describe("the bot page's section", () => {
     const words = text(html);
     expect(words).toContain("Disconnected");
     expect(words).toContain("since");
-    expect(words).toContain("Discord refused the bot's privileged gateway intents.");
+    expect(words).toContain("Discord refused the agent's privileged gateway intents.");
     expect(words).toContain("Turn on Message Content Intent and Server Members Intent in the Discord Developer Portal");
     expect(words).toContain("Privileged Gateway Intents");
     expect(words).toContain("Or remove the role allowlist that needs Server Members Intent.");
-    expect(words).toContain("requesting privileged intents"); // Hermes' own words
-    expect(words).toContain("Server Members Intent (required for DISCORD_ALLOWED_ROLES)"); // Hermes' guidance
+    expect(words).toContain("requesting privileged intents");
+    expect(words).toContain("Server Members Intent (required for DISCORD_ALLOWED_ROLES)");
     expect(html).toContain('href="https://discord.com/developers/applications"');
     expect(html).toContain('<code data-testid="pf-restart">hermes -p default gateway restart</code>');
     expect(html).toContain('data-testid="pf-copy"');
-    expect(words).toContain("This bot runs on the default gateway");
+    expect(words).toContain("This agent runs on the default gateway");
     // nothing that changes anything: no button but Copy
     expect([...html.matchAll(/<button[^>]*data-testid="([^"]+)"/g)].map((m) => m[1])).toEqual(["pf-copy"]);
   });
 
-  it("without Hermes' guidance the intents are stated as Hermes' rule, not guessed", () => {
+  it("without runtime guidance the intents are stated without guessing", () => {
     const words = text(item(state({ status: "failed", intents: [], guidance: "" })));
     expect(words).toContain("Failed to connect");
-    expect(words).toContain("Server Members Intent too when the bot has a role allowlist (DISCORD_ALLOWED_ROLES)");
+    expect(words).toContain("Server Members Intent too when the agent has a role allowlist (DISCORD_ALLOWED_ROLES)");
   });
 
   it("a bot with its own gateway names no other gateway", () => {

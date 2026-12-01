@@ -863,7 +863,6 @@ function TermHeadState({ rec, unseen }: { rec: SessionRec; unseen: Unseen | unde
 }
 
 export function SessionView() {
-  const remote = false;
   const s = useStore();
   const ss = useSessions();
   const sp = useSplit();
@@ -1058,13 +1057,13 @@ export function SessionView() {
               </button>
             )}
             {showChat && <SessionModel rec={rec} options={ss.models[rec.id]} note={ss.notes[rec.id]} />}
-            {showChat && !remote && <PanelToggle working={workingSubagents(c)} />}
+            {showChat && <PanelToggle working={workingSubagents(c)} />}
           </div>
         )}
         {termHead && (
           <div className="head-right ss-head-right">
             {/* the right panel follows the focused pane: what runs in it (its harness, model, subagents) */}
-            {!remote && <PanelToggle working={0} />}
+            <PanelToggle working={0} />
             <button
               type="button"
               className="ss-toggle"

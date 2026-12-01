@@ -43,13 +43,13 @@ describe("a split card cell's menu", () => {
     }
   });
 
-  it("draws the item as a menu item named for the one bot, else for a bot of several", () => {
+  it("draws the item as a menu item named for the one agent, else for several", () => {
     shown.bots = [bot("demo-bot", { display_name: "Demo" })];
     const one = menu(rec());
     expect(one).toContain('role="menu"');
     expect(one).toMatch(/<button type="button" role="menuitem" class="row-mi" data-testid="session-hand">Hand to Demo…<\/button>/);
     shown.bots = [bot("demo-bot"), bot("default")];
-    expect(menu(rec())).toMatch(/role="menuitem" class="row-mi" data-testid="session-hand">Hand to a bot…<\/button>/);
+    expect(menu(rec())).toMatch(/role="menuitem" class="row-mi" data-testid="session-hand">Hand to an agent…<\/button>/);
   });
 
   it("opens the row's card for the folder its own session started in, one per cell", () => {

@@ -15,7 +15,6 @@
 // from 2rami/kasaterm's folder git badge (a look every 1.5 s, 5 s between reads on a change, 30 s with nothing
 // changed); code written fresh. `planGitReads` is the schedule as a pure function, `createFolderGit` the store.
 import { useEffect, useRef, useSyncExternalStore, type RefObject } from "react";
-import { remoteOnly } from "../app/remote";
 import { sessionEnding } from "../app/sessionEnd";
 import { t } from "../i18n";
 import type { FolderGitState } from "../lib/protocol";
@@ -193,7 +192,7 @@ export type FolderGitStore = ReturnType<typeof createFolderGit>;
 
 /** The app's one store: this computer's bridge, the setting, the window's visibility. */
 export const folderGit: FolderGitStore = createFolderGit({
-  enabled: () => readTermSettings().folderGit && !remoteOnly(),
+  enabled: () => readTermSettings().folderGit,
   hidden: () => typeof document !== "undefined" && document.visibilityState === "hidden",
   ending: () => sessionEnding(),
   stamps: (folders) => getStore().actions.gitStamps(folders).then((r) => r.stamps),

@@ -21,18 +21,15 @@ import { SHORTCUTS } from "./shortcuts";
 /** What the conditions read: the platform, the server mode, whether this computer listed its shells, the bots. */
 export type SearchCtx = {
   mac: boolean;
-  remote: boolean;
   shells: boolean;
   bots: readonly { name: string; display_name: string }[];
 };
 
-/** A row shown only on macOS, only in remote-only mode, only off it, or only once this computer's shells are known. */
-export type When = "mac" | "remote" | "local" | "shells";
+/** A row shown only on macOS or once this computer's shells are known. */
+export type When = "mac" | "shells";
 
 const HOLDS: Record<When, (c: SearchCtx) => boolean> = {
   mac: (c) => c.mac,
-  remote: (c) => c.remote,
-  local: (c) => !c.remote,
   shells: (c) => c.shells,
 };
 
@@ -62,6 +59,7 @@ export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | 
     { title: "set.useComputer", alias: "set.useComputerAlias" },
   ],
   general: [
+    { title: "app.brand", alias: "app.brand" },
     { title: "set.appearance", alias: "set.appearanceAlias" },
     { title: "look.theme", alias: "look.themeAlias" },
     { title: "look.colour", alias: "look.colourAlias" },
@@ -85,14 +83,6 @@ export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | 
     { title: "upd.row", alias: "upd.rowAlias" },
     { title: "report.row", alias: "report.rowAlias" },
     { title: "trace.row", alias: "trace.rowAlias" },
-    { title: "set.hermesHome", alias: "set.hermesHomeAlias" },
-    { title: "set.hermesVersion", alias: "set.hermesVersionAlias" },
-    { title: "set.connection", alias: "set.connectionAlias" },
-    { title: "remote.server", alias: "remote.serverAlias", when: "remote" },
-    { title: "remote.change", alias: "remote.changeAlias", when: "remote" },
-    { title: "remote.useHere", alias: "remote.useHereAlias", when: "remote" },
-    { title: "peer.machines", alias: "peer.machinesAlias" },
-    { title: "peer.add", alias: "peer.addAlias", when: "local" },
   ],
   terminal: [
     { title: "term.theme", alias: "term.themeAlias" },
@@ -136,8 +126,8 @@ export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | 
     { title: "ag.yours", alias: "ag.yoursAlias" },
   ],
   computer: [
-    { title: "cu.thisComputer", alias: "cu.thisComputerAlias", when: "local" },
-    { title: "cu.bots", alias: "cu.botsAlias", when: "local" },
+    { title: "cu.thisComputer", alias: "cu.thisComputerAlias" },
+    { title: "cu.bots", alias: "cu.botsAlias" },
   ],
 };
 

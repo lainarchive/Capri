@@ -48,8 +48,6 @@ import { acpRow, agentDef, agentLabel, continues, draftAgent, draftFolder, draft
 import { NAME_MAX, parseTitles, promptTitle, putTitle, TITLES_KEY } from "./titles";
 import { getDraft, setDraft as setUnsent } from "../app/drafts";
 import { getHost, type ChatEvent, type ChatInput, type ConvState, type PastChat, type SessionHost } from "./host";
-import { localBot } from "../peers/peerKey";
-import { modeKnown, remoteOnly } from "../app/remote";
 import { folderKey, getStore, notifyEnabled, notifySessionEvent, notifySessionNote, onBridgeEvent, selectAsks, setChatRoute, setSessionKeyLookup, setTermAskOpen, type OutFile, type SentFile, type Store } from "../state/store";
 import { ASK_AGENTS, createAskDebounce, menuKeys, onceOnly, screenAsk, screenMenu, screenPicks, type ScreenAskKind, type ScreenMenu } from "./term/screenAsk";
 import { BOX_AGENTS, boxScreen, inputBox } from "./term/inputBox";
@@ -730,8 +728,6 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
     procs.set(id, proc);
     try {
       if (!bot) throw new Error(tr("ss.noBot"));
-      // a folder of this computer is not one a bot on the server can work in (rule 47)
-      if (remoteOnly()) throw new Error(tr("remote.noFolderChat"));
       const res = await store().actions.folderOpen(bot, r.cwd);
       proc.fid = res.session;
       if (procs.get(id) !== proc) {
@@ -764,8 +760,6 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
     const bot = r?.bot;
     const stored = r?.agentSession;
     if (!r || !bot || !stored) return tr("ss.noBot");
-    // on a server the row stays as it was saved (paused, its stored id kept) for when this computer is used again
-    if (remoteOnly()) return tr("remote.noFolderChat");
     const proc: ChatProc = { kind: "folder", bot };
     procs.set(id, proc);
     try {
@@ -1368,7 +1362,7 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
       ...(startedAs ? { startedAs } : {}),
       // oh-my-hermes runs on the bot you were looking at (else the first bot)
       // a folder chat runs on this computer: a bot on another one (`<peer>:<name>`) is never its engine
-      ...(mode === "hermes" ? { bot: localBot(app.selectedBot, app.bots) } : {}),
+      ...(mode === "hermes" && app.selectedBot ? { bot: app.selectedBot } : {}),
     });
     // the message is sent: the draft view goes before its composer clears its own unsent text, so clear it here
     // (a terminal starts without the text and files the draft held)
@@ -1505,18 +1499,6 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
     t.heard = false;
     t.keyedHeard = false;
     t.told = null;
-    // oh-my-hermes on a server (rule 47): this computer's `omh` (a Hermes Python launcher) is not started, not after a
-    // restart and not on sight; the row stays paused with why, as a folder chat does (the shell refuses it too)
-    if (!shell && !ofChat && !kept && r.agent === "omh") {
-      await modeKnown();
-      if (t.run !== run) return;
-      if (remoteOnly()) {
-        termAgain.delete(id);
-        t.closed = true;
-        patchRec(id, { status: "exited", exitCode: null, paused: true, error: tr("remote.noLocalHermes") });
-        return;
-      }
-    }
     // a TERMINALS Claude Code or Codex session that has its own conversation continues it: put back after a restart
     // (by itself, once) and on Restart; Claude Code's terminal view of a chat continues the chat's conversation
     if (!ofChat) termAgain.delete(id);
@@ -2196,7 +2178,7 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
   };
 
   /** The one way the app itself types into a TERMINALS row's program. */
-  const omherTypes = (id: string, io: TermIo, pty: number, data: string, by: Writer): Promise<void> =>
+  const appTypes = (id: string, io: TermIo, pty: number, data: string, by: Writer): Promise<void> =>
     writePty(io, pty, data, traceOf(id, by));
 
   /** Type text at session `id`'s terminal prompt, as if the person had (a dropped file's path). */
@@ -2206,7 +2188,7 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
     pressed(id, t);
     t.rev++;
     t.draftKey = true;
-    await omherTypes(id, t.io, t.hostId, text, "drop");
+    await appTypes(id, t.io, t.hostId, text, "drop");
     t.term.focus();
   };
 
@@ -2262,7 +2244,7 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
     const run = t.run;
     const send = (d: string) => {
       t.rev++;
-      return omherTypes(id, t.io, pty, d, "answer");
+      return appTypes(id, t.io, pty, d, "answer");
     };
     // still this terminal, the same program, taking input, and no bot prompt's keys held
     const same = () => terms.get(id) === t && t.run === run && !t.closed && !t.held && t.hostId === pty;
@@ -2331,18 +2313,12 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
     const pty = t.hostId;
     const still = () => terms.get(id) === t && t.run === run && t.restore === line && !t.closed && !t.held && t.hostId === pty && !rec(id)?.fgAgent;
     if (pty === null || !still()) return dropRestore(id, t);
-    // on a server (rule 47) the `omh` line is never typed: it would start this computer's oh-my-hermes
-    if (line === fgLine("omh")) {
-      await modeKnown();
-      if (remoteOnly()) return dropRestore(id, t);
-      if (!still()) return dropRestore(id, t);
-    }
     const front = await getShellHost().shellInFront(pty).catch(() => false);
     if (terms.get(id) !== t || t.run !== run) return;
     if (!front || !still()) return dropRestore(id, t);
     t.restore = undefined;
     t.rev++;
-    void omherTypes(id, t.io, pty, `${line}\r`, "restore").catch(() => undefined);
+    void appTypes(id, t.io, pty, `${line}\r`, "restore").catch(() => undefined);
     const kept = rec(id)?.fgBack;
     if (kept) patchRec(id, { fgBack: { ...kept, typed: true } });
     // the CLI it typed reports in (setSessionFg ends what was kept for the line), or what was kept goes
@@ -2418,7 +2394,7 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
     disposeTerm(id);
     // a Hermes chat runs on a bot: the one in view (else the first), as a New session picks it
     const app = store().getState();
-    const bot = agentDef(r.agent).mode === "hermes" && !r.bot ? localBot(app.selectedBot, app.bots) : undefined;
+    const bot = agentDef(r.agent).mode === "hermes" && !r.bot ? app.selectedBot ?? undefined : undefined;
     patchRec(id, { open: undefined, view: "chat", ...(bot ? { bot } : {}) });
   };
 
@@ -2468,20 +2444,10 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
     const mode = sessionMode(state.agents, r);
     if (mode === "chat") return restart(id);
     if (mode === "terminal") {
-      // oh-my-hermes on a server: this computer's `omh` is not started (rule 47); the row stays paused with why
-      if (r.agent === "omh" && remoteOnly()) {
-        patchRec(id, { error: tr("remote.noLocalHermes") });
-        return;
-      }
       // a Shell row whose program asked to be started again: this start brings it back (once)
       if (r.resumeProgram) progBack.add(id);
       // the terminal view starts the program when it mounts
       patchRec(id, { paused: undefined, status: "starting", error: undefined, exitCode: null, resumeProgram: undefined });
-      return;
-    }
-    // oh-my-hermes on a server: nothing of this folder is sent; the row stays paused with why (rule 47)
-    if (remoteOnly()) {
-      patchRec(id, { error: tr("remote.noFolderChat") });
       return;
     }
     patchRec(id, { paused: undefined, status: "starting", error: undefined, exitCode: null });
@@ -2720,10 +2686,9 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
     // their terminals are made and started now, off the page (a view that opens one later takes it as it is)
     const now = [...termAgain].filter((id) => !omhLater.includes(id));
     if (now.length && typeof document !== "undefined") void loadXterm().then((m) => now.forEach((id) => startOffPage(m, id)));
-    // the folder chats once the bridge has put back the bots and the mode is known (on a server none is sent):
-    // refused or failed, a row is paused with the reason
+    // folder chats resume once the bridge has put back the bots: refused or failed, a row is paused with the reason
     if (folderAgain.length)
-      void Promise.all([store().resumed, modeKnown()]).then(() =>
+      void store().resumed.then(() =>
         Promise.all(
           folderAgain.map(async (id) => {
             if (procs.has(id) || rec(id)?.status !== "starting") return;

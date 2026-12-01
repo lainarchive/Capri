@@ -90,9 +90,8 @@ export function refusalLine(e: { code?: string; message?: string }, name: string
 const FOCUSABLE = "button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex='-1'])";
 
 /** The sidebar `+`: New bot as a centred dialog over a dimmed app (the update dialog's veil), never inside the sidebar
- *  popover. Esc and a click on the veil close it; Tab stays inside it. Its footer links to the two other ways of adding
- *  a bot: one already on this computer, and one over SSH. */
-export function NewBotDialog({ onClose, onHere, onSsh }: { onClose: () => void; onHere?: () => void; onSsh?: () => void }) {
+ *  popover. Esc and a click on the veil close it; Tab stays inside it. Its footer links to the local agent list. */
+export function NewBotDialog({ onClose, onHere }: { onClose: () => void; onHere?: () => void }) {
   const box = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
@@ -124,11 +123,6 @@ export function NewBotDialog({ onClose, onHere, onSsh }: { onClose: () => void; 
       {onHere && (
         <button type="button" className="bp-link" data-testid="addbot-tab-here" onClick={onHere}>
           {t("ab.tabHere")}
-        </button>
-      )}
-      {onSsh && (
-        <button type="button" className="bp-link" data-testid="addbot-ssh" title={t("ab.sshSub")} onClick={onSsh}>
-          {t("ab.ssh")}
         </button>
       )}
     </span>

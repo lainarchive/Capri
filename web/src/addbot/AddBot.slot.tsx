@@ -15,21 +15,18 @@ import { Avatar, ChevronDown, ChevronRight, Popover, SearchIcon } from "../ui";
 import { addToList, refreshBots } from "./bots";
 import { NewBotDialog } from "./NewBot";
 import { t } from "../i18n";
-import { SshIcon, SshMarker } from "../peers/SshMarker";
 import { listable, listRows, SEARCH_FROM } from "./list";
 import { useFitWindow } from "./fit";
 
 export const slot = "addBot";
 
-export default function AddBot({ onClose, onSsh }: SlotProps["addBot"]) {
+export default function AddBot({ onClose }: SlotProps["addBot"]) {
   const [view, setView] = useState<"new" | "here">("new");
-  // a Hermes on another computer: the same confirm card a bot's draft opens (the sidebar holds it)
-  const ssh = () => (onClose(), onSsh?.());
-  if (view === "new") return <NewBotDialog onClose={onClose} onHere={() => setView("here")} onSsh={ssh} />;
-  return <HerePopover onClose={onClose} onNew={() => setView("new")} onSsh={ssh} />;
+  if (view === "new") return <NewBotDialog onClose={onClose} onHere={() => setView("here")} />;
+  return <HerePopover onClose={onClose} onNew={() => setView("new")} />;
 }
 
-function HerePopover({ onClose, onNew, onSsh }: { onClose: () => void; onNew: () => void; onSsh: () => void }) {
+function HerePopover({ onClose, onNew }: { onClose: () => void; onNew: () => void }) {
   const s = useStore();
   const others = listable(selectUnlisted(s));
   const [q, setQ] = useState("");
@@ -48,7 +45,6 @@ function HerePopover({ onClose, onNew, onSsh }: { onClose: () => void; onNew: ()
       <span className="ab-m">
         <span className="ab-n">
           {b.display_name}
-          {b.host && <SshMarker bot={b} testId={`addbot-ssh-${b.name}`} />}
         </span>
         <span className="ab-s">{b.model || b.name}</span>
       </span>
@@ -120,10 +116,6 @@ function HerePopover({ onClose, onNew, onSsh }: { onClose: () => void; onNew: ()
         <div className="ab-foot">
           <button type="button" className="ab-ssh" data-testid="addbot-new-open" onClick={onNew}>
             {t("ab.newDots")}
-          </button>
-          <button type="button" className="ab-ssh" data-testid="addbot-ssh" title={t("ab.sshSub")} onClick={onSsh}>
-            <SshIcon size={11} />
-            {t("ab.ssh")}
           </button>
         </div>
       </div>

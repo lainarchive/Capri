@@ -9,8 +9,6 @@ import { splitMedia } from "./mediaLines";
 import { SentFiles } from "./Attach";
 import { SkillText } from "./Skills";
 import { CopyButton } from "./Copy";
-import { PeerChips } from "../../peers/PeerChip";
-import { peerDraftsAllowed, stripPeerDrafts } from "../../peers/draft";
 import { AgentChips } from "./AgentChip";
 import { draftsAllowed, stripDrafts } from "./agentDraft";
 import { t } from "../../i18n";
@@ -218,7 +216,6 @@ export const Bubble = memo(function Bubble({
         )}
         {bot && !streaming && paths.length > 0 && <MediaList bot={bot} paths={paths} />}
         {/* an `omher-peer` draft in a finished reply: its Connect over SSH chip (a bot's main chat only) */}
-        {bot && !streaming && !passive && <PeerChips chatKey={bot} text={text} />}
         {/* an `omher-agent` draft in a finished reply: its Add agent chip (main and folder chats only; `bot` is the chat) */}
         {bot && !streaming && !passive && <AgentChips chatKey={bot} text={text} />}
       </div>
@@ -269,7 +266,6 @@ function AnswerText({ text, streaming, allowImages, speak }: { text: string; str
 /** The reply text the bubble shows: without the omher-peer / omher-agent blocks of a chat that turns them into chips. */
 function draftless(text: string, chatKey: string, streaming: boolean): string {
   let out = text;
-  if (peerDraftsAllowed(chatKey)) out = stripPeerDrafts(out, streaming);
   if (draftsAllowed(chatKey)) out = stripDrafts(out, streaming);
   return out;
 }
