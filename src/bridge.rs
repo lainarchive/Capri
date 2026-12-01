@@ -988,7 +988,10 @@ async fn dispatch(
                 .and_then(Value::as_str)
                 .unwrap_or("deny");
             let allow = choice != "deny";
-            if matches!(choice, "always" | "session") {
+            crate::api::respond_bridge_approval(state, &thread_id, request_id, allow)
+                .await
+                .map_err(|error| ("not_found", error))?;
+            if choice == "always" {
                 let mut stored = state.store.state.lock().await;
                 let thread = stored
                     .threads
@@ -1001,10 +1004,13 @@ async fn dispatch(
                     .save(&stored)
                     .await
                     .map_err(|error| ("internal", error.to_string()))?;
+            } else if choice == "session" {
+                state
+                    .session_auto_approve
+                    .lock()
+                    .await
+                    .insert(thread_id);
             }
-            crate::api::respond_bridge_approval(state, &thread_id, request_id, allow)
-                .await
-                .map_err(|error| ("not_found", error))?;
             Ok(json!({}))
         }
         "clarify.respond" => {
@@ -2442,6 +2448,78 @@ mod tests {
         assert_eq!(mode_command("creator").1, "Creator");
         assert_eq!(mode_command("plan").1, "Plan");
         assert_eq!(mode_command("build").1, "Build");
+    }
+
+    #[tokio::test]
+    async fn session_approval_is_runtime_only_and_applies_to_later_tools() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let (state, server) =
+            mock_chat_state(data.path(), project.path(), Vec::new()).await;
+        {
+            let stored = state.store.state.lock().await;
+            state.store.save(&stored).await.expect("save state");
+        }
+        let (reply, approved) = oneshot::channel();
+        state
+            .approvals
+            .lock()
+            .await
+            .insert(("thread".into(), "call".into()), reply);
+        let (outgoing, _) = mpsc::unbounded_channel();
+        dispatch(
+            &state,
+            &BridgeRuntime::default(),
+            &outgoing,
+            "approval.respond",
+            &json!({"bot":"bot","request_id":"call","choice":"session"}),
+        )
+        .await
+        .expect("approval response");
+
+        assert!(approved.await.expect("approval decision"));
+        assert!(crate::api::thread_auto_approve(&state, "thread").await);
+        let stored = state.store.state.lock().await;
+        assert!(!stored.threads[0].auto_approve);
+        drop(stored);
+        let persisted: Value = serde_json::from_slice(
+            &tokio::fs::read(data.path().join("state.json"))
+                .await
+                .expect("state file"),
+        )
+        .expect("state JSON");
+        assert_eq!(persisted["threads"][0]["auto_approve"], false);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unknown_approval_id_does_not_change_approval_scope() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let (state, server) =
+            mock_chat_state(data.path(), project.path(), Vec::new()).await;
+        let (outgoing, _) = mpsc::unbounded_channel();
+        let error = dispatch(
+            &state,
+            &BridgeRuntime::default(),
+            &outgoing,
+            "approval.respond",
+            &json!({"bot":"bot","request_id":"missing","choice":"always"}),
+        )
+        .await
+        .expect_err("unknown approval");
+        assert_eq!(error.0, "not_found");
+        assert!(!crate::api::thread_auto_approve(&state, "thread").await);
+        assert!(
+            !state
+                .session_auto_approve
+                .lock()
+                .await
+                .contains("thread")
+        );
+        let stored = state.store.state.lock().await;
+        assert!(!stored.threads[0].auto_approve);
+        server.abort();
     }
 
     #[test]

@@ -38,7 +38,7 @@ const BODY_LIMIT: usize = 24 * 1024 * 1024;
 const READ_FILE_MAX_BYTES: usize = 256 * 1024;
 const READ_FILE_TRUNCATION: &str = "\n[truncated]";
 type ApprovalKey = (String, String);
-type ApprovalMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sender<bool>>>>;
+pub(crate) type ApprovalMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sender<bool>>>>;
 type ClarificationMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sender<String>>>>;
 
 #[derive(Clone)]
@@ -46,7 +46,8 @@ pub(crate) struct AppState {
     pub(crate) store: Store,
     client: reqwest::Client,
     running: Arc<Mutex<HashMap<String, CancellationToken>>>,
-    approvals: ApprovalMap,
+    pub(crate) approvals: ApprovalMap,
+    pub(crate) session_auto_approve: Arc<tokio::sync::Mutex<HashSet<String>>>,
     clarifications: ClarificationMap,
 }
 
@@ -62,6 +63,7 @@ impl AppState {
             client,
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         })
     }
@@ -89,6 +91,7 @@ impl AppState {
             client: reqwest::Client::new(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
@@ -1983,7 +1986,15 @@ async fn request_user_answer(
     answer
 }
 
-async fn thread_auto_approve(state: &AppState, thread_id: &str) -> bool {
+pub(crate) async fn thread_auto_approve(state: &AppState, thread_id: &str) -> bool {
+    if state
+        .session_auto_approve
+        .lock()
+        .await
+        .contains(thread_id)
+    {
+        return true;
+    }
     state
         .store
         .state
@@ -3769,6 +3780,7 @@ mod tests {
             client: reqwest::Client::new(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         };
 
@@ -3921,6 +3933,7 @@ mod tests {
                 client: reqwest::Client::new(),
                 running,
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             });
         let response = app
@@ -4024,6 +4037,7 @@ mod tests {
                 client: reqwest::Client::new(),
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             });
         let response = app
@@ -4184,6 +4198,7 @@ mod tests {
                 client: reqwest::Client::new(),
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             },
             thread,
@@ -4313,6 +4328,7 @@ data: [DONE]
                 client: reqwest::Client::new(),
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::clone(&approvals),
+                session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             },
             thread,
@@ -4452,6 +4468,7 @@ data: [DONE]
                 client: reqwest::Client::new(),
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             },
             thread,
@@ -5126,6 +5143,7 @@ data: [DONE]
             client: reqwest::Client::new(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         };
         let mut notes = Vec::new();
@@ -5205,6 +5223,7 @@ data: [DONE]
             client: reqwest::Client::new(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         };
 
@@ -5426,6 +5445,7 @@ data: [DONE]
             client: reqwest::Client::new(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         };
         let project = tempfile::tempdir().expect("project directory");
@@ -5586,6 +5606,7 @@ data: [DONE]
             client: reqwest::Client::new(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         };
         let provider = Provider {
@@ -5732,6 +5753,7 @@ data: [DONE]
             client: reqwest::Client::new(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         };
         let mut notes = Vec::new();
@@ -5908,6 +5930,7 @@ data: [DONE]
             client: reqwest::Client::new(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         };
         let (sender, _receiver) = mpsc::unbounded_channel();
@@ -5974,6 +5997,7 @@ data: [DONE]
             client: reqwest::Client::new(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         };
         let provider = Provider {
