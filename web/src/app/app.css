@@ -12,6 +12,36 @@
      .window 1px wider than the screen, and a scroll into view could shift the whole app 1px left */
   overflow: clip;
 }
+html[data-theme="dark"][data-palette="tahoe"],
+html[data-theme="dark"][data-palette="tahoe"] body {
+  background:
+    radial-gradient(1000px 760px at 6% 0%, #2f5bb0 0%, transparent 60%),
+    radial-gradient(900px 800px at 96% 18%, #6a3790 0%, transparent 60%),
+    radial-gradient(1100px 900px at 55% 110%, #137a7f 0%, transparent 62%),
+    #090b12 !important;
+  background-attachment: fixed !important;
+}
+html[data-theme="dark"][data-palette="tahoe"] .window {
+  margin: 12px !important;
+  height: calc(100vh - 24px) !important;
+  border-radius: var(--win-r, 16px);
+  overflow: clip;
+  background: var(--win-under) !important;
+  backdrop-filter: blur(30px) saturate(160%);
+  box-shadow:
+    0 40px 100px rgba(0, 0, 0, 0.6),
+    0 0 0 0.5px rgba(255, 255, 255, 0.1),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+html[data-theme="dark"][data-palette="tahoe"] .main {
+  background: transparent !important;
+  backdrop-filter: none;
+}
+html[data-theme="dark"][data-palette="tahoe"] .details {
+  background: rgba(22, 24, 34, 0.3) !important;
+  backdrop-filter: blur(40px) saturate(180%);
+  border-left: 0.5px solid rgba(255, 255, 255, 0.1) !important;
+}
 .window.panel-open {
   grid-template-columns: var(--side-w) minmax(0, 1fr) var(--panel-w);
 }

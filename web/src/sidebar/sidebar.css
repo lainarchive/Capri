@@ -8,6 +8,17 @@
   min-height: 0;
   min-width: 0;
 }
+html[data-theme="dark"][data-palette="tahoe"] .side {
+  margin: 8px 0 8px 8px;
+  border-radius: 14px;
+  border: 0.5px solid var(--fl-rim) !important;
+  background: rgba(22, 24, 34, 0.3) !important;
+  backdrop-filter: blur(40px) saturate(180%);
+  -webkit-backdrop-filter: blur(40px) saturate(180%);
+  box-shadow:
+    0 10px 40px var(--fl-sh),
+    inset 0 1px 0 var(--fl-spec);
+}
 .side-top {
   height: 52px;
   display: flex;
@@ -19,6 +30,47 @@
 }
 .side-top button {
   -webkit-app-region: no-drag;
+}
+.cap-brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex: none;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  font-size: 15px;
+  color: var(--ink);
+}
+.cap-mark {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: var(--g-accent);
+  display: grid;
+  place-items: center;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 800;
+}
+.cap-dots {
+  display: flex;
+  gap: 7px;
+  margin-right: 12px;
+}
+.cap-dots i {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  display: block;
+}
+.cap-dots i:nth-child(1) {
+  background: #ff5f57;
+}
+.cap-dots i:nth-child(2) {
+  background: #febc2e;
+}
+.cap-dots i:nth-child(3) {
+  background: #28c840;
 }
 .side-add {
   position: relative;
@@ -127,29 +179,6 @@
 }
 .side-add .ui-ib:disabled {
   opacity: 0.5;
-}
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  padding: 0 var(--side-x);
-  flex: none;
-}
-.brand img {
-  width: 20px;
-  height: 20px;
-  border-radius: 5px;
-}
-/* The wordmark carries the OMH wordmark gradient (brand point, like the logo). */
-.brand b {
-  font-family: var(--mono);
-  font-size: 14px;
-  font-weight: 800;
-  letter-spacing: 0.01em;
-  background: var(--g-word);
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
 }
 .search {
   height: 30px;

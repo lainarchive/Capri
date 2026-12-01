@@ -570,8 +570,8 @@ export interface ReplyChip {
 }
 
 export type Theme = "system" | "dark" | "light";
-/** Colour set for bubbles, links and the accent points (send, badges, live dots). The logo never changes. */
-export type Palette = "omh" | "graphite" | "ocean" | "forest" | "sunset" | "rose";
+/** Colour set for bubbles, links, accent points and the Capri mark. */
+export type Palette = "omh" | "graphite" | "ocean" | "forest" | "sunset" | "rose" | "tahoe";
 /** soft = both sides in tinted bubbles (default); solid = your bubble in the accent colour; open = the bot
  *  writes on the page and only your messages are bubbles. */
 export type BubbleStyle = "soft" | "solid" | "open";
@@ -582,7 +582,7 @@ export interface Look {
   bubbles: BubbleStyle;
   text: TextSize;
 }
-export const PALETTES: Palette[] = ["omh", "graphite", "ocean", "forest", "sunset", "rose"];
+export const PALETTES: Palette[] = ["omh", "graphite", "ocean", "forest", "sunset", "rose", "tahoe"];
 export interface Ui {
   panelOpen: boolean;
   panelTab: PanelTabId;
@@ -607,12 +607,12 @@ export interface Ui {
   pluginsBot: string | null;
   /** Apps: the bot whose apps the page shows. */
   appsBot: string | null;
-  /** The UI language (Settings › General › Language), saved as `omher.lang`. */
+  /** The UI language (Settings › General › Language), saved by the i18n module. */
   lang: Lang;
   settingsPage: string;
   /** Sidebar: bots pinned to the top (in pin order). Saved on this computer. */
   pinned: string[];
-  /** The roster: the bots the sidebar lists, in the order they joined (`omher.roster`). null until the first run of
+  /** The roster: the bots the sidebar lists, in the order they joined (`capri.roster`). null until the first run of
    *  this build has chosen it (seedRoster). Other profiles on this computer join from the sidebar `+`. */
   roster: string[] | null;
   /** The ask card to scroll to and focus (set by the Needs-you strip and ⌘J); `seq` re-triggers the same one. */
@@ -795,11 +795,36 @@ const emptyChat = (): Chat => ({
   turnSeq: 0,
 });
 
-const DEFAULT_LOOK: Look = { palette: "omh", bubbles: "soft", text: "small" };
+const DEFAULT_LOOK: Look = { palette: "tahoe", bubbles: "soft", text: "small" };
+
+function readStoreItem(key: string): string | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const value = localStorage.getItem(key);
+    if (value !== null) return value;
+    if (!key.startsWith("capri.")) return null;
+    const legacyKey = `omher.${key.slice("capri.".length)}`;
+    const legacyValue = localStorage.getItem(legacyKey);
+    if (legacyValue === null) return null;
+    localStorage.setItem(key, legacyValue);
+    localStorage.removeItem(legacyKey);
+    return legacyValue;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoreItem(key: string, value: string): void {
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(key, value);
+  } catch {
+    /* no storage */
+  }
+}
 
 function readLook(): Look {
   try {
-    const raw = typeof localStorage !== "undefined" ? localStorage.getItem("omher.look") : null;
+    const raw = readStoreItem("capri.look");
     const v = raw ? (JSON.parse(raw) as Partial<Look>) : {};
     return {
       palette: PALETTES.includes(v.palette as Palette) ? (v.palette as Palette) : DEFAULT_LOOK.palette,
@@ -813,7 +838,7 @@ function readLook(): Look {
 
 function readList(key: string): string[] {
   try {
-    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
+    const raw = readStoreItem(key);
     const v: unknown = raw ? JSON.parse(raw) : [];
     return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
   } catch {
@@ -821,19 +846,15 @@ function readList(key: string): string[] {
   }
 }
 
-/** The saved roster, or null when this computer has none yet (a fresh install, or omher before the roster). */
+/** The saved roster, or null when this computer has none yet (a fresh install, or Capri before the roster). */
 function readRoster(): string[] | null {
-  try {
-    if (typeof localStorage === "undefined" || localStorage.getItem(ROSTER_KEY) === null) return null;
-  } catch {
-    return null;
-  }
+  if (readStoreItem(ROSTER_KEY) === null) return null;
   return readList(ROSTER_KEY);
 }
 
-export const ROSTER_KEY = "omher.roster";
+export const ROSTER_KEY = "capri.roster";
 
-/** The first roster (no `omher.roster` yet): the bot saved for resume, then the pinned bots that still exist; with
+/** The first roster (no `capri.roster` yet): the bot saved for resume, then the pinned bots that still exist; with
  *  neither, the default profile (else the first bot). Bots the person hid from the old sidebar never enter it. */
 export function seedRoster(bots: readonly Bot[], resumeBot: string | null, pinned: readonly string[], hidden: readonly string[]): string[] {
   const ok = (n: string | null): n is string => !!n && !hidden.includes(n) && bots.some((b) => b.name === n);
@@ -846,21 +867,12 @@ export function seedRoster(bots: readonly Bot[], resumeBot: string | null, pinne
 }
 
 function saveList(key: string, v: string[]): void {
-  try {
-    if (typeof localStorage !== "undefined") localStorage.setItem(key, JSON.stringify(v));
-  } catch {
-    /* no storage */
-  }
+  writeStoreItem(key, JSON.stringify(v));
 }
 
 export function readTheme(): Theme {
-  try {
-    const v = typeof localStorage !== "undefined" ? localStorage.getItem("omher.theme") : null;
-    if (v === "dark" || v === "light" || v === "system") return v;
-  } catch {
-    /* no storage */
-  }
-  return "system";
+  const v = readStoreItem("capri.theme");
+  return v === "dark" || v === "light" || v === "system" ? v : "dark";
 }
 
 export function initialState(): AppState {
@@ -890,7 +902,7 @@ export function initialState(): AppState {
       view: "chat",
       back: "chat",
       settingsPage: "general",
-      pinned: readList("omher.pinned"),
+      pinned: readList("capri.pinned"),
       roster: readRoster(),
       focusAsk: null,
       session: null,
@@ -1411,10 +1423,10 @@ export function chatTarget(key: string, known: Iterable<string> = []): { bot: st
 /** The bot names a chat key can start with: the listed bots and the bots whose threads are listed. */
 export const botNames = (s: AppState): string[] => [...s.bots.map((b) => b.name), ...Object.keys(s.threads)];
 
-/** The bots whose "will brief you here" line was already shown (`localStorage["omher.briefNoticed"]`). */
+/** The bots whose "will brief you here" line was already shown (`localStorage["capri.briefNoticed"]`). */
 export function briefNoticed(): string[] {
   try {
-    const raw = typeof localStorage !== "undefined" ? localStorage.getItem("omher.briefNoticed") : null;
+    const raw = readStoreItem("capri.briefNoticed");
     const v = raw ? JSON.parse(raw) : [];
     return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
   } catch {
@@ -1422,11 +1434,7 @@ export function briefNoticed(): string[] {
   }
 }
 function saveBriefNoticed(bots: string[]): void {
-  try {
-    if (typeof localStorage !== "undefined") localStorage.setItem("omher.briefNoticed", JSON.stringify([...new Set(bots)]));
-  } catch {
-    /* storage is best effort */
-  }
+  writeStoreItem("capri.briefNoticed", JSON.stringify([...new Set(bots)]));
 }
 
 /** An ask Hermes sends again (chat.open replays the ones still waiting) while it runs the chat's turn, whose card here
@@ -2725,9 +2733,9 @@ export interface StoreOptions {
    *  loaded; the app uses them for sounds. */
   onAction?: (a: Action, state: AppState) => void;
   onSettled?: () => void;
-  /** The snapshot saved before omher last closed (resume.ts), read once the bot list is known. */
+  /** The snapshot saved before Capri last closed (resume.ts), read once the bot list is known. */
   resume?: () => ResumeSnap | null;
-  /** Bots hidden from the sidebar before the roster (`omher.hidden`): read once, when the first roster is chosen. */
+  /** Bots hidden from the sidebar before the roster (`capri.hidden`): read once, when the first roster is chosen. */
   hiddenBots?: () => string[];
   /** When the person last saw each bot's automation answers (unix s; null: never recorded). Default: localStorage. */
   watchSeen?: { get(bot: string): number | null; set(bot: string, ts: number): void };
@@ -2743,11 +2751,11 @@ export function newWatchRows(chat: Chat | undefined, msgs: readonly Msg[], seen:
   return msgs.filter((m) => m.role === "assistant" && m.watch && m.ts > seen && !have.has(m.id));
 }
 
-const WATCH_SEEN_KEY = "omher.watchSeen";
+const WATCH_SEEN_KEY = "capri.watchSeen";
 const localWatchSeen = {
   get(bot: string): number | null {
     try {
-      const v = (JSON.parse((typeof localStorage !== "undefined" && localStorage.getItem(WATCH_SEEN_KEY)) || "{}") as Record<string, unknown>)[bot];
+      const v = (JSON.parse(readStoreItem(WATCH_SEEN_KEY) || "{}") as Record<string, unknown>)[bot];
       return typeof v === "number" ? v : null;
     } catch {
       return null;
@@ -2756,8 +2764,8 @@ const localWatchSeen = {
   set(bot: string, ts: number): void {
     try {
       if (typeof localStorage === "undefined") return;
-      const all = JSON.parse(localStorage.getItem(WATCH_SEEN_KEY) || "{}") as Record<string, number>;
-      localStorage.setItem(WATCH_SEEN_KEY, JSON.stringify({ ...all, [bot]: ts }));
+      const all = JSON.parse(readStoreItem(WATCH_SEEN_KEY) || "{}") as Record<string, number>;
+      writeStoreItem(WATCH_SEEN_KEY, JSON.stringify({ ...all, [bot]: ts }));
     } catch {
       /* no storage */
     }
@@ -3186,7 +3194,7 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
     setRoster(roster.filter((b) => b !== bot));
     if (state.ui.pinned.includes(bot)) {
       dispatch({ type: "ui.pin", bot, on: false });
-      saveList("omher.pinned", state.ui.pinned);
+      saveList("capri.pinned", state.ui.pinned);
     }
     if (state.selectedBot === bot) {
       // Settings / Automations stay open: selectBot would switch the view to the chat
@@ -3801,26 +3809,18 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       dispatch({ type: "ui.draft", bot, text });
     },
     setTheme(theme) {
-      try {
-        if (typeof localStorage !== "undefined") localStorage.setItem("omher.theme", theme);
-      } catch {
-        /* no storage */
-      }
+      writeStoreItem("capri.theme", theme);
       dispatch({ type: "ui.theme", theme });
     },
     setLook(look) {
       dispatch({ type: "ui.look", look });
-      try {
-        if (typeof localStorage !== "undefined") localStorage.setItem("omher.look", JSON.stringify(state.ui.look));
-      } catch {
-        /* no storage */
-      }
+      writeStoreItem("capri.look", JSON.stringify(state.ui.look));
     },
     openSettings: (page) => dispatch({ type: "ui.settings", page }),
     closeSettings: () => dispatch({ type: "ui.closeSettings" }),
     pinBot(bot, on) {
       dispatch({ type: "ui.pin", bot, on });
-      saveList("omher.pinned", state.ui.pinned);
+      saveList("capri.pinned", state.ui.pinned);
     },
     listBot,
     moveBot(bot, to) {
@@ -3828,7 +3828,7 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       const next = moveInSidebar(order, state.ui.pinned, state.ui.roster ?? [], bot, to);
       if (!next) return;
       dispatch({ type: "ui.order", ...next });
-      saveList("omher.pinned", next.pinned);
+      saveList("capri.pinned", next.pinned);
       saveList(ROSTER_KEY, next.roster);
     },
     async jumpToAsk(bot, id) {
@@ -4083,36 +4083,28 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
 /** "Notify me" (Settings > General). On unless turned off; saved on this computer. */
 export function notifyEnabled(): boolean {
   try {
-    return typeof localStorage === "undefined" || localStorage.getItem("omher.notify") !== "off";
+    return typeof localStorage === "undefined" || readStoreItem("capri.notify") !== "off";
   } catch {
     return true;
   }
 }
 
 export function setNotifyEnabled(on: boolean): void {
-  try {
-    localStorage.setItem("omher.notify", on ? "on" : "off");
-  } catch {
-    /* no storage */
-  }
+  writeStoreItem("capri.notify", on ? "on" : "off");
 }
 
 /** "Also notify on errors" (Settings > General): a turn that ends with an error raises a notification too. Off unless
  *  turned on: an error only marks its chat. */
 export function notifyErrorsEnabled(): boolean {
   try {
-    return typeof localStorage !== "undefined" && localStorage.getItem("omher.notifyErrors") === "on";
+    return typeof localStorage !== "undefined" && readStoreItem("capri.notifyErrors") === "on";
   } catch {
     return false;
   }
 }
 
 export function setNotifyErrorsEnabled(on: boolean): void {
-  try {
-    localStorage.setItem("omher.notifyErrors", on ? "on" : "off");
-  } catch {
-    /* no storage */
-  }
+  writeStoreItem("capri.notifyErrors", on ? "on" : "off");
 }
 
 let singleton: Store | null = null;
@@ -4131,7 +4123,7 @@ export function getStore(): Store {
         return null;
       }
     },
-    hiddenBots: () => readList("omher.hidden"),
+    hiddenBots: () => readList("capri.hidden"),
   }));
 }
 

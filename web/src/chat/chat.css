@@ -884,6 +884,14 @@
   padding: 7px;
   transition: border-color 0.2s, background 0.2s;
 }
+html[data-theme="dark"][data-palette="tahoe"] .composer {
+  border-radius: 18px !important;
+  background: rgba(40, 44, 58, 0.45) !important;
+  backdrop-filter: blur(30px) saturate(170%);
+  box-shadow:
+    0 12px 40px var(--cmp-sh, rgba(0, 0, 0, 0.18)),
+    inset 0 1px 0 var(--cmp-spec, rgba(255, 255, 255, 0.5));
+}
 .composer-row {
   display: flex;
   align-items: flex-end;

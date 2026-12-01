@@ -1,3 +1,11 @@
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("../assets/fonts/InterVariable.woff2") format("woff2");
+}
+
 /* omher design tokens, ported from the approved sketch (sketches/omher/e-simple/index.html).
    Dark is the default (:root); light lives under [data-theme="light"]. The app resolves the
    "system" preference to dark/light in JS and writes the result to <html data-theme>. */
@@ -5,7 +13,7 @@
 :root {
   color-scheme: dark;
 
-  /* brand: OMH logo (violet-magenta -> hot pink -> coral) and wordmark (lavender -> lime) */
+  /* original Orchid palette (violet-magenta -> hot pink -> coral) */
   --l1: #a646c4;
   --l2: #d33c8d;
   --l3: #e0595e;
@@ -17,8 +25,7 @@
   --g-logo: linear-gradient(120deg, var(--l1), var(--l2) 55%, var(--l3));
   --g-word: linear-gradient(90deg, var(--w1), var(--w2) 30%, var(--w3) 55%, var(--w4) 80%, var(--w5));
 
-  /* accent: the colour set the person picks (Settings > Appearance). It paints only the accent points:
-     send button, unread badge, live dots, skill chip, spinner, your bubble. The logo never changes. */
+  /* accent: the colour set the person picks (Settings > Appearance). It paints the accent points and Capri mark. */
   --a1: var(--l1);
   --a2: var(--l2);
   --a3: var(--l3);
@@ -186,9 +193,9 @@
 
 /* ---- colour sets ------------------------------------------------------------------------------
    Each sets the accent gradient, the link colour and your bubble's tint, for dark and light.
-   "omh" is the default above (the logo's own colours). Selection states stay gray in every set. */
+   "omh" (Orchid) keeps the original logo colours. Selection states stay gray in every set. */
 
-/* "omh" restated so a swatch inside another set still shows the logo colours */
+/* "omh" restated so its swatch still shows the original logo colours */
 [data-palette="omh"] {
   --a1: var(--l1);
   --a2: var(--l2);
@@ -233,6 +240,45 @@
   --spin: #ec6a9a;
   --link: #ffa3c2;
   --bub-me: #45202f;
+}
+
+[data-palette="tahoe"] {
+  --font: "Inter", -apple-system, system-ui, sans-serif;
+  --a1: #64d2ff;
+  --a2: #3a8dff;
+  --a3: #8e7dff;
+  --link: #8cc8ff;
+  --bub-me: rgba(100, 170, 255, 0.16);
+}
+
+[data-theme="dark"][data-palette="tahoe"] {
+  --accent: #64d2ff;
+  --bub-bot: rgba(255, 255, 255, 0.05);
+  --search-bg: rgba(255, 255, 255, 0.06);
+  --raise2: rgba(255, 255, 255, 0.07);
+  --active-row: rgba(255, 255, 255, 0.09);
+  --line: rgba(255, 255, 255, 0.08);
+  --line-soft: rgba(255, 255, 255, 0.05);
+  --ink: #f5f5f7;
+  --body: #d8d9de;
+  --muted: #9a9ca6;
+  --quiet: #8b8d97;
+  --pop: rgba(36, 38, 48, 0.92);
+  --cmp-sh: rgba(0, 0, 0, 0.45);
+  --cmp-spec: rgba(255, 255, 255, 0.1);
+  --fl-rim: rgba(255, 255, 255, 0.12);
+  --fl-sh: rgba(0, 0, 0, 0.45);
+  --fl-spec: rgba(255, 255, 255, 0.1);
+  --win-under: rgba(12, 14, 22, 0.5);
+}
+
+[data-theme="light"][data-palette="tahoe"] {
+  --accent: #0a84ff;
+  --a1: #3d9bff;
+  --a2: #0a84ff;
+  --a3: #5e5ce6;
+  --link: #0a6cff;
+  --bub-me: rgba(10, 132, 255, 0.13);
 }
 
 [data-theme="light"][data-palette="graphite"] {

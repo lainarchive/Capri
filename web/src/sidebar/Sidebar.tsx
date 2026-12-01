@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getRestarts } from "./restart";
 import "./sidebar.css";
-import logo from "../assets/capri-mark.png";
 import { selectAsks, selectSidebarBots, useStore } from "../state/store";
 import { openNewSessionMenu, SessionList, SessionsHeader } from "../sessions/SessionsSection";
 import { CalendarIcon, GearIcon, GridIcon, IconButton, PlugIcon, PlusIcon, SearchIcon } from "../ui";
@@ -97,9 +96,10 @@ export function Sidebar() {
   return (
     <aside className="side" data-testid="sidebar">
       <div className="side-top">
-        <div className="brand">
-          <img src={logo} alt="" />
-          <b>{t("app.brand")}</b>
+        <div className="cap-brand">
+          <span className="cap-dots" aria-hidden="true"><i /><i /><i /></span>
+          <span className="cap-mark" aria-hidden="true">C</span>
+          <span>{t("app.brand")}</span>
         </div>
         <div className="side-add">
           <IconButton label={t("sessions.new")} onClick={() => openNewSessionMenu()}>
