@@ -27,6 +27,7 @@ import { AgentsPage } from "./agents/AgentsPage";
 import { ProvidersPage } from "./providers/ProvidersPage";
 import { McpPage } from "./providers/McpPage";
 import { ComputerPage } from "./computer/ComputerPage";
+import { VoicePage } from "./voice/VoicePage";
 import { AvatarEditor, BotFacts, NameEditor, PictureActions, placeName, useBotInfo, usePictureEditor } from "./BotIdentity";
 import { BotSections } from "./BotSections";
 import { BackupModel } from "./BackupModel";
@@ -47,6 +48,7 @@ const APP_PAGES: { id: string; label: Key }[] = [
   { id: "terminal", label: "set.terminal" },
   { id: "agents", label: "set.agents" },
   { id: "providers", label: "set.providers" },
+  { id: "voice", label: "set.voice" },
   { id: "mcp", label: "set.mcp" },
 ];
 
@@ -237,6 +239,8 @@ export default function Settings({ page }: SlotProps["settings"]) {
           <ProvidersPage />
         ) : current === "mcp" ? (
           <McpPage />
+        ) : current === "voice" ? (
+          <VoicePage />
         ) : current === "computer" ? (
           <ComputerPage />
         ) : (
@@ -319,7 +323,6 @@ function BotPage({ bot }: { bot: Bot }) {
   const s = useStore();
   const chat = s.chats[bot.name];
   const opts = s.models[bot.name];
-  const routines = s.routines[bot.name];
   const model = chat?.model || opts?.current.model || bot.model;
   const provider = chat?.provider || opts?.current.provider || bot.provider;
   const reasoning = chat?.reasoning || opts?.current.reasoning || "";
@@ -333,7 +336,6 @@ function BotPage({ bot }: { bot: Bot }) {
   useEffect(() => {
     if (offline) return;
     if (!s.models[bot.name]) void s.loadModels(bot.name);
-    if (!s.routines[bot.name]) void s.loadRoutines(bot.name);
     // fetch once per bot page
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bot.name, offline]);
@@ -391,14 +393,6 @@ function BotPage({ bot }: { bot: Bot }) {
         <Row title={t("set.mainChat")} hint={t("set.mainChatHint")}>
           <Value>
             {chat?.loaded ? (chat.messages.length === 1 ? t("set.messages1") : t("set.messages", { n: chat.messages.length })) : "—"}
-          </Value>
-        </Row>
-        <Row title={t("set.routines")} hint={t("set.routinesHint")}>
-          <Value>
-            {(() => {
-              const n = routines?.length ?? info?.routines;
-              return n === undefined ? "—" : n === 1 ? t("set.routine1") : t("set.routinesN", { n });
-            })()}
           </Value>
         </Row>
         <Row title={t("set.askBefore")} hint={t("set.askBeforeHint")}>

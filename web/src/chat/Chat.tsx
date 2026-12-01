@@ -1,5 +1,7 @@
+import { useEffect, useState } from "react";
 import "./chat.css";
 import { selectAsks, useStore } from "../state/store";
+import { parseCommands, type AgentCommand } from "./parts/commands";
 import { Header } from "./parts/Header";
 import { Timeline } from "./parts/Timeline";
 import { Composer } from "./parts/Composer";
@@ -12,6 +14,17 @@ import { ThreadChat } from "../threads/ThreadChat";
 export function Chat() {
   const s = useStore();
   const bot = s.bots.find((b) => b.name === s.selectedBot) ?? null;
+  const [commands, setCommands] = useState<{ bot: string; rows: AgentCommand[] } | null>(null);
+  useEffect(() => {
+    if (!bot) return;
+    let active = true;
+    void s.slashCommands(bot.name).then((rows) => {
+      if (active) setCommands({ bot: bot.name, rows: parseCommands(rows) });
+    });
+    return () => {
+      active = false;
+    };
+  }, [bot?.name, s.slashCommands]);
   if (!bot) {
     // no bot at all: one line that says Hermes has none yet and where to connect one (the + menu), no command
     const none = s.conn === "open" && s.bots.length === 0;
@@ -31,31 +44,31 @@ export function Chat() {
   if (s.ui.thread) return <ThreadChat bot={bot} thread={s.ui.thread} />;
   const chat = s.chats[bot.name];
   const asking = selectAsks(s).some((a) => a.bot === bot.name);
+  const botCommands = commands?.bot === bot.name ? commands.rows : undefined;
   // the bridge is away (it reconnects by itself): the composer says so and waits, like a bot that is offline
   const away = s.conn !== "open";
   return (
     <>
       <Header bot={bot} chat={chat} />
       <div className="pane" data-pane={bot.name}>
-        <Timeline bot={bot} speak={bot} />
+        <Timeline bot={bot} />
         {/* Hermes lost a turn of this chat when it stopped mid-turn: the chat is paused until the person discards it */}
         <LostTurnBlock bot={bot.name} name={bot.display_name} chat={chat} offline={bot.status === "offline"} />
         <Composer
           key={bot.name}
           bot={bot}
           voice={bot}
+          commands={botCommands}
+          skills
+          plugins
           running={!!chat?.turn}
           asking={asking}
           offline={bot.status === "offline" || away}
           offlineText={away ? t("chat.connecting") : undefined}
-          skills
-          plugins
           history={promptsOf(chat?.items)}
           onSend={(text) => void s.send(text)}
           onSendFiles={(text, files) => s.sendWithFiles(text, files)}
           onStop={() => void s.interrupt()}
-          reply={s.replyTo[bot.name] ?? null}
-          onClearReply={() => s.setReplyTo(null, bot.name)}
           onNewThread={bot.status === "offline" ? undefined : (first) => s.newThreadWith(bot.name, first)}
         />
       </div>

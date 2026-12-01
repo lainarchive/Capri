@@ -5,11 +5,13 @@ import type { SlotProps } from "../features";
 import type { ReactNode as JSXChild } from "react";
 import type { Away, Bot, Routine } from "../lib/protocol";
 import { replyChipFor, useStore } from "../state/store";
+import { threadKey } from "../threads/types";
 import { openExternal } from "../lib/openExternal";
 import { shortTime } from "../app/time";
 import { Avatar, CloseIcon, IconButton, SourceIcon } from "../ui";
 import logo from "../assets/capri-mark.png";
 import { awayTime, cadence, isFailure, nextRun, sourceList, sourceName, statusText } from "./format";
+import { ContextMeter } from "../chat/ContextMeter";
 import {
   DiffTab,
   onPanelRowDoubleClick,
@@ -103,7 +105,7 @@ function DetailsTab({ bot, open, head }: { bot: Bot; open: boolean; head: JSXChi
   const s = useStore();
   const away: Away[] = s.elsewhere[bot.name] ?? [];
   const routines: Routine[] = s.routines[bot.name] ?? [];
-  const chat = s.chats[bot.name];
+  const chat = s.chats[s.ui.thread ? threadKey(bot.name, s.ui.thread) : bot.name];
   const now = useNow(open && away.some((a) => a.running));
   const [all, setAll] = useState(false);
   // Running sessions first, then most recent; a short list keeps Routines on screen.
@@ -146,7 +148,21 @@ function DetailsTab({ bot, open, head }: { bot: Bot; open: boolean; head: JSXChi
           {tr("pn.edit")}
         </button>
       </div>
+      <ContextMeter bot={bot} />
       <div className="ew-scroll">
+        {!!chat?.todos?.length && (
+          <section className="ew-todos" data-testid="todos-panel">
+            <div className="ew-sec">{tr("pn.plan")} <span>{chat.todos.length}</span></div>
+            <ul>
+              {chat.todos.map((todo, index) => (
+                <li key={`${index}-${todo.text}`} data-status={todo.status}>
+                  <span aria-hidden>{todo.status === "completed" ? "✓" : todo.status === "in_progress" ? "●" : "○"}</span>
+                  {todo.text}
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
         <div className="ew-sec" data-testid="where-sec">
           {tr("pn.where", { bot: bot.display_name })}
           <span>{away.length + 1}</span>

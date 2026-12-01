@@ -97,7 +97,7 @@ export interface RowMenu {
   onNewThread?: () => void;
   pinned: boolean;
   onPin: () => void;
-  onEdit: () => void;
+  onEdit?: () => void;
   /** Restart that bot (Start when it is offline), through Hermes' own command; restart.ts holds what follows.
    *  Absent for a bot on another computer: the bridge refuses bots.restart for it (rule 31), so no item. */
   onRestart?: () => void;
@@ -130,7 +130,7 @@ function Menu({ menu, onClose, name, bot, at, onDelete }: { menu: RowMenu; onClo
   const items: [string, (() => void) | undefined][] = [
     ...(menu.onNewThread ? ([[t("thread.new", { name }), menu.onNewThread]] as [string, () => void][]) : []),
     [menu.pinned ? t("row.unpin") : t("row.pin"), menu.onPin],
-    [t("row.edit"), menu.onEdit],
+    ...(menu.onEdit ? ([[t("row.edit"), menu.onEdit]] as [string, () => void][]) : []),
     ...(menu.onRestart ? ([[menu.offline ? t("row.start") : t("row.restart"), menu.onRestart]] as [string, () => void][]) : []),
     [t("row.remove"), menu.onRemove],
   ];

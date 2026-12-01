@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getRestarts } from "./restart";
 import "./sidebar.css";
 import { selectAsks, selectSidebarBots, useStore } from "../state/store";
 import { openNewSessionMenu, SessionList, SessionsHeader } from "../sessions/SessionsSection";
@@ -12,7 +11,6 @@ import "../sessions/sessions.css";
 import { SessionBackgroundMenu } from "../sessions/SessionBackgroundMenu";
 import { SESSIONS_ENTRY } from "../sessions/entry";
 import { NeedsStrip } from "./Needs";
-import { useThreadPrs } from "../threads/ThreadPrs";
 import { UpdateButton } from "./UpdateButton";
 import { t } from "../i18n";
 import { hiddenThreadUnread, ThreadTree } from "../threads/ThreadTree";
@@ -23,10 +21,11 @@ import { useEdgeFade } from "./edgeFade";
 import { SplitDivider, useSideSplit } from "./SideSplit";
 import { SidebarResizer } from "./SidebarResizer";
 import { useAutoSplit } from "./autoSplit";
-import { GhDashBar, TasksBar } from "../tasks/TasksBar";
 import { DiskChip } from "./DiskChip";
 import { CpuChip } from "./CpuChip";
 import { matchesSearch, searchKey } from "../lib/textMatch";
+import type { PluginManagerEntry } from "../lib/protocol";
+import { transparentPanelSrcdoc } from "./panelSrcdoc";
 
 const sessionBackground = (target: EventTarget) => target instanceof Element && !target.closest(".ss-row, .tg-h, button, input, textarea, select, a, [contenteditable], [role=menu], [role=menuitem]");
 
@@ -61,16 +60,14 @@ export function Sidebar() {
   // the bots whose threads all show ("Show N more" pressed): the rest of a bot's threads are out of view, so their
   // unread answers count on its row
   const [allThreads, setAllThreads] = useState<readonly string[]>([]);
+  const [panelPlugins, setPanelPlugins] = useState<PluginManagerEntry[]>([]);
+  const [panelContent, setPanelContent] = useState<{ title: string; html: string } | null>(null);
   const needle = searchKey(q.trim());
   const listed = selectSidebarBots(s);
   const bots = needle
     ? listed.filter((b) => matchesSearch(needle, b.display_name, b.name))
     : listed;
   const asks = selectAsks(s);
-  // threads whose pull request is open with failing checks, still listed (rule 40: shown, never acted on)
-  const failing = useThreadPrs()
-    .failing()
-    .filter((f) => (s.threads[f.bot] ?? []).some((r) => r.thread === f.thread));
   // hold a row to drag it; off while searching, where a row's place in the filtered list is not its sidebar place
   const drag = useRowDrag(
     listed.map((b) => b.name),
@@ -79,7 +76,6 @@ export function Sidebar() {
     (bot, to) => s.moveBot(bot, to),
   );
   const inSettings = s.ui.view === "settings";
-  const automations = s.automations?.length ?? 0;
   const inChat = s.ui.view === "chat";
   useRevealBot(s.selectedBot, s.ui.thread, inChat);
   const botList = useRef<HTMLElement>(null);
@@ -92,6 +88,16 @@ export function Sidebar() {
   const split = useSideSplit(botSec, termSec);
   // auto (nothing dragged, no search): each region as tall as its rows, or cut on a whole row (autoSplit.ts)
   useAutoSplit(botSec, termSec, SESSIONS_ENTRY && !needle && split.share === null);
+  const refreshPanels = useCallback(() => {
+    void s.pluginManagerList().then(setPanelPlugins).catch(() => setPanelPlugins([]));
+  }, [s.pluginManagerList]);
+  useEffect(() => {
+    if (s.conn === "open") refreshPanels();
+  }, [s.conn, s.ui.view, refreshPanels]);
+  useEffect(() => {
+    window.addEventListener("capri-plugins-change", refreshPanels);
+    return () => window.removeEventListener("capri-plugins-change", refreshPanels);
+  }, [refreshPanels]);
 
   return (
     <aside className="side" data-testid="sidebar">
@@ -119,10 +125,33 @@ export function Sidebar() {
           onKeyDown={(e) => e.key === "Escape" && setQ("")}
         />
       </label>
-      <TasksBar />
-      <GhDashBar />
-      <NeedsStrip asks={asks} prs={failing} />
-      <section hidden ref={botSec} className={`side-sec${needle && bots.length === 0 ? " side-sec-fit" : ""}`} data-testid="side-bots" style={needle ? undefined : split.bots}>
+      <NeedsStrip asks={asks} />
+      {panelPlugins.some((plugin) => plugin.enabled && plugin.panels.length > 0) && (
+        <section className="side-sec plugin-panels" data-testid="sidebar-panels">
+          <div className="side-sh">{t("side.panels")}</div>
+          {panelPlugins.filter((plugin) => plugin.enabled).flatMap((plugin) => plugin.panels.map((panel) => (
+            <button
+              className="plugin-panel-link"
+              key={`${plugin.id}:${panel.id}`}
+              type="button"
+              onClick={() => {
+                void s.pluginManagerPanel(plugin.id, panel.id)
+                  .then((html) => setPanelContent({ title: panel.title, html }))
+                  .catch(() => setPanelContent(null));
+              }}
+            >
+              {panel.title}
+            </button>
+          )))}
+          {panelContent && (
+            <div className="plugin-panel-content">
+              <div className="side-sh">{panelContent.title}</div>
+              <iframe title={panelContent.title} srcDoc={transparentPanelSrcdoc(panelContent.html)} sandbox="allow-scripts" />
+            </div>
+          )}
+        </section>
+      )}
+      <section ref={botSec} className={`side-sec${needle && bots.length === 0 ? " side-sec-fit" : ""}`} data-testid="side-bots" style={needle ? undefined : split.bots}>
         <div className="side-sh">{t("nav.bots")}</div>
         <nav ref={botNav} className="bot-list" aria-label={t("nav.bots")} role="tree">
           {bots.map((b) => {
@@ -149,13 +178,10 @@ export function Sidebar() {
               drag={drag.row(b.name)}
               groupId={hasThreads ? groupId : undefined}
               latest={hasThreads ? threadsLatest(s.threads[b.name]!, (th) => s.chats[threadKey(b.name, th)]) : null}
-              platforms={s.platforms}
               menu={{
                 onNewThread: onNew,
                 pinned,
                 onPin: () => s.pinBot(b.name, !pinned),
-                onEdit: () => s.openSettings(`bot:${b.name}`),
-                onRestart: b.host ? undefined : () => void getRestarts().press(b.name),
                 offline: b.status === "offline",
                 onRemove: listed.length > 1 ? () => s.listBot(b.name, false) : undefined,
               }}
@@ -207,42 +233,37 @@ export function Sidebar() {
         <DiskChip />
         {/* another app keeping a CPU core busy (src/lib/cpu.ts); nothing while none does */}
         <CpuChip />
-        {/* one compact row: Automations, Plugins, Apps and Settings as icon buttons (their names in the tooltip and to a
-            screen reader), the usage marks after them */}
+        {/* one compact row with Apps, Automations, Plugins, Settings and usage */}
         <div className="foot-row" data-testid="foot-row">
-          <button hidden
+          <button
+            type="button"
+            className={`nav nav-i${s.ui.view === "apps" ? " on" : ""}`}
+            title={t("nav.apps")}
+            onClick={() => (s.ui.view === "apps" ? s.closeSettings() : s.openApps())}
+            data-testid="nav-apps"
+          >
+            <GridIcon />
+            <span className="vh">{t("nav.apps")}</span>
+          </button>
+          <button
             type="button"
             className={`nav nav-i${s.ui.view === "automations" ? " on" : ""}`}
-            aria-current={s.ui.view === "automations" ? "page" : undefined}
-            title={automations > 0 ? `${t("nav.automations")} · ${automations}` : t("nav.automations")}
-            onClick={() => s.openAutomations()}
+            title={t("nav.automations")}
+            onClick={() => (s.ui.view === "automations" ? s.closeSettings() : s.openAutomations())}
             data-testid="nav-automations"
           >
             <CalendarIcon />
             <span className="vh">{t("nav.automations")}</span>
-            {automations > 0 && <span className="nav-count">{automations}</span>}
           </button>
-          <button hidden
+          <button
             type="button"
             className={`nav nav-i${s.ui.view === "plugins" ? " on" : ""}`}
-            aria-current={s.ui.view === "plugins" ? "page" : undefined}
             title={t("nav.plugins")}
-            onClick={() => s.openPlugins()}
+            onClick={() => (s.ui.view === "plugins" ? s.closeSettings() : s.openPlugins())}
             data-testid="nav-plugins"
           >
-            <GridIcon />
-            <span className="vh">{t("nav.plugins")}</span>
-          </button>
-          <button hidden
-            type="button"
-            className={`nav nav-i${s.ui.view === "apps" ? " on" : ""}`}
-            aria-current={s.ui.view === "apps" ? "page" : undefined}
-            title={t("nav.apps")}
-            onClick={() => s.openApps()}
-            data-testid="nav-apps"
-          >
             <PlugIcon />
-            <span className="vh">{t("nav.apps")}</span>
+            <span className="vh">{t("nav.plugins")}</span>
           </button>
           <button
             type="button"

@@ -72,7 +72,25 @@ export function rowPreview(state: AppState, bot: string, row: ThreadRow, nowMs: 
 /** The rows a bot's tree shows: the first THREADS_SHOWN (every one after "Show N more"), and the open thread wherever
  *  it is. */
 export function shownThreads(rows: ThreadRow[], openThread: string | null, all: boolean): ThreadRow[] {
-  return all || rows.length <= THREADS_SHOWN ? rows : rows.filter((r, i) => i < THREADS_SHOWN || r.thread === openThread);
+  const ids = new Set(rows.map((row) => row.thread));
+  const children = new Map<string, ThreadRow[]>();
+  for (const row of rows) {
+    if (!row.parent_thread_id || !ids.has(row.parent_thread_id)) continue;
+    const list = children.get(row.parent_thread_id) ?? [];
+    list.push(row);
+    children.set(row.parent_thread_id, list);
+  }
+  const ordered: ThreadRow[] = [];
+  const visited = new Set<string>();
+  const visit = (row: ThreadRow) => {
+    if (visited.has(row.thread)) return;
+    visited.add(row.thread);
+    ordered.push(row);
+    for (const child of children.get(row.thread) ?? []) visit(child);
+  };
+  for (const row of rows) if (!row.parent_thread_id || !ids.has(row.parent_thread_id)) visit(row);
+  for (const row of rows) visit(row);
+  return all || ordered.length <= THREADS_SHOWN ? ordered : ordered.filter((r, i) => i < THREADS_SHOWN || r.thread === openThread);
 }
 
 /** The thread of `bot` open in the chat, if any. */
@@ -133,9 +151,9 @@ export function ThreadTree({ bot, id, all, onAll }: { bot: string; id: string; a
           <li
             key={r.thread}
             role="treeitem"
-            aria-level={2}
+            aria-level={r.parent_thread_id ? 3 : 2}
             aria-selected={openThread === r.thread}
-            className={`th-row${last ? " th-last" : ""}${openThread === r.thread ? " on" : ""}${unread > 0 ? " unread" : ""}`}
+            className={`th-row${r.parent_thread_id ? " th-child" : ""}${last ? " th-last" : ""}${openThread === r.thread ? " on" : ""}${unread > 0 ? " unread" : ""}`}
             data-state={st}
             data-thread={r.thread}
             data-testid={`thread-row-${r.thread}`}

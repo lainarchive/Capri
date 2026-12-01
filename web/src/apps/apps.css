@@ -1,0 +1,247 @@
+.apps-page .apps-content,
+.automation-page .pg-scroll {
+  width: min(100%, 900px);
+  margin-inline: auto;
+  padding-top: 22px;
+}
+
+.apps-content,
+.apps-section {
+  display: grid;
+  gap: 14px;
+}
+
+.apps-section + .apps-section {
+  margin-top: 30px;
+}
+
+.apps-section-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 2px;
+}
+
+.apps-section-head h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.apps-section-head > span {
+  color: var(--quiet);
+  font-size: 11px;
+}
+
+.apps-list {
+  display: grid;
+  gap: 8px;
+}
+
+.apps-row,
+.automation-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+  min-width: 0;
+  padding: 15px 16px;
+  border: 1px solid var(--line-soft);
+  border-radius: 12px;
+  background: var(--raise);
+}
+
+.apps-row-main,
+.automation-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.apps-title,
+.automation-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.apps-title strong,
+.automation-title strong {
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 620;
+}
+
+.apps-source,
+.automation-status {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--raise2);
+  color: var(--quiet);
+  font-size: 10px;
+}
+
+.automation-status.on {
+  color: var(--ink);
+}
+
+.apps-row-main > p,
+.automation-main > p {
+  margin: 6px 0 0;
+  color: var(--quiet);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.apps-row-main code {
+  color: var(--ink);
+}
+
+.apps-actions,
+.automation-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 7px;
+  flex: none;
+}
+
+.apps-gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 9px;
+}
+
+.apps-preset {
+  display: grid;
+  gap: 6px;
+  min-height: 78px;
+  padding: 14px;
+  text-align: left;
+  border: 1px solid var(--line-soft);
+  border-radius: 12px;
+  background: var(--raise);
+  color: var(--ink);
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.apps-preset:hover {
+  border-color: var(--line-strong);
+  background: var(--raise2);
+}
+
+.apps-preset strong {
+  font-size: 13px;
+  font-weight: 620;
+}
+
+.apps-preset span,
+.apps-muted {
+  margin: 0;
+  color: var(--quiet);
+  font-size: 11px;
+}
+
+.apps-empty {
+  min-height: 100px;
+  border: 1px dashed var(--line);
+  border-radius: 12px;
+  background: transparent;
+}
+
+.apps-tools {
+  display: grid;
+  gap: 6px;
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.apps-tools li {
+  display: flex;
+  gap: 10px;
+  color: var(--quiet);
+  font-size: 11px;
+}
+
+.apps-tools code {
+  min-width: 120px;
+}
+
+.apps-sheet {
+  max-height: min(84vh, 760px);
+  overflow: auto;
+}
+
+.apps-sheet form {
+  display: grid;
+  gap: 12px;
+}
+
+.apps-field,
+.automation-form label {
+  display: grid;
+  gap: 6px;
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.apps-field input,
+.apps-field select,
+.apps-field textarea,
+.automation-form input,
+.automation-form select,
+.automation-form textarea {
+  width: 100%;
+  min-width: 0;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  outline: 0;
+  background: var(--raise);
+  color: var(--ink);
+  font: inherit;
+}
+
+.apps-field input:focus,
+.apps-field select:focus,
+.apps-field textarea:focus,
+.automation-form input:focus,
+.automation-form select:focus,
+.automation-form textarea:focus {
+  border-color: var(--line-strong);
+}
+
+.automation-form {
+  display: grid;
+  gap: 13px;
+  margin: 0 0 24px;
+  padding: 16px;
+  border: 1px solid var(--line-soft);
+  border-radius: 12px;
+  background: var(--raise);
+}
+
+.automation-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px 14px;
+  margin-top: 9px;
+  color: var(--quiet);
+  font-size: 11px;
+}
+
+@media (max-width: 720px) {
+  .apps-row,
+  .automation-row {
+    flex-direction: column;
+  }
+
+  .apps-actions,
+  .automation-actions {
+    justify-content: flex-start;
+  }
+}

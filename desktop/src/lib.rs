@@ -69,6 +69,7 @@ struct Shell {
     sessions: Arc<Sessions>,
     chats: Arc<ChatSessions>,
     capri_api: CapriApi,
+    bridge_endpoint: String,
     capri_chats: Arc<CapriChats>,
 }
 
@@ -106,6 +107,11 @@ async fn capri_api(
         _ => return Err("Capri API method must be GET, POST, PATCH, or DELETE.".into()),
     };
     shell.capri_api.request(method, &path, body).await
+}
+
+#[tauri::command]
+async fn capri_bridge_endpoint(shell: State<'_, Shell>) -> Result<String, String> {
+    Ok(shell.bridge_endpoint.clone())
 }
 
 /// The system opener for an address. On Linux it goes through `appimage::open`, which hands a link to
@@ -1445,6 +1451,13 @@ fn start_capri_server<R: tauri::Runtime>(
 ) -> Result<(u16, String), Box<dyn std::error::Error>> {
     let data_dir = capri::server::default_data_dir()?;
     let resource_dir = app.path().resource_dir()?;
+    let bundled_skills = resource_dir.join("skills");
+    let skills_dir = if bundled_skills.is_dir() {
+        bundled_skills
+    } else {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../skills")
+    };
+    std::env::set_var("CAPRI_SKILLS_DIR", skills_dir);
     let bundled_web = resource_dir.join("web");
     #[cfg(debug_assertions)]
     let web_dir = if bundled_web.join("index.html").is_file() {
@@ -1534,6 +1547,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             open_external,
             capri_api,
+            capri_bridge_endpoint,
             account_env,
             account_clis,
             account_status,
@@ -1671,6 +1685,7 @@ pub fn run() {
                 sessions: Sessions::new(),
                 chats: ChatSessions::new(),
                 capri_api: CapriApi::new(format!("http://127.0.0.1:{port}"), &token),
+                bridge_endpoint: format!("ws://127.0.0.1:{port}/bridge?token={token}"),
                 capri_chats: Arc::new(CapriChats::default()),
             });
             // Windows: the end-session query and its cancel, which Tauri does not report (session_end.rs)

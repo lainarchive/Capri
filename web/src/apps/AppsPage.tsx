@@ -1,325 +1,259 @@
-// Apps: one bot's apps (BOUNDARY rule 41). Hermes' MCP catalog and its integration skills, grouped by tier, each with
-// its state for that bot, read from files by the bridge. Connect, Sign in and Remove run the bot's own
-// `hermes -p <bot> mcp install|login|remove <name>`; the sign-in itself is Hermes' own browser flow, and omher never
-// sees a key or a token. Skills only show their state: the bot sets one up when asked in chat.
-import { useEffect, useRef, useState } from "react";
-import type { AppRow, AppSkill, Bot } from "../lib/protocol";
-import { useStore } from "../state/store";
-import { t, type Key } from "../i18n";
-import { SearchIcon } from "../ui";
-import { BrandIcon } from "../ui/brandIcons";
-import { AskBox, BotChip, errorLine, PageHead } from "../pages/kit";
-import { CopyButton } from "../chat/parts/Copy";
-import { openShellAt } from "../tasks/TasksPage";
-import { actionsOf, markOf, sections, titleOf, type Card } from "./tiers";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import type { AppPreset, InstalledMcpServer, InstalledSkill } from "../lib/protocol";
+import { t } from "../i18n";
+import { getStore, useStore } from "../state/store";
+import { PageHead, Toggle, errorLine } from "../pages/kit";
 import "../pages/pages.css";
+import "./apps.css";
 
-type Verb = "install" | "login" | "remove";
-type Data = { bot: string; catalog: boolean; apps: AppRow[]; skills: AppSkill[] };
-type Result = { name: string; verb: Verb; ok: boolean; text: string; asks: string[] };
-type Busy = { name: string; verb: Verb };
-
-/** The command Hermes asks its values in, for the person to run in a terminal. */
-export const installCmd = (bot: string, name: string) => `hermes -p ${bot} mcp install ${name}`;
-/** The sign-in command for a server whose config asks for a device code, which Hermes shows only in a terminal. */
-export const loginCmd = (bot: string, name: string) => `hermes -p ${bot} mcp login ${name}`;
-
-/** The line after a run that worked: what changed, and when the bot has the app's tools (Hermes' gateway connects a new
- *  server on its own about once a minute; a chat already open gets its tools after `/reload-mcp`). */
-export function doneWords(verb: Verb, state: string, name: string, bot: string): string {
-  const v = { name: titleOf(name), bot };
-  if (verb === "remove") return t("apps.removed", v);
-  if (verb === "login") return t("apps.signedIn", v);
-  return state === "needs_signin" ? t("apps.addedSignin", v) : t("apps.connected", v);
-}
+type Loaded = { mcp: InstalledMcpServer[]; skills: InstalledSkill[] };
 
 export function AppsPage() {
   const s = useStore();
-  const local = s.bots.filter((b) => !b.host);
-  const scope = local.find((b) => b.name === s.ui.appsBot) ?? local.find((b) => b.name === s.selectedBot) ?? local[0];
-  const scopeName = scope?.name;
-  // Everything a run leaves is kept per bot: a sign-in waits for the person up to 330 s, and the chip may point at
-  // another bot when it ends. Only the shown bot's list is ever put on the page (`shownRef`).
-  const shownRef = useRef(scopeName);
-  shownRef.current = scopeName;
-  // each bot's latest load: an older one that answers later (A, B, A again while a run goes on) is dropped
-  const loadSeq = useRef<Record<string, number>>({});
-  const [data, setData] = useState<Data | null>(null);
-  const [err, setErr] = useState<{ bot: string; text: string } | null>(null);
-  const [query, setQuery] = useState("");
-  const [busy, setBusy] = useState<Record<string, Busy>>({});
-  const [results, setResults] = useState<Record<string, Result>>({});
-  const [askBot, setAskBot] = useState<string | null>(null);
-  const [text, setText] = useState("");
-  const askTo = local.find((b) => b.name === askBot) ?? scope;
+  const [loaded, setLoaded] = useState<Loaded>({ mcp: [], skills: [] });
+  const [presets, setPresets] = useState<AppPreset[]>([]);
+  const [selected, setSelected] = useState<AppPreset | null>(null);
+  const [folder, setFolder] = useState("");
+  const [token, setToken] = useState("");
+  const [customName, setCustomName] = useState("");
+  const [customType, setCustomType] = useState<"stdio" | "http">("stdio");
+  const [command, setCommand] = useState("");
+  const [args, setArgs] = useState("");
+  const [url, setUrl] = useState("");
+  const [customEnv, setCustomEnv] = useState("{}");
+  const [headers, setHeaders] = useState("{}");
+  const [toolTarget, setToolTarget] = useState<string | null>(null);
+  const [tools, setTools] = useState<{ name: string; description: string }[]>([]);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
-  const load = async (bot: string) => {
-    const n = (loadSeq.current[bot] = (loadSeq.current[bot] ?? 0) + 1);
-    const current = () => shownRef.current === bot && loadSeq.current[bot] === n;
-    try {
-      const got = await s.appsList(bot);
-      if (!current()) return;
-      setData({ bot, ...got });
-      setErr(null);
-    } catch (e) {
-      if (!current()) return;
-      setData({ bot, catalog: true, apps: [], skills: [] });
-      setErr({ bot, text: errorLine(e, local.find((b) => b.name === bot)?.display_name ?? bot) });
-    }
-  };
+  const refresh = useCallback(async () => {
+    const actions = getStore().actions;
+    const [apps, options] = await Promise.all([actions.appsList(), actions.appsPresets()]);
+    setLoaded(apps);
+    setPresets(options);
+  }, []);
 
   useEffect(() => {
-    setData(null);
-    if (scopeName) void load(scopeName);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scopeName]);
+    void refresh().catch((reason) => setError(errorLine(reason, "Capri")));
+  }, [refresh]);
 
-  const run = async (verb: Verb, app: AppRow) => {
-    if (!scope) return;
-    const bot = scope.name;
-    const shownName = scope.display_name;
-    setBusy((b) => ({ ...b, [bot]: { name: app.name, verb } }));
-    setResults(({ [bot]: _gone, ...rest }) => rest);
-    let r: Result;
+  const openPreset = (preset: AppPreset) => {
+    setSelected(preset);
+    setError(null);
+    setFolder("");
+    setToken("");
+    setCustomName(preset.name);
+  };
+
+  const install = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!selected) return;
+    setBusy("install");
+    setError(null);
     try {
-      const out = await s.appsRun(verb, bot, app.name);
-      const ok = out.outcome === "ok";
-      r = { name: app.name, verb, ok, asks: app.asks,
-            text: ok ? doneWords(verb, out.state, app.name, shownName) : (out.line ?? t("apps.failed", { name: titleOf(app.name) })) };
-    } catch (e) {
-      r = { name: app.name, verb, ok: false, asks: app.asks, text: errorLine(e, shownName) };
+      if (selected.id === "custom") {
+        const id = customName.trim().toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-|-$/g, "");
+        const transport = customType === "stdio"
+          ? { type: "stdio", command: command.trim(), args: args.trim() ? args.trim().split(/\s+/) : [], env: JSON.parse(customEnv) as Record<string, string> }
+          : { type: "http", url: url.trim(), headers: JSON.parse(headers) as Record<string, string> };
+        await s.appsInstall({ preset: "custom", server: { id, name: customName.trim(), enabled: true, transport } });
+      } else {
+        await s.appsInstall({
+          preset: selected.id,
+          ...(selected.id === "filesystem" ? { folder: folder.trim() } : {}),
+          ...(selected.id === "github" ? { env: { GITHUB_PERSONAL_ACCESS_TOKEN: token } } : {}),
+        });
+      }
+      setSelected(null);
+      setToken("");
+      await refresh();
+    } catch (reason) {
+      setError(errorLine(reason, "Capri"));
+    } finally {
+      setBusy(null);
     }
-    setBusy(({ [bot]: _done, ...rest }) => rest);
-    setResults((m) => ({ ...m, [bot]: r }));
-    await load(bot);
   };
 
-  const send = () => {
-    if (!askTo || !text.trim()) return;
-    const msg = text.trim();
-    setText("");
-    void s.sendTo(askTo.name, msg);
+  const toggle = async (server: InstalledMcpServer, enabled: boolean) => {
+    setBusy(server.id);
+    setError(null);
+    try {
+      if (server.plugin_id) await s.pluginManagerToggle(server.plugin_id, enabled);
+      else await s.appsToggle(server.id, enabled);
+      await refresh();
+    } catch (reason) {
+      setError(errorLine(reason, server.name));
+    } finally {
+      setBusy(null);
+    }
   };
 
-  const shownData = data && data.bot === scopeName ? data : null;
-  const groups = shownData ? sections(shownData.apps, shownData.skills, query) : [];
-  const mine = scopeName ? (busy[scopeName] ?? null) : null;
-  const shown = scopeName ? (results[scopeName] ?? null) : null;
-  const shownErr = err && err.bot === scopeName ? err.text : null;
-  const cmd = shown && scope ? installCmd(scope.name, shown.name) : "";
+  const remove = async (server: InstalledMcpServer) => {
+    if (server.plugin_id && !window.confirm(t("apps.removePluginConfirm", { name: server.name }))) return;
+    setBusy(server.id);
+    setError(null);
+    try {
+      if (server.plugin_id) await s.pluginManagerRemove(server.plugin_id);
+      else await s.appsRemove(server.id);
+      await refresh();
+    } catch (reason) {
+      setError(errorLine(reason, server.name));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const showTools = async (server: InstalledMcpServer) => {
+    setBusy(server.id);
+    setError(null);
+    try {
+      setTools(await s.appsTools(server.id));
+      setToolTarget((current) => current === server.id ? null : server.id);
+    } catch (reason) {
+      setError(errorLine(reason, server.name));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const toggleSkill = async (skill: InstalledSkill, enabled: boolean) => {
+    if (!skill.plugin_id) return;
+    setBusy(skill.plugin_id);
+    try {
+      await s.pluginManagerToggle(skill.plugin_id, enabled);
+      await refresh();
+    } catch (reason) {
+      setError(errorLine(reason, skill.name));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const removeSkill = async (skill: InstalledSkill) => {
+    if (!skill.plugin_id) return;
+    setBusy(skill.plugin_id);
+    try {
+      await s.pluginManagerRemove(skill.plugin_id);
+      await refresh();
+    } catch (reason) {
+      setError(errorLine(reason, skill.name));
+    } finally {
+      setBusy(null);
+    }
+  };
 
   return (
-    <div className="pg" data-testid="apps">
-      <PageHead
-        title={t("apps.title")}
-        sub={t("apps.sub")}
-        right={
-          <BotChip
-            bots={local}
-            bot={scope}
-            wide
-            label={scope ? t("apps.scope", { bot: scope.display_name }) : undefined}
-            onPick={(n) => s.openApps(n)}
-            testId="apps-scope"
-          />
-        }
-      />
+    <div className="pg apps-page" data-testid="apps-page">
+      <PageHead title={t("apps.title")} sub={t("apps.sub")} />
       <div className="pg-body">
-        <div className="pg-scroll">
-          <AskBox bots={local} bot={askTo} onBot={setAskBot} value={text} onChange={setText} placeholder={t("apps.placeholder")} onSend={send} />
-          <div className="pl-browsebar">
-            <label className="pl-search">
-              <SearchIcon />
-              <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("apps.search")} aria-label={t("apps.search")} data-testid="apps-search" />
-            </label>
-          </div>
-          {shownErr && (
-            <p className="pg-err" role="alert" data-testid="page-error">
-              {shownErr}
-            </p>
-          )}
-          {mine?.verb === "login" && (
-            <p className="pg-note" role="status" data-testid="apps-signing">
-              {t("apps.signingIn", { name: titleOf(mine.name) })}
-            </p>
-          )}
-          {shown && (
-            <div className={shown.ok ? "pg-note ap-said" : "pg-err ap-said"} role={shown.ok ? "status" : "alert"} data-testid="apps-result">
-              <span>{shown.text}</span>
-              {!shown.ok && shown.verb === "install" && shown.asks.length > 0 && (
-                <div className="ap-term">
-                  <span>{t("apps.terminalHint", { env: shown.asks.join(", ") })}</span>
-                  <code className="ap-cmd" data-testid="apps-terminal-cmd">
-                    {cmd}
-                    <CopyButton text={() => cmd} />
-                  </code>
-                  <button type="button" className="pg-btn" onClick={() => openShellAt(null)} data-testid="apps-terminal">
-                    {t("tasks.openTerminal")}
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-          {!scope ? (
-            <div className="pg-empty" data-testid="apps-no-bot">
-              <b>{t("apps.noBot")}</b>
-            </div>
-          ) : !shownData ? (
-            <div className="pg-empty">{t("apps.loading")}</div>
-          ) : (
-            <>
-              {!shownData.catalog && (
-                <div className="pg-empty" data-testid="apps-no-catalog">
-                  <b>{t("apps.noCatalog")}</b>
-                  <span>{t("apps.noCatalogHint")}</span>
-                </div>
-              )}
-              {groups.length === 0 && query.trim() !== "" && <div className="pg-empty">{t("apps.noMatch")}</div>}
-              {groups.map((g) => (
-                <section key={g.tier} className="ap-sec" data-testid={`apps-sec-${g.tier}`}>
-                  <h3 className="ap-h">{t(`apps.tier.${g.tier}` as Key)}</h3>
-                  <div className="pl-grid">
-                    {g.cards.map((c) => (
-                      <AppCard key={`${c.kind}:${nameOf(c)}`} card={c} bot={scope} busy={mine} onRun={(verb, app) => void run(verb, app)} />
-                    ))}
-                  </div>
-                  {g.tier === "work" && g.cards.some((c) => c.kind === "skill") && (
-                    <p className="pg-foot">{t("apps.skillNote", { bot: scope.display_name })}</p>
-                  )}
-                </section>
+        <div className="pg-scroll apps-content">
+          {error && <p className="pg-err" role="alert" data-testid="apps-error">{error}</p>}
+          <section className="apps-section">
+            <div className="apps-section-head"><h2>{t("apps.servers")}</h2><span>{loaded.mcp.length}</span></div>
+            {loaded.mcp.length === 0 ? (
+              <div className="pg-empty apps-empty"><b>{t("apps.emptyServers")}</b><span>{t("apps.emptyServersHint")}</span></div>
+            ) : (
+              <div className="apps-list" data-testid="apps-mcp-list">
+                {loaded.mcp.map((server) => (
+                  <article className="apps-row" key={server.id} data-testid={`app-${server.id}`}>
+                    <div className="apps-row-main">
+                      <div className="apps-title"><strong>{server.name}</strong><span className="apps-source">{server.source}</span></div>
+                      <p>{server.plugin_id ? t("apps.managedByPlugin") : server.transport.type === "stdio" ? `${server.transport.command} ${server.transport.args.join(" ")}` : server.transport.url}</p>
+                      {!server.plugin_id && toolTarget === server.id && (
+                        <ul className="apps-tools">{tools.map((tool) => <li key={tool.name}><code>{tool.name}</code><span>{tool.description}</span></li>)}</ul>
+                      )}
+                    </div>
+                    <div className="apps-actions">
+                      <Toggle on={server.enabled} label={t("apps.enable", { name: server.name })} onChange={(value) => void toggle(server, value)} disabled={busy === server.id} testId={`app-toggle-${server.id}`} />
+                      {!server.plugin_id && <button type="button" className="pg-btn" disabled={busy === server.id} onClick={() => void showTools(server)}>{toolTarget === server.id ? t("apps.hideTools") : t("apps.tools")}</button>}
+                      <button type="button" className="pg-btn danger" disabled={busy === server.id} onClick={() => void remove(server)}>{server.plugin_id ? t("apps.removePlugin") : t("apps.remove")}</button>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="apps-section">
+            <div className="apps-section-head"><h2>{t("apps.skills")}</h2><span>{loaded.skills.length}</span></div>
+            {loaded.skills.length === 0 ? (
+              <div className="pg-empty apps-empty"><b>{t("apps.emptySkills")}</b><span>{t("apps.emptySkillsHint")}</span></div>
+            ) : (
+              <div className="apps-list">
+                {loaded.skills.map((skill) => (
+                  <article className="apps-row" key={`${skill.source}:${skill.name}`}>
+                    <div className="apps-row-main">
+                      <div className="apps-title"><strong>{skill.name}</strong><span className="apps-source">{skill.source}</span></div>
+                      <p>{skill.description}</p>
+                    </div>
+                    {skill.plugin_id && (
+                      <div className="apps-actions">
+                        <Toggle on={skill.enabled} label={t("apps.enable", { name: skill.name })} onChange={(value) => void toggleSkill(skill, value)} disabled={busy === skill.plugin_id} />
+                        <button type="button" className="pg-btn danger" disabled={busy === skill.plugin_id} onClick={() => void removeSkill(skill)}>{t("apps.remove")}</button>
+                      </div>
+                    )}
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="apps-section">
+            <div className="apps-section-head"><h2>{t("apps.connectApp")}</h2></div>
+            <div className="apps-gallery" data-testid="apps-presets">
+              {presets.map((preset) => (
+                <button type="button" className="apps-preset" key={preset.id} onClick={() => openPreset(preset)} data-testid={`apps-preset-${preset.id}`}>
+                  <strong>{preset.name}</strong>
+                  <span>{preset.required.length ? t("apps.requires", { fields: preset.required.join(", ") }) : t("apps.ready")}</span>
+                </button>
               ))}
-            </>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-const nameOf = (c: Card) => (c.kind === "mcp" ? c.app.name : c.skill.name);
-
-const STATE_KEY: Record<string, Key> = {
-  available: "apps.state.available",
-  installed: "apps.state.installed",
-  disabled: "apps.state.disabled",
-  needs_signin: "apps.state.needs_signin",
-  unknown: "apps.state.unknown",
-};
-const SKILL_KEY: Record<string, Key> = {
-  installed: "apps.skill.installed",
-  disabled: "apps.skill.disabled",
-  available: "apps.skill.available",
-};
-
-export function AppCard({
-  card,
-  bot,
-  busy,
-  onRun,
-}: {
-  card: Card;
-  bot: Bot;
-  busy: Busy | null;
-  onRun: (verb: Verb, app: AppRow) => void;
-}) {
-  // Remove always asks first; Sign in again too, since Hermes drops the current sign-in before the new one
-  const [confirm, setConfirm] = useState<Verb | null>(null);
-  const name = nameOf(card);
-  const label = titleOf(name);
-  const state = card.kind === "mcp" ? card.app.state : card.skill.state;
-  const stateWord = card.kind === "mcp" ? t(STATE_KEY[state] ?? "apps.state.unknown") : t(SKILL_KEY[state] ?? "apps.state.unknown");
-  const warn = state === "needs_signin" || state === "unknown";
-  const desc = card.kind === "mcp" ? card.app.description : card.skill.description;
-  const acts = card.kind === "mcp" ? actionsOf(card.app) : [];
-  // an install whose values Hermes can only ask in a terminal: the command, up front, instead of a Connect that fails
-  const terminal = card.kind === "mcp" && card.app.state === "available" && card.app.terminal;
-  // a sign-in with a device code (the bot's own `oauth.flow: device`): its command, since the code shows only there
-  const device = card.kind === "mcp" && card.app.auth === "oauth" && card.app.device && (state === "needs_signin" || state === "installed");
-  const cmd = device ? loginCmd(bot.name, name) : installCmd(bot.name, name);
-  const asks = (verb: Verb) => verb === "remove" || (verb === "login" && state !== "needs_signin");
-  const confirmText = (verb: Verb) =>
-    verb === "remove"
-      ? t("apps.confirmRemove", { name: label, bot: bot.display_name })
-      : t("apps.confirmSignin", { name: label, bot: bot.display_name });
-  const running = (verb: Verb) => busy?.name === name && busy.verb === verb;
-  const pressLabel = (verb: Verb) =>
-    verb === "install"
-      ? running(verb) ? t("apps.connecting") : t("apps.connect")
-      : verb === "login"
-        ? running(verb) ? t("apps.waiting") : state === "needs_signin" ? t("apps.signin") : t("apps.signinAgain")
-        : running(verb) ? t("apps.removing") : t("apps.remove");
-  return (
-    <div className="pl-card" data-testid={`app-card-${name}`}>
-      <span className="pl-pic" aria-hidden="true">
-        <BrandIcon service={markOf(name)} size={18} />
-      </span>
-      <div className="pl-main">
-        <div className="pl-nm">
-          <span className="pl-nm-t">{label}</span>
-          <span className="pl-badge">{card.kind === "mcp" ? t("apps.kind.mcp") : t("apps.kind.skill")}</span>
-        </div>
-        <p className="pl-ds">{desc}</p>
-        <div className="pl-adds">
-          <span className={`ap-state ${state}${warn ? " need" : ""}`} title={stateWord} data-testid={`app-state-${name}`}>
-            {stateWord}
-          </span>
-          {card.kind === "mcp" && card.app.asks.length > 0 && state === "available" && (
-            <span className="need">{t("apps.asks", { env: card.app.asks.join(", ") })}</span>
-          )}
-        </div>
-        {(terminal || device) && (
-          <div className="ap-term ap-card-term" data-testid={`app-terminal-${name}`}>
-            <span>{device ? t("apps.deviceOnly", { name: label }) : t("apps.terminalOnly", { env: card.kind === "mcp" ? card.app.asks.join(", ") : "" })}</span>
-            <code className="ap-cmd" data-testid={`app-cmd-${name}`}>
-              {cmd}
-              <CopyButton text={() => cmd} />
-            </code>
-          </div>
-        )}
-      </div>
-      {card.kind === "mcp" && (terminal || device) && (
-        <div className="pl-ctl">
-          <button type="button" className="pg-btn" onClick={() => openShellAt(null)} data-testid={`app-open-terminal-${name}`}>
-            {t("tasks.openTerminal")}
-          </button>
-        </div>
-      )}
-      {card.kind === "mcp" && acts.length > 0 && (
-        <div className="pl-ctl">
-          {confirm ? (
-            <div className="ap-confirm" role="alertdialog" aria-label={confirmText(confirm)}>
-              <span>{confirmText(confirm)}</span>
-              <button
-                type="button"
-                className={`pg-btn${confirm === "remove" ? " danger-fill" : " pri"}`}
-                onClick={() => {
-                  const verb = confirm;
-                  setConfirm(null);
-                  onRun(verb, card.app);
-                }}
-                data-testid={`app-confirm-${confirm}`}
-              >
-                {confirm === "remove" ? t("apps.remove") : t("apps.signinAgain")}
-              </button>
-              <button type="button" className="pg-btn" onClick={() => setConfirm(null)}>
-                {t("page.cancel")}
-              </button>
             </div>
-          ) : (
-            acts.map((verb) => (
-              <button
-                key={verb}
-                type="button"
-                className={`pg-btn${verb === "remove" ? " danger" : verb === "install" || state === "needs_signin" ? " pri" : ""}`}
-                disabled={!!busy}
-                aria-label={`${pressLabel(verb)} · ${label}`}
-                onClick={() => (asks(verb) ? setConfirm(verb) : onRun(verb, card.app))}
-                data-testid={`app-${verb}-${name}`}
-              >
-                {pressLabel(verb)}
-              </button>
-            ))
-          )}
+          </section>
+        </div>
+      </div>
+
+      {selected && (
+        <div className="pl-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setSelected(null); }}>
+          <section className="pl-sheet apps-sheet" role="dialog" aria-modal="true" aria-labelledby="apps-sheet-title" data-testid="apps-preset-sheet">
+            <div className="pl-sheet-top">
+              <button className="pg-x" type="button" onClick={() => setSelected(null)} aria-label={t("page.close")}>×</button>
+              <div><h2 id="apps-sheet-title">{t("apps.installTitle", { name: selected.name })}</h2><p className="pl-ds">{t("apps.installHint")}</p></div>
+            </div>
+            <form onSubmit={(event) => void install(event)}>
+              {selected.id === "filesystem" && (
+                <label className="apps-field">{t("apps.projectFolder")}<input value={folder} onChange={(event) => setFolder(event.target.value)} placeholder={t("apps.projectFolderPlaceholder")} required autoComplete="off" /></label>
+              )}
+              {selected.id === "github" && (
+                <label className="apps-field">{t("apps.githubToken")}<input type="password" value={token} onChange={(event) => setToken(event.target.value)} required autoComplete="new-password" /></label>
+              )}
+              {selected.id === "custom" && (
+                <>
+                  <label className="apps-field">{t("apps.name")}<input value={customName} onChange={(event) => setCustomName(event.target.value)} required /></label>
+                  <label className="apps-field">{t("apps.transport")}<select value={customType} onChange={(event) => setCustomType(event.target.value as "stdio" | "http")}><option value="stdio">{t("apps.command")}</option><option value="http">{t("apps.url")}</option></select></label>
+                  {customType === "stdio" ? (
+                    <>
+                      <label className="apps-field">{t("apps.command")}<input value={command} onChange={(event) => setCommand(event.target.value)} required /></label>
+                      <label className="apps-field">{t("apps.arguments")}<input value={args} onChange={(event) => setArgs(event.target.value)} /></label>
+                      <label className="apps-field">{t("apps.environmentJson")}<textarea value={customEnv} onChange={(event) => setCustomEnv(event.target.value)} rows={2} /></label>
+                    </>
+                  ) : (
+                    <>
+                      <label className="apps-field">{t("apps.serverUrl")}<input type="url" value={url} onChange={(event) => setUrl(event.target.value)} required /></label>
+                      <label className="apps-field">{t("apps.headersJson")}<textarea value={headers} onChange={(event) => setHeaders(event.target.value)} rows={2} /></label>
+                    </>
+                  )}
+                </>
+              )}
+              {error && <p className="pg-err" role="alert">{error}</p>}
+              <div className="pl-sheet-btns">
+                <button type="button" className="pg-btn" onClick={() => setSelected(null)}>{t("page.cancel")}</button>
+                <button type="submit" className="pg-btn pri" disabled={busy === "install" || (selected.id === "github" && !token.trim()) || (selected.id === "filesystem" && !folder.trim()) || (selected.id === "custom" && !customName.trim())}>
+                  {busy === "install" ? t("apps.installing") : t("apps.install")}
+                </button>
+              </div>
+            </form>
+          </section>
         </div>
       )}
     </div>

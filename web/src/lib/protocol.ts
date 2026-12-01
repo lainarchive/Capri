@@ -184,6 +184,8 @@ export interface Skill {
   description: string;
 }
 
+export type ChatMode = "build" | "plan" | "creator";
+
 /** One slash command a bot answers, from Hermes' own registry (`commands.list`): the composer's `/` menu. */
 export interface SlashCommand {
   name: string;
@@ -315,21 +317,53 @@ export interface Routine {
 
 export type ApprovalChoice = "once" | "session" | "always" | "deny";
 
-/** One cron job of a bot for the Automations page (`automations.list`), read from its `cron/jobs.json`. */
-export interface Automation extends Routine {
-  bot: string;
-  paused: boolean;
-  /** What the job asks the bot to do (its prompt, up to 2000 characters). */
+/** One local scheduled run stored by Capri. */
+export interface Automation {
+  id: string;
+  name: string;
   prompt: string;
-  /** A script job's file name (Hermes runs the script itself, with no prompt and no model); null otherwise. */
-  script: string | null;
-  /** Hermes' deliver target: `bot-chat[:<profile>]`, `origin`, `local`, or a `platform:place` target. */
-  deliver: string;
-  /** Where `origin` lands, when the job was made from a messenger: the platform and place name. */
-  origin: { platform: string; place: string } | null;
-  created_at: number | string | null;
-  last_error: string | null;
-  repeat: { times: number | null; completed: number };
+  bot: string;
+  schedule: string;
+  mode: "plan" | "build";
+  enabled: boolean;
+  last_run: number | null;
+  next_run: number | null;
+  last_status: string | null;
+  next_run_at?: number | string | null;
+  last_run_at?: number | string | null;
+  paused?: boolean;
+  script?: string | null;
+  deliver?: string;
+  origin?: { platform: string; place: string } | null;
+  created_at?: number | string | null;
+  last_error?: string | null;
+  repeat?: { times: number | null; completed: number };
+  watch?: { state?: string } | null;
+}
+
+export interface InstalledMcpServer {
+  id: string;
+  name: string;
+  enabled: boolean;
+  source: string;
+  plugin_id?: string;
+  transport:
+    | { type: "stdio"; command: string; args: string[]; env_keys: string[] }
+    | { type: "http"; url: string; header_keys: string[] };
+}
+
+export interface InstalledSkill {
+  name: string;
+  description: string;
+  source: string;
+  enabled: boolean;
+  plugin_id?: string;
+}
+
+export interface AppPreset {
+  id: string;
+  name: string;
+  required: string[];
 }
 
 /** A curated plugin catalog entry (the bot profile's `cache/plugin-catalog.json`, read-only). */
@@ -369,6 +403,18 @@ export interface PluginRow {
   update_available: boolean;
   /** Secret settings the plugin needs that are not set yet (env names); it stays off until they are. */
   needs_env: string[];
+}
+
+export interface PluginManagerEntry {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  enabled: boolean;
+  tools: { name: string; description: string; input_schema: Record<string, unknown> }[];
+  skills: { name: string; description: string; path: string }[];
+  mcp: { id: string; name: string; enabled: boolean; transport: "stdio" | "http" }[];
+  panels: { id: string; title: string; path: string }[];
 }
 
 /** One entry of Hermes' MCP catalog for one bot (`apps.list`, BOUNDARY rule 41). `state` comes from the bot's
@@ -576,8 +622,10 @@ export interface ComputerDriverRun {
 export type VoiceWhere = "local" | "online" | "auto" | "edge" | "off" | "other";
 
 export interface VoiceInfo {
-  /** This Hermes can take a voice request (ticket minting and the audio routes); `line` says why not. */
+  /** Speech output is available; transcription-only Capri does not support read-aloud. */
   supported: boolean;
+  /** A configured OpenAI-compatible provider can receive a transcription request. */
+  configured?: boolean;
   line: string;
   stt: { enabled: boolean; provider: string; where: VoiceWhere };
   tts: { provider: string; where: VoiceWhere };
@@ -679,6 +727,8 @@ export interface ChatOpenResult {
   reasoning: string;
   /** As ModelCurrent's: what the route sends for `reasoning`. */
   reasoning_wire?: string;
+  mode?: ChatMode;
+  todos?: PlanItem[];
 }
 
 /** A Hermes chat the bridge created in a picked folder (SESSIONS > oh-my-hermes). */
@@ -745,36 +795,38 @@ export interface OpMap {
   "tasks.linear": { params: { bot: string }; result: { configured: boolean; server: string } };
   /** Every bot's cron jobs, each tagged with its bot (read from files; no gateway). */
   "automations.list": { params: Record<string, never>; result: { automations: Automation[] } };
-  /** These four go through the bot's own `cron.manage` (add, pause, resume, remove) and nothing else. `deliver` is
-   *  the bot's own chat (`bot-chat:<bot>`) or left out (where the job was made). */
   "automations.add": {
-    params: { bot: string; name: string; schedule: string; prompt: string; deliver?: string };
-    result: { job: string; name: string };
+    params: { bot: string; name: string; schedule: string; prompt: string; mode?: "plan" | "build" };
+    result: { id: string; automation: Automation };
   };
-  "automations.pause": { params: { bot: string; job: string }; result: { job: string } };
-  "automations.resume": { params: { bot: string; job: string }; result: { job: string } };
-  "automations.remove": { params: { bot: string; job: string }; result: { job: string } };
-  /** The bot's installed plugins, through its own `plugins.manage list`. */
-  "plugins.list": { params: { bot: string }; result: { plugins: PluginRow[] } };
-  /** The curated catalog from the profile's cache file (read-only), official tier first. */
+  "automations.pause": { params: { id: string }; result: { id: string; enabled: boolean } };
+  "automations.resume": { params: { id: string }; result: { id: string; enabled: boolean } };
+  "automations.remove": { params: { id: string }; result: { id: string } };
+  "automations.run_now": { params: { id: string }; result: { id: string } };
+  "plugins.list": { params: { bot?: string }; result: { plugins: PluginManagerEntry[] } };
   "plugins.catalog": {
-    params: { bot: string; query?: string; category?: string; limit?: number };
+    params: { bot?: string; query?: string; category?: string; limit?: number };
     result: CatalogResult;
   };
-  /** Hermes reads the catalog entry at its pin (installs nothing); `sha` goes back with `plugins.install`. Only a
-   *  name the catalog cache lists is accepted: no Git URL, no `owner/repo`. */
-  "plugins.inspect": { params: { bot: string; catalog_name: string }; result: InspectResult };
-  "plugins.install": {
-    params: { bot: string; catalog_name: string; inspected_sha: string };
-    result: { name: string; enabled: boolean; restart_required: boolean; warnings: string[]; missing_env: string[] } & PluginLoad;
+  "plugins.inspect": {
+    params: { bot?: string; id: string };
+    result: { plugin: PluginManagerEntry };
   };
-  "plugins.toggle": { params: { bot: string; key: string; enable: boolean }; result: { name: string; restart_required: boolean } & PluginLoad };
+  "plugins.install": {
+    params: { bot?: string; path: string; replace?: boolean };
+    result: { plugin: PluginManagerEntry };
+  };
+  "plugins.toggle": {
+    params: { bot?: string; id: string; enabled: boolean };
+    result: { id: string; enabled: boolean };
+  };
   "plugins.update": {
     params: { bot: string; name: string };
     result: { name: string; unchanged: boolean; restart_required: boolean } & PluginLoad;
   };
-  /** Hermes' own `reload-plugins` on the bot's gateway: restarts nothing, interrupts nothing. */
-  "plugins.reload": { params: { bot: string; name?: string }; result: { load: "live" | "restart" | "failed"; line?: string; missing?: string[]; restart_bot?: string } };
+  "plugins.remove": { params: { bot?: string; id: string }; result: { id: string } };
+  "plugins.reload": { params: { bot?: string; name?: string }; result: { plugins: PluginManagerEntry[] } & Partial<PluginLoad> };
+  "plugins.panel": { params: { bot?: string; id: string; panel: string }; result: { html: string } };
   /** Hermes' own `hermes -p <gateway> gateway restart` of the process that serves `bot` (`--yes` only with
    *  `interrupt`, right after a refusal); ok names every bot that went down with it. */
   "bots.restart": { params: { bot: string; interrupt?: boolean }; result: RestartResult };
@@ -785,14 +837,15 @@ export interface OpMap {
   /** The shell's link to a peer is up: its bots join bots.list as `<peer>:<name>`. */
   "peers.attach": { params: { peer: string; label: string; host: string; url: string }; result: { peer: string; bots: Bot[] } };
   "peers.detach": { params: { peer: string }; result: Record<string, never> };
-  "plugins.remove": { params: { bot: string; name: string }; result: { name: string } };
-  /** Hermes' MCP catalog with each entry's state for `bot`, and its integration skills (files only). */
-  "apps.list": { params: { bot: string }; result: { catalog: boolean; apps: AppRow[]; skills: AppSkill[] } };
-  /** `hermes -p <bot> mcp install <name>`, `mcp login <name>` (Hermes' own browser sign-in) and `mcp remove <name>`:
-   *  a name from the catalog just read, one run at a time per bot. */
-  "apps.install": { params: { bot: string; name: string }; result: AppRun };
-  "apps.login": { params: { bot: string; name: string }; result: AppRun };
-  "apps.remove": { params: { bot: string; name: string }; result: AppRun };
+  "apps.list": { params: Record<string, never>; result: { mcp: InstalledMcpServer[]; skills: InstalledSkill[] } };
+  "apps.presets": { params: Record<string, never>; result: AppPreset[] };
+  "apps.install": {
+    params: { preset: string; name?: string; folder?: string; env?: Record<string, string>; server?: unknown };
+    result: { id: string; name: string };
+  };
+  "apps.toggle": { params: { id: string; enabled: boolean }; result: { id: string; enabled: boolean } };
+  "apps.remove": { params: { id: string }; result: { id: string } };
+  "apps.tools": { params: { id: string }; result: { tools: { name: string; description: string }[] } };
   /** Computer use (BOUNDARY rule 52): the driver and OS permissions, read through Hermes' own
    *  `hermes -p default computer-use permissions status --json`. */
   "computer.status": { params: Record<string, never>; result: ComputerStatus };
@@ -872,7 +925,11 @@ export interface OpMap {
   /** Side panel, all read-only: the bot's latest terminal runs, the git worktrees it worked in, one diff. */
   "panel.terminal": { params: { bot: string }; result: { runs: TerminalRun[] } };
   "panel.worktrees": { params: { bot: string }; result: { worktrees: Worktree[] } };
-  "panel.diff": { params: { bot: string; path: string }; result: WorktreeDiff };
+  "panel.diff": { params: { bot: string; path?: string; session?: string; turn_id?: string }; result: WorktreeDiff };
+  "chat.undo": {
+    params: { bot: string; session?: string; turn_id?: string; force?: boolean };
+    result: { turn_id: string; files: DiffFile[] };
+  };
   /** TERMINALS folder headers' git state (BOUNDARY rule 62), on this computer only: a stamp of what git last wrote in
    *  each folder's repository (null outside one), and one read-only `git status` of a folder (null: nothing to show;
    *  `later`: the bridge's own floor or pool held it back). */
@@ -896,7 +953,7 @@ export interface OpMap {
   /** The title a Claude Code or Codex conversation has in the agent's own session files (`""` when none yet). */
   "cli.title": { params: { agent: "claude" | "codex"; session: string; cwd?: string }; result: { title: string; model?: string; started?: number } };
   /** Subscription usage of the CLIs on this machine, from their own session files (read-only). */
-  "usage.read": { params: Record<string, never>; result: { providers: UsageProvider[] } };
+  "usage.read": { params: { bot?: string; session?: string }; result: { providers: UsageProvider[]; context: ContextMeter | null } };
   /** The coding CLIs on this computer with their logins: the CLI's own home first, then omher's added ones. */
   "accounts.list": { params: Record<string, never>; result: { groups: AccountGroup[] } };
   /** A bot's Hermes credential pool (`hermes -p <bot> auth list`, BOUNDARY rule 73): rows only, nothing token-shaped. */
@@ -1004,6 +1061,14 @@ export interface UsageProvider {
   accounts?: UsageAccount[];
 }
 
+export interface ContextMeter {
+  input_tokens: number;
+  output_tokens: number;
+  last_prompt_tokens: number;
+  context_length: number | null;
+  percent: number | null;
+}
+
 export interface UsageAccount {
   email: string;
   label: string;
@@ -1068,6 +1133,8 @@ export interface WorktreeDiff {
   files: { path: string; add: number; del: number; untracked?: boolean }[];
   patch: string;
   truncated: boolean;
+  turn_id?: string;
+  turn_files?: DiffFile[];
 }
 
 export type Op = keyof OpMap;
@@ -1222,6 +1289,8 @@ export type BridgeEvent =
   | (EventBase & { event: "bot.restarted"; ok: boolean })
   /** omher accounts changed (added, removed, made active); the Accounts views re-read accounts.list. */
   | (EventBase & { event: "accounts.update" })
+  | (EventBase & { event: "automations.update" })
+  | (EventBase & { event: "apps.update" })
   | (EventBase & { event: "folder.closed"; reason?: string })
   | (EventBase & {
       event: "routine.ran";
@@ -1229,6 +1298,10 @@ export type BridgeEvent =
       name: string;
       status: string;
       ts: number;
+      thread?: string | null;
+      summary?: string;
+      /** Full run error; `summary` is intentionally capped for the Needs strip. */
+      error?: string;
       /** A bot-chat automation's run that handed its result to this Bot Chat: the answer arrives as a `message`
        *  with `watch`, so the run itself draws no line. A silent run sends no `routine.ran` at all. */
       delivered?: string;

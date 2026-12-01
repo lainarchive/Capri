@@ -9,7 +9,7 @@ import { threadKey, THREADS_SHOWN, type ThreadRow } from "./types";
 
 let current: AppState = initialState();
 vi.mock("../state/store", async (orig) => ({ ...(await orig<typeof import("../state/store")>()), useStore: () => current }));
-const { hiddenThreadUnread, ThreadTree } = await import("./ThreadTree");
+const { hiddenThreadUnread, shownThreads, ThreadTree } = await import("./ThreadTree");
 
 const T0 = 1_800_000_000_000;
 const ev = (s: AppState, e: BridgeEvent) => reduce(s, { type: "event", ev: e, now: T0 } as Action);
@@ -77,5 +77,17 @@ describe("threads out of view count on the bot row", () => {
   it("a thread in view does not count twice on the bot row", () => {
     const s = finish(listed(THREADS_SHOWN + 2), "th-1", "a1");
     expect(hiddenThreadUnread(s, "kami", false)).toBe(0);
+  });
+});
+
+describe("delegated child threads", () => {
+  it("nests children directly after their parent in the sidebar", () => {
+    const parent = row("parent");
+    const child = { ...row("child"), parent_thread_id: "parent" };
+    const other = row("other");
+    expect(shownThreads([child, other, parent], null, true).map((item) => item.thread)).toEqual(["other", "parent", "child"]);
+    const state = reduce(initialState(), { type: "threads", bot: "kami", threads: [child, other, parent] } as Action);
+    expect(rowHtml(tree(state, true), "child")).toContain('class="th-row th-child');
+    expect(rowHtml(tree(state, true), "child")).toContain('aria-level="3"');
   });
 });

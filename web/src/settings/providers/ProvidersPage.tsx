@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { t } from "../../i18n";
 import { capriApi } from "../../lib/capriApi";
+import { getStore } from "../../state/store";
 
 type Provider = {
   id: string;
@@ -14,6 +15,11 @@ type Provider = {
 
 type Draft = { kind: "openai" | "anthropic"; name: string; enabled: boolean; base_url: string; api_key: string; models: string };
 const blank: Draft = { kind: "openai", name: "", enabled: true, base_url: "", api_key: "", models: "" };
+
+export async function refreshBotsAfterProviderMutation(change: () => Promise<unknown>): Promise<void> {
+  await change();
+  await getStore().actions.reloadBots();
+}
 
 export function ProvidersPage() {
   const [providers, setProviders] = useState<Provider[]>([]);
@@ -36,8 +42,11 @@ export function ProvidersPage() {
         models: draft.models.split(",").map((model) => model.trim()).filter(Boolean),
         ...(draft.api_key.trim() ? { api_key: draft.api_key } : {}),
       };
-      if (editing) await capriApi("PATCH", `/api/providers/${encodeURIComponent(editing)}`, body);
-      else await capriApi("POST", "/api/providers", body);
+      await refreshBotsAfterProviderMutation(() =>
+        editing
+          ? capriApi("PATCH", `/api/providers/${encodeURIComponent(editing)}`, body)
+          : capriApi("POST", "/api/providers", body),
+      );
       setDraft(blank);
       setEditing(null);
       await load();
@@ -79,7 +88,9 @@ export function ProvidersPage() {
   const toggle = async (provider: Provider) => {
     setError("");
     try {
-      await capriApi("PATCH", `/api/providers/${encodeURIComponent(provider.id)}`, { enabled: !provider.enabled });
+      await refreshBotsAfterProviderMutation(() =>
+        capriApi("PATCH", `/api/providers/${encodeURIComponent(provider.id)}`, { enabled: !provider.enabled }),
+      );
       await load();
     } catch (reason) {
       setError(String(reason));

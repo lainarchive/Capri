@@ -53,8 +53,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, Runtime, WebviewWindowBuilder, WindowEvent};
 use tauri::webview::NewWindowResponse;
+use tauri::{AppHandle, Manager, Runtime, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
@@ -118,7 +118,11 @@ pub fn read(home: &Path) -> Option<Saved> {
         return None;
     }
     let mut text = String::new();
-    std::fs::File::open(&path).ok()?.take(MAX_FILE + 1).read_to_string(&mut text).ok()?;
+    std::fs::File::open(&path)
+        .ok()?
+        .take(MAX_FILE + 1)
+        .read_to_string(&mut text)
+        .ok()?;
     if text.len() as u64 > MAX_FILE {
         return None;
     }
@@ -126,7 +130,9 @@ pub fn read(home: &Path) -> Option<Saved> {
 }
 
 pub fn parse(text: &str) -> Option<Saved> {
-    serde_json::from_str::<Saved>(text).ok().filter(Saved::valid)
+    serde_json::from_str::<Saved>(text)
+        .ok()
+        .filter(Saved::valid)
 }
 
 /// Write the frame (checked again) through a new temp file in the same folder, owner-only on Unix.
@@ -149,7 +155,9 @@ pub fn write(home: &Path, saved: &Saved) -> Result<(), String> {
         use std::os::unix::fs::OpenOptionsExt;
         open.mode(0o600);
     }
-    let written = open.open(&tmp).and_then(|mut f| f.write_all(body.as_bytes()).and_then(|_| f.sync_all()));
+    let written = open
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(body.as_bytes()).and_then(|_| f.sync_all()));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("could not write {}: {e}", tmp.display()));
@@ -172,7 +180,11 @@ pub enum Units {
 }
 
 impl Units {
-    pub const HERE: Units = if cfg!(windows) { Units::Physical } else { Units::Logical };
+    pub const HERE: Units = if cfg!(windows) {
+        Units::Physical
+    } else {
+        Units::Logical
+    };
 
     /// Desktop units per logical pixel at `scale`.
     fn per_logical(self, scale: f64) -> f64 {
@@ -208,13 +220,26 @@ pub struct Screen {
 impl Screen {
     /// A display from what Tauri reports, all in physical pixels: its rectangle, its work area and its scale.
     pub fn from_physical(units: Units, rect: Rect, work: Rect, scale: f64) -> Screen {
-        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
         let k = match units {
             Units::Logical => scale,
             Units::Physical => 1.0,
         };
-        let to = |r: Rect| Rect { x: r.x / k, y: r.y / k, w: r.w / k, h: r.h / k };
-        Screen { rect: to(rect), work: to(work), scale }
+        let to = |r: Rect| Rect {
+            x: r.x / k,
+            y: r.y / k,
+            w: r.w / k,
+            h: r.h / k,
+        };
+        Screen {
+            rect: to(rect),
+            work: to(work),
+            scale,
+        }
     }
 }
 
@@ -224,7 +249,12 @@ pub enum Place {
     At { x: f64, y: f64 },
     /// Windows: made hidden at the logical position `(x, y)`, which only the saved display claims, then moved to the
     /// saved corner `(to_x, to_y)` in physical pixels on that same display, then shown.
-    Moved { x: f64, y: f64, to_x: f64, to_y: f64 },
+    Moved {
+        x: f64,
+        y: f64,
+        to_x: f64,
+        to_y: f64,
+    },
     /// Centred on the main display.
     Center,
     /// Wherever the system puts a new window (Wayland: the compositor decides).
@@ -270,13 +300,20 @@ pub fn claimed_by(screens: &[Screen], x: f64, y: f64) -> Option<usize> {
 fn only_claimed_by(screens: &[Screen], i: usize, natural: (f64, f64)) -> Option<(f64, f64)> {
     let m = screens[i];
     let k = m.scale;
-    let l = Rect { x: m.rect.x / k, y: m.rect.y / k, w: m.rect.w / k, h: m.rect.h / k };
+    let l = Rect {
+        x: m.rect.x / k,
+        y: m.rect.y / k,
+        w: m.rect.w / k,
+        h: m.rect.h / k,
+    };
     let inset = 4.0;
     let xs = [natural.0, l.x + inset, l.x + l.w - inset, l.x + l.w / 2.0];
     let ys = [natural.1, l.y + inset, l.y + l.h - inset, l.y + l.h / 2.0];
     xs.iter()
         .flat_map(|x| ys.iter().map(move |y| (*x, *y)))
-        .find(|&(x, y)| claims(&m, x, y, false) && !screens[..i].iter().any(|e| claims(e, x, y, true)))
+        .find(|&(x, y)| {
+            claims(&m, x, y, false) && !screens[..i].iter().any(|e| claims(e, x, y, true))
+        })
 }
 
 /// How to make the window from a saved frame (`None`: no frame, make the window the config describes).
@@ -303,16 +340,44 @@ pub fn plan(
             // The size stays as saved, even past this display's work area (a window across two displays).
             // A corner on no display (pushed past the left or top edge) moves onto the centre's display, so the
             // title bar can be reached; the centre then still lies on it.
-            let (x, y) = if screens.iter().any(|m| m.rect.contains(x, y)) { (x, y) } else { (x.max(on.rect.x), y.max(on.rect.y)) };
+            let (x, y) = if screens.iter().any(|m| m.rect.contains(x, y)) {
+                (x, y)
+            } else {
+                (x.max(on.rect.x), y.max(on.rect.y))
+            };
             // Windows: the builder's logical position becomes physical at the scale of the display that claims it first
-            let i = screens.iter().position(|m| m.rect.contains(x, y)).or_else(|| screens.iter().position(|m| m == on)).unwrap_or(0);
+            let i = screens
+                .iter()
+                .position(|m| m.rect.contains(x, y))
+                .or_else(|| screens.iter().position(|m| m == on))
+                .unwrap_or(0);
             let k = units.per_logical(screens[i].scale);
             let natural = (x / k, y / k);
             if units == Units::Logical || claimed_by(screens, natural.0, natural.1) == Some(i) {
-                return Some(Plan { width: w, height: h, place: Place::At { x: natural.0, y: natural.1 }, maximized, fullscreen });
+                return Some(Plan {
+                    width: w,
+                    height: h,
+                    place: Place::At {
+                        x: natural.0,
+                        y: natural.1,
+                    },
+                    maximized,
+                    fullscreen,
+                });
             }
             if let Some((bx, by)) = only_claimed_by(screens, i, natural) {
-                return Some(Plan { width: w, height: h, place: Place::Moved { x: bx, y: by, to_x: x, to_y: y }, maximized, fullscreen });
+                return Some(Plan {
+                    width: w,
+                    height: h,
+                    place: Place::Moved {
+                        x: bx,
+                        y: by,
+                        to_x: x,
+                        to_y: y,
+                    },
+                    maximized,
+                    fullscreen,
+                });
             }
         }
     }
@@ -320,20 +385,37 @@ pub fn plan(
     let (w, h) = match primary.and_then(|i| screens.get(i)).or(screens.first()) {
         Some(m) => {
             let k = units.per_logical(m.scale);
-            (w.min(m.work.w / k).max(min.0), h.min(m.work.h / k).max(min.1))
+            (
+                w.min(m.work.w / k).max(min.0),
+                h.min(m.work.h / k).max(min.1),
+            )
         }
         // nothing to fit it to: a saved size up to the largest valid one is held to the config's
         None => (w.min(size.0).max(min.0), h.min(size.1).max(min.1)),
     };
-    let place = if positions { Place::Center } else { Place::System };
-    Some(Plan { width: w, height: h, place, maximized, fullscreen })
+    let place = if positions {
+        Place::Center
+    } else {
+        Place::System
+    };
+    Some(Plan {
+        width: w,
+        height: h,
+        place,
+        maximized,
+        fullscreen,
+    })
 }
 
 /// Whether this Linux session's windows are Wayland ones (GTK picks the first backend `GDK_BACKEND` names, else
 /// Wayland when `WAYLAND_DISPLAY` is set).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn wayland(display: Option<&str>, backend: Option<&str>) -> bool {
-    match backend.and_then(|b| b.split(',').next()).map(str::trim).unwrap_or("") {
+    match backend
+        .and_then(|b| b.split(',').next())
+        .map(str::trim)
+        .unwrap_or("")
+    {
         "wayland" => true,
         "x11" => false,
         _ => display.is_some_and(|d| !d.is_empty()),
@@ -344,7 +426,10 @@ pub fn wayland(display: Option<&str>, backend: Option<&str>) -> bool {
 pub fn positions_work() -> bool {
     #[cfg(target_os = "linux")]
     {
-        !wayland(std::env::var("WAYLAND_DISPLAY").ok().as_deref(), std::env::var("GDK_BACKEND").ok().as_deref())
+        !wayland(
+            std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+            std::env::var("GDK_BACKEND").ok().as_deref(),
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -376,7 +461,11 @@ pub fn merge(prev: Option<&Saved>, seen: &Seen) -> Option<Saved> {
         return None;
     }
     let next = if seen.maximized || seen.fullscreen {
-        Saved { maximized: seen.maximized, fullscreen: seen.fullscreen, ..*prev? }
+        Saved {
+            maximized: seen.maximized,
+            fullscreen: seen.fullscreen,
+            ..*prev?
+        }
     } else {
         let r = |v: f64| (v * 100.0).round() / 100.0;
         Saved {
@@ -455,7 +544,9 @@ impl WindowState {
     /// Lay what was seen over the saved frame and write it when it changed.
     fn record(&self, seen: &Seen) {
         let Ok(mut g) = self.inner.lock() else { return };
-        let Some(next) = merge(g.saved.as_ref(), seen) else { return };
+        let Some(next) = merge(g.saved.as_ref(), seen) else {
+            return;
+        };
         if let Some(home) = &self.home {
             if let Err(e) = write(home, &next) {
                 eprintln!("Capri: window frame not saved: {e}");
@@ -467,10 +558,17 @@ impl WindowState {
 }
 
 fn seen<R: Runtime>(w: &tauri::WebviewWindow<R>, positions: bool) -> Option<Seen> {
-    let scale = w.scale_factor().ok().filter(|s| s.is_finite() && *s > 0.0)?;
+    let scale = w
+        .scale_factor()
+        .ok()
+        .filter(|s| s.is_finite() && *s > 0.0)?;
     let size = w.inner_size().ok()?;
     // the frame's corner, the one the window is made at (module comment)
-    let pos = if positions { w.outer_position().ok() } else { None };
+    let pos = if positions {
+        w.outer_position().ok()
+    } else {
+        None
+    };
     let k = match Units::HERE {
         Units::Logical => scale,
         Units::Physical => 1.0,
@@ -489,7 +587,14 @@ fn seen<R: Runtime>(w: &tauri::WebviewWindow<R>, positions: bool) -> Option<Seen
 
 /// Make the main window from the config, at the saved frame when there is a usable one, and start saving it.
 pub fn make_main<R: Runtime>(app: &AppHandle<R>, home: Option<PathBuf>) -> tauri::Result<()> {
-    let conf = app.config().app.windows.iter().find(|w| w.label == "main").cloned().unwrap_or_default();
+    let conf = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .cloned()
+        .unwrap_or_default();
     let origin = if cfg!(debug_assertions) {
         app.config()
             .build
@@ -510,7 +615,12 @@ pub fn make_main<R: Runtime>(app: &AppHandle<R>, home: Option<PathBuf>) -> tauri
             let (p, s, wa) = (m.position(), m.size(), m.work_area());
             Screen::from_physical(
                 Units::HERE,
-                Rect { x: p.x as f64, y: p.y as f64, w: s.width as f64, h: s.height as f64 },
+                Rect {
+                    x: p.x as f64,
+                    y: p.y as f64,
+                    w: s.width as f64,
+                    h: s.height as f64,
+                },
                 Rect {
                     x: wa.position.x as f64,
                     y: wa.position.y as f64,
@@ -521,46 +631,68 @@ pub fn make_main<R: Runtime>(app: &AppHandle<R>, home: Option<PathBuf>) -> tauri
             )
         })
         .collect();
-    let primary = primary.and_then(|p| monitors.iter().position(|m| m.position() == p.position() && m.size() == p.size()));
-    let min = (conf.min_width.unwrap_or(0.0), conf.min_height.unwrap_or(0.0));
+    let primary = primary.and_then(|p| {
+        monitors
+            .iter()
+            .position(|m| m.position() == p.position() && m.size() == p.size())
+    });
+    let min = (
+        conf.min_width.unwrap_or(0.0),
+        conf.min_height.unwrap_or(0.0),
+    );
     // the page learns how the last run ended before its first script (run_mark.rs)
     let make_builder = || {
-        WebviewWindowBuilder::from_config(app, &conf)
-            .map(|builder| {
-                let navigation_origin = origin.clone();
-                let navigation_opener = (*app).clone();
-                let window_origin = origin.clone();
-                let window_opener = (*app).clone();
-                builder
-                    .initialization_script(crate::run_mark::page_script())
-                    .on_navigation(move |url| {
-                        if allows_navigation(url, &navigation_origin) {
-                            true
-                        } else {
-                            open_external(&navigation_opener, url);
-                            false
-                        }
-                    })
-                    .on_new_window(move |url, _| {
-                        if allows_navigation(&url, &window_origin) {
-                            NewWindowResponse::Allow
-                        } else {
-                            open_external(&window_opener, &url);
-                            NewWindowResponse::Deny
-                        }
-                    })
-            })
+        WebviewWindowBuilder::from_config(app, &conf).map(|builder| {
+            let navigation_origin = origin.clone();
+            let navigation_opener = (*app).clone();
+            let window_origin = origin.clone();
+            let window_opener = (*app).clone();
+            builder
+                .initialization_script(crate::run_mark::page_script())
+                .on_navigation(move |url| {
+                    if allows_navigation(url, &navigation_origin) {
+                        true
+                    } else {
+                        open_external(&navigation_opener, url);
+                        false
+                    }
+                })
+                .on_new_window(move |url, _| {
+                    if allows_navigation(&url, &window_origin) {
+                        NewWindowResponse::Allow
+                    } else {
+                        open_external(&window_opener, &url);
+                        NewWindowResponse::Deny
+                    }
+                })
+        })
     };
     let mut b = make_builder()?;
-    let plan = plan(saved.as_ref(), &screens, primary, Units::HERE, min, (conf.width, conf.height), positions, RESTORE_FULLSCREEN);
+    let plan = plan(
+        saved.as_ref(),
+        &screens,
+        primary,
+        Units::HERE,
+        min,
+        (conf.width, conf.height),
+        positions,
+        RESTORE_FULLSCREEN,
+    );
     let moved = plan.and_then(|p| match p.place {
-        Place::Moved { to_x, to_y, .. } => Some(tauri::PhysicalPosition::new(to_x.round() as i32, to_y.round() as i32)),
+        Place::Moved { to_x, to_y, .. } => Some(tauri::PhysicalPosition::new(
+            to_x.round() as i32,
+            to_y.round() as i32,
+        )),
         _ => None,
     });
     // macOS, and a window moved after it was made: the maximise waits until it is in place (below)
-    let max_after = plan.is_some_and(|p| p.maximized) && (cfg!(target_os = "macos") || moved.is_some());
+    let max_after =
+        plan.is_some_and(|p| p.maximized) && (cfg!(target_os = "macos") || moved.is_some());
     if let Some(p) = plan {
-        b = b.inner_size(p.width, p.height).maximized(p.maximized && !max_after).fullscreen(p.fullscreen);
+        b = b
+            .inner_size(p.width, p.height)
+            .maximized(p.maximized && !max_after)
+            .fullscreen(p.fullscreen);
         b = match p.place {
             Place::At { x, y } => b.position(x, y),
             // made hidden on the saved display, shown once it stands at the saved corner
@@ -575,7 +707,9 @@ pub fn make_main<R: Runtime>(app: &AppHandle<R>, home: Option<PathBuf>) -> tauri
     let window = match b.build() {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("Capri: the window could not be made at its saved frame ({e}); making the default window");
+            eprintln!(
+                "Capri: the window could not be made at its saved frame ({e}); making the default window"
+            );
             make_builder()?.build()?
         }
     };
@@ -600,30 +734,37 @@ pub fn make_main<R: Runtime>(app: &AppHandle<R>, home: Option<PathBuf>) -> tauri
     let state = Arc::new(WindowState {
         home,
         positions,
-        inner: Mutex::new(Inner { saved, debounce: Debounce::default() }),
+        inner: Mutex::new(Inner {
+            saved,
+            debounce: Debounce::default(),
+        }),
         wake: Condvar::new(),
     });
     app.manage(Arc::clone(&state));
     let handle = app.clone();
-    std::thread::spawn(move || loop {
-        let Ok(mut g) = state.inner.lock() else { return };
+    std::thread::spawn(move || {
         loop {
-            g = match g.debounce.wait(Instant::now()) {
-                Wait::Due => break,
-                Wait::Idle => match state.wake.wait(g) {
-                    Ok(g) => g,
-                    Err(_) => return,
-                },
-                Wait::For(d) => match state.wake.wait_timeout(g, d) {
-                    Ok((g, _)) => g,
-                    Err(_) => return,
-                },
+            let Ok(mut g) = state.inner.lock() else {
+                return;
             };
+            loop {
+                g = match g.debounce.wait(Instant::now()) {
+                    Wait::Due => break,
+                    Wait::Idle => match state.wake.wait(g) {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    },
+                    Wait::For(d) => match state.wake.wait_timeout(g, d) {
+                        Ok((g, _)) => g,
+                        Err(_) => return,
+                    },
+                };
+            }
+            g.debounce.cancel();
+            drop(g);
+            // the window is read with the lock let go: Tauri answers its getters on the main thread
+            flush(&handle);
         }
-        g.debounce.cancel();
-        drop(g);
-        // the window is read with the lock let go: Tauri answers its getters on the main thread
-        flush(&handle);
     });
     // once the window has settled, its frame as made is saved (a centred fallback, for one)
     app.state::<Arc<WindowState>>().bump();
@@ -632,9 +773,13 @@ pub fn make_main<R: Runtime>(app: &AppHandle<R>, home: Option<PathBuf>) -> tauri
 
 /// Save the main window's frame now (the window closes or hides, omher quits), dropping a pending save.
 pub fn flush<R: Runtime>(app: &AppHandle<R>) {
-    let Some(state) = app.try_state::<Arc<WindowState>>() else { return };
+    let Some(state) = app.try_state::<Arc<WindowState>>() else {
+        return;
+    };
     state.cancel();
-    let Some(w) = app.get_webview_window("main") else { return };
+    let Some(w) = app.get_webview_window("main") else {
+        return;
+    };
     if let Some(seen) = seen(&w, state.positions) {
         state.record(&seen);
     }
@@ -649,6 +794,9 @@ fn app_origin() -> String {
 }
 
 fn allows_navigation(url: &Url, own: &str) -> bool {
+    if url.as_str() == "about:srcdoc" {
+        return true;
+    }
     let Ok(own) = Url::parse(own) else {
         return false;
     };
@@ -668,9 +816,13 @@ pub fn window_event<R: Runtime>(window: &tauri::Window<R>, event: &WindowEvent) 
     if window.label() != "main" {
         return;
     }
-    let Some(state) = window.app_handle().try_state::<Arc<WindowState>>() else { return };
+    let Some(state) = window.app_handle().try_state::<Arc<WindowState>>() else {
+        return;
+    };
     match event {
-        WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => state.bump(),
+        WindowEvent::Moved(_)
+        | WindowEvent::Resized(_)
+        | WindowEvent::ScaleFactorChanged { .. } => state.bump(),
         WindowEvent::CloseRequested { .. } => flush(window.app_handle()),
         _ => {}
     }
@@ -685,8 +837,12 @@ mod tests {
     const SIZE: (f64, f64) = (1280.0, 820.0);
 
     #[test]
-    fn navigation_allows_only_the_app_origin() {
+    fn navigation_allows_the_app_origin_and_sandboxed_srcdoc() {
         let own = Url::parse("http://localhost:5207").expect("dev URL");
+        assert!(allows_navigation(
+            &Url::parse("about:srcdoc").expect("sandboxed panel"),
+            own.as_str()
+        ));
         assert!(allows_navigation(
             &Url::parse("http://localhost:5207/settings").expect("same origin"),
             own.as_str()
@@ -699,10 +855,23 @@ mod tests {
             &Url::parse("https://example.com").expect("external origin"),
             own.as_str()
         ));
+        assert!(!allows_navigation(
+            &Url::parse("about:blank").expect("blank page"),
+            own.as_str()
+        ));
     }
 
     fn saved(x: f64, y: f64, w: f64, h: f64, scale: f64) -> Saved {
-        Saved { v: 1, x: Some(x), y: Some(y), width: w, height: h, scale, maximized: false, fullscreen: false }
+        Saved {
+            v: 1,
+            x: Some(x),
+            y: Some(y),
+            width: w,
+            height: h,
+            scale,
+            maximized: false,
+            fullscreen: false,
+        }
     }
 
     fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
@@ -711,24 +880,60 @@ mod tests {
 
     /// A display given as Tauri reports it (physical pixels), with a 25-pixel menu bar off its work area.
     fn screen(units: Units, x: f64, y: f64, w: f64, h: f64, scale: f64) -> Screen {
-        Screen::from_physical(units, rect(x, y, w, h), rect(x, y + 25.0 * scale, w, h - 25.0 * scale), scale)
+        Screen::from_physical(
+            units,
+            rect(x, y, w, h),
+            rect(x, y + 25.0 * scale, w, h - 25.0 * scale),
+            scale,
+        )
     }
 
     /// A 1512x982 point Retina built-in at the origin and a 2560x1440 external display to its right, as tao reports
     /// them on macOS: each display's point rectangle times its own scale (the external one starts at 1512 x 1).
     fn mac_desk() -> Vec<Screen> {
-        vec![screen(Units::Logical, 0.0, 0.0, 3024.0, 1964.0, 2.0), screen(Units::Logical, 1512.0, 0.0, 2560.0, 1440.0, 1.0)]
+        vec![
+            screen(Units::Logical, 0.0, 0.0, 3024.0, 1964.0, 2.0),
+            screen(Units::Logical, 1512.0, 0.0, 2560.0, 1440.0, 1.0),
+        ]
     }
 
     fn plan_mac(s: &Saved, screens: &[Screen]) -> Option<Plan> {
-        plan(Some(s), screens, Some(0), Units::Logical, MIN, SIZE, true, true)
+        plan(
+            Some(s),
+            screens,
+            Some(0),
+            Units::Logical,
+            MIN,
+            SIZE,
+            true,
+            true,
+        )
     }
 
     #[test]
     fn no_file_means_the_default_window() {
-        assert_eq!(plan(None, &mac_desk(), Some(0), Units::Logical, MIN, SIZE, true, true), None);
-        let bad = Saved { width: -5.0, ..saved(0.0, 0.0, 1000.0, 700.0, 1.0) };
-        assert_eq!(plan_mac(&bad, &mac_desk()), None, "an invalid frame is no frame");
+        assert_eq!(
+            plan(
+                None,
+                &mac_desk(),
+                Some(0),
+                Units::Logical,
+                MIN,
+                SIZE,
+                true,
+                true
+            ),
+            None
+        );
+        let bad = Saved {
+            width: -5.0,
+            ..saved(0.0, 0.0, 1000.0, 700.0, 1.0)
+        };
+        assert_eq!(
+            plan_mac(&bad, &mac_desk()),
+            None,
+            "an invalid frame is no frame"
+        );
     }
 
     #[test]
@@ -738,11 +943,20 @@ mod tests {
         assert_eq!(desk[0].rect, rect(0.0, 0.0, 1512.0, 982.0));
         assert_eq!(desk[1].rect, rect(1512.0, 0.0, 2560.0, 1440.0));
         let p = plan_mac(&saved(1600.0, 100.0, 1400.0, 900.0, 1.0), &desk).unwrap();
-        assert_eq!(p.place, Place::At { x: 1600.0, y: 100.0 });
+        assert_eq!(
+            p.place,
+            Place::At {
+                x: 1600.0,
+                y: 100.0
+            }
+        );
         assert_eq!((p.width, p.height), (1400.0, 900.0));
         // larger than the external display's work area, across both: still kept as saved
         let p = plan_mac(&saved(100.0, 0.0, 3840.0, 1000.0, 2.0), &desk).unwrap();
-        assert_eq!((p.width, p.height, p.place), (3840.0, 1000.0, Place::At { x: 100.0, y: 0.0 }));
+        assert_eq!(
+            (p.width, p.height, p.place),
+            (3840.0, 1000.0, Place::At { x: 100.0, y: 0.0 })
+        );
     }
 
     #[test]
@@ -768,7 +982,10 @@ mod tests {
     #[test]
     fn a_frame_left_on_a_display_that_is_gone_is_centred_on_the_main_one() {
         let on_external = saved(2000.0, 200.0, 2400.0, 1200.0, 1.0);
-        assert!(matches!(plan_mac(&on_external, &mac_desk()).unwrap().place, Place::At { .. }));
+        assert!(matches!(
+            plan_mac(&on_external, &mac_desk()).unwrap().place,
+            Place::At { .. }
+        ));
         let only_builtin = vec![mac_desk()[0]];
         let p = plan_mac(&on_external, &only_builtin).unwrap();
         assert_eq!((p.place, p.width, p.height), (Place::Center, 1512.0, 957.0));
@@ -791,17 +1008,64 @@ mod tests {
         ];
         assert_eq!(desk[1].rect, rect(3840.0, 0.0, 1920.0, 1080.0));
         // saved on the 150 % display: the centre is 200 + 1000 * 1.5 / 2 = 950, the builder gets 200 / 1.5
-        let p = plan(Some(&saved(200.0, 300.0, 1000.0, 700.0, 1.5)), &desk, Some(0), Units::Physical, MIN, SIZE, true, true).unwrap();
+        let p = plan(
+            Some(&saved(200.0, 300.0, 1000.0, 700.0, 1.5)),
+            &desk,
+            Some(0),
+            Units::Physical,
+            MIN,
+            SIZE,
+            true,
+            true,
+        )
+        .unwrap();
         assert_eq!((p.width, p.height), (1000.0, 700.0));
-        let Place::At { x, y } = p.place else { panic!("{p:?}") };
-        assert!((x - 200.0 / 1.5).abs() < 1e-9 && (y - 200.0).abs() < 1e-9, "{x} {y}");
+        let Place::At { x, y } = p.place else {
+            panic!("{p:?}")
+        };
+        assert!(
+            (x - 200.0 / 1.5).abs() < 1e-9 && (y - 200.0).abs() < 1e-9,
+            "{x} {y}"
+        );
         // saved on the 100 % display at x=4000: its position goes as is, the logical size unchanged
-        let p = plan(Some(&saved(4000.0, 100.0, 1000.0, 700.0, 1.0)), &desk, Some(0), Units::Physical, MIN, SIZE, true, true).unwrap();
-        assert_eq!((p.place, p.width), (Place::At { x: 4000.0, y: 100.0 }, 1000.0));
+        let p = plan(
+            Some(&saved(4000.0, 100.0, 1000.0, 700.0, 1.0)),
+            &desk,
+            Some(0),
+            Units::Physical,
+            MIN,
+            SIZE,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            (p.place, p.width),
+            (
+                Place::At {
+                    x: 4000.0,
+                    y: 100.0
+                },
+                1000.0
+            )
+        );
         // the display's scale changed since (150 % -> 100 %): the logical size stays, nothing shrinks or grows
         let rescaled = vec![screen(Units::Physical, 0.0, 0.0, 3840.0, 2160.0, 1.0)];
-        let p = plan(Some(&saved(200.0, 300.0, 1000.0, 700.0, 1.5)), &rescaled, Some(0), Units::Physical, MIN, SIZE, true, true).unwrap();
-        assert_eq!((p.place, p.width, p.height), (Place::At { x: 200.0, y: 300.0 }, 1000.0, 700.0));
+        let p = plan(
+            Some(&saved(200.0, 300.0, 1000.0, 700.0, 1.5)),
+            &rescaled,
+            Some(0),
+            Units::Physical,
+            MIN,
+            SIZE,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            (p.place, p.width, p.height),
+            (Place::At { x: 200.0, y: 300.0 }, 1000.0, 700.0)
+        );
     }
 
     /// Where tao puts a window made with `plan`'s place on Windows: the display its search picks for the builder's
@@ -810,12 +1074,20 @@ mod tests {
         match p.place {
             Place::At { x, y } => {
                 let i = claimed_by(desk, x, y);
-                (i, i.map_or((f64::NAN, f64::NAN), |i| (x * desk[i].scale, y * desk[i].scale)))
+                (
+                    i,
+                    i.map_or((f64::NAN, f64::NAN), |i| {
+                        (x * desk[i].scale, y * desk[i].scale)
+                    }),
+                )
             }
             Place::Moved { x, y, to_x, to_y } => {
                 let i = claimed_by(desk, x, y);
                 // the move stays on the display it was made on: the saved corner lies on it
-                assert!(i.is_some_and(|i| desk[i].rect.contains(to_x, to_y)), "{p:?}");
+                assert!(
+                    i.is_some_and(|i| desk[i].rect.contains(to_x, to_y)),
+                    "{p:?}"
+                );
                 (i, (to_x, to_y))
             }
             _ => (None, (f64::NAN, f64::NAN)),
@@ -825,28 +1097,90 @@ mod tests {
     #[test]
     fn windows_with_mixed_scales_opens_on_the_display_it_was_saved_on() {
         // a 1920x1080 primary at 100 % and a 2880x1800 panel at 200 % to its right, in the order Windows lists them
-        let desk = vec![screen(Units::Physical, 0.0, 0.0, 1920.0, 1080.0, 1.0), screen(Units::Physical, 1920.0, 0.0, 2880.0, 1800.0, 2.0)];
+        let desk = vec![
+            screen(Units::Physical, 0.0, 0.0, 1920.0, 1080.0, 1.0),
+            screen(Units::Physical, 1920.0, 0.0, 2880.0, 1800.0, 2.0),
+        ];
         let s = saved(2100.0, 100.0, 1000.0, 700.0, 2.0);
-        let p = plan(Some(&s), &desk, Some(0), Units::Physical, MIN, SIZE, true, true).unwrap();
+        let p = plan(
+            Some(&s),
+            &desk,
+            Some(0),
+            Units::Physical,
+            MIN,
+            SIZE,
+            true,
+            true,
+        )
+        .unwrap();
         // the plain logical corner, (1050, 50), is claimed by the primary first: the window would open there
         assert_eq!(claimed_by(&desk, 1050.0, 50.0), Some(0));
         assert_eq!(lands(&desk, &p), (Some(1), (2100.0, 100.0)), "{p:?}");
         assert!(matches!(p.place, Place::Moved { .. }));
         assert_eq!((p.width, p.height), (1000.0, 700.0));
         // the same frame on the primary, and one on the panel no earlier display claims, need no move
-        let p = plan(Some(&saved(100.0, 100.0, 1000.0, 700.0, 1.0)), &desk, Some(0), Units::Physical, MIN, SIZE, true, true).unwrap();
-        assert_eq!((p.place, lands(&desk, &p)), (Place::At { x: 100.0, y: 100.0 }, (Some(0), (100.0, 100.0))));
-        let p = plan(Some(&saved(3880.0, 100.0, 900.0, 600.0, 2.0)), &desk, Some(0), Units::Physical, MIN, SIZE, true, true).unwrap();
-        assert_eq!((p.place, lands(&desk, &p)), (Place::At { x: 1940.0, y: 50.0 }, (Some(1), (3880.0, 100.0))));
+        let p = plan(
+            Some(&saved(100.0, 100.0, 1000.0, 700.0, 1.0)),
+            &desk,
+            Some(0),
+            Units::Physical,
+            MIN,
+            SIZE,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            (p.place, lands(&desk, &p)),
+            (Place::At { x: 100.0, y: 100.0 }, (Some(0), (100.0, 100.0)))
+        );
+        let p = plan(
+            Some(&saved(3880.0, 100.0, 900.0, 600.0, 2.0)),
+            &desk,
+            Some(0),
+            Units::Physical,
+            MIN,
+            SIZE,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            (p.place, lands(&desk, &p)),
+            (Place::At { x: 1940.0, y: 50.0 }, (Some(1), (3880.0, 100.0)))
+        );
         // the panel listed first: at its 200 % the primary's corner, logical (100, 100), is (200, 200), not on the
         // panel, so the primary claims it and no move is needed
         let flipped = vec![desk[1], desk[0]];
-        let p = plan(Some(&saved(100.0, 100.0, 1000.0, 700.0, 1.0)), &flipped, Some(1), Units::Physical, MIN, SIZE, true, true).unwrap();
+        let p = plan(
+            Some(&saved(100.0, 100.0, 1000.0, 700.0, 1.0)),
+            &flipped,
+            Some(1),
+            Units::Physical,
+            MIN,
+            SIZE,
+            true,
+            true,
+        )
+        .unwrap();
         assert_eq!(lands(&flipped, &p), (Some(1), (100.0, 100.0)));
         // a 100 % display to the left of a 150 % primary at the origin, listed after it: its logical corner (-1800, 0)
         // at 150 % lies left of the primary, so no move either
-        let left = vec![screen(Units::Physical, 0.0, 0.0, 2560.0, 1440.0, 1.5), screen(Units::Physical, -1920.0, 0.0, 1920.0, 1080.0, 1.0)];
-        let p = plan(Some(&saved(-1800.0, 100.0, 1000.0, 700.0, 1.0)), &left, Some(0), Units::Physical, MIN, SIZE, true, true).unwrap();
+        let left = vec![
+            screen(Units::Physical, 0.0, 0.0, 2560.0, 1440.0, 1.5),
+            screen(Units::Physical, -1920.0, 0.0, 1920.0, 1080.0, 1.0),
+        ];
+        let p = plan(
+            Some(&saved(-1800.0, 100.0, 1000.0, 700.0, 1.0)),
+            &left,
+            Some(0),
+            Units::Physical,
+            MIN,
+            SIZE,
+            true,
+            true,
+        )
+        .unwrap();
         assert_eq!(lands(&left, &p), (Some(1), (-1800.0, 100.0)));
     }
 
@@ -854,8 +1188,21 @@ mod tests {
     fn windows_centres_when_no_point_of_the_saved_display_is_its_own() {
         // a 400 % display that tao's search can never reach: its logical rectangle (1000, 0, 1000, 1000), read at the
         // 100 % display's scale, lies wholly inside that larger display listed before it
-        let desk = vec![screen(Units::Physical, 0.0, 0.0, 4000.0, 4000.0, 1.0), screen(Units::Physical, 4000.0, 0.0, 4000.0, 4000.0, 4.0)];
-        let p = plan(Some(&saved(4100.0, 100.0, 900.0, 600.0, 4.0)), &desk, Some(0), Units::Physical, MIN, SIZE, true, true).unwrap();
+        let desk = vec![
+            screen(Units::Physical, 0.0, 0.0, 4000.0, 4000.0, 1.0),
+            screen(Units::Physical, 4000.0, 0.0, 4000.0, 4000.0, 4.0),
+        ];
+        let p = plan(
+            Some(&saved(4100.0, 100.0, 900.0, 600.0, 4.0)),
+            &desk,
+            Some(0),
+            Units::Physical,
+            MIN,
+            SIZE,
+            true,
+            true,
+        )
+        .unwrap();
         assert_eq!(p.place, Place::Center);
     }
 
@@ -863,7 +1210,13 @@ mod tests {
     fn macos_and_x11_take_the_logical_corner_as_it_is() {
         // a logical desktop is one space: no search to model, never a move
         let p = plan_mac(&saved(1600.0, 100.0, 1400.0, 900.0, 1.0), &mac_desk()).unwrap();
-        assert_eq!(p.place, Place::At { x: 1600.0, y: 100.0 });
+        assert_eq!(
+            p.place,
+            Place::At {
+                x: 1600.0,
+                y: 100.0
+            }
+        );
     }
 
     #[test]
@@ -885,20 +1238,57 @@ mod tests {
 
     #[test]
     fn flags_come_back_and_full_screen_only_where_it_is_restored() {
-        let s = Saved { maximized: true, fullscreen: true, ..saved(100.0, 100.0, 1200.0, 800.0, 2.0) };
+        let s = Saved {
+            maximized: true,
+            fullscreen: true,
+            ..saved(100.0, 100.0, 1200.0, 800.0, 2.0)
+        };
         let p = plan_mac(&s, &mac_desk()).unwrap();
         assert!(p.maximized && p.fullscreen);
-        let p = plan(Some(&s), &mac_desk(), Some(0), Units::Logical, MIN, SIZE, true, false).unwrap();
+        let p = plan(
+            Some(&s),
+            &mac_desk(),
+            Some(0),
+            Units::Logical,
+            MIN,
+            SIZE,
+            true,
+            false,
+        )
+        .unwrap();
         assert!(p.maximized && !p.fullscreen);
     }
 
     #[test]
     fn wayland_keeps_the_size_and_lets_the_compositor_place_the_window() {
-        let s = Saved { x: None, y: None, ..saved(0.0, 0.0, 2400.0, 800.0, 1.0) };
-        let p = plan(Some(&s), &mac_desk(), Some(0), Units::Logical, MIN, SIZE, false, true).unwrap();
+        let s = Saved {
+            x: None,
+            y: None,
+            ..saved(0.0, 0.0, 2400.0, 800.0, 1.0)
+        };
+        let p = plan(
+            Some(&s),
+            &mac_desk(),
+            Some(0),
+            Units::Logical,
+            MIN,
+            SIZE,
+            false,
+            true,
+        )
+        .unwrap();
         assert_eq!((p.place, p.width, p.height), (Place::System, 1512.0, 800.0));
         // a position saved under X11 is not used under Wayland
-        let p = plan(Some(&saved(100.0, 100.0, 1200.0, 800.0, 1.0)), &mac_desk(), Some(0), Units::Logical, MIN, SIZE, false, true);
+        let p = plan(
+            Some(&saved(100.0, 100.0, 1200.0, 800.0, 1.0)),
+            &mac_desk(),
+            Some(0),
+            Units::Logical,
+            MIN,
+            SIZE,
+            false,
+            true,
+        );
         assert_eq!(p.unwrap().place, Place::System);
         assert!(wayland(Some("wayland-0"), None));
         assert!(wayland(Some("wayland-0"), Some("wayland,x11")));
@@ -911,9 +1301,20 @@ mod tests {
     #[test]
     fn the_file_parses_only_when_every_field_holds() {
         let good = r#"{"v":1,"x":10.5,"y":-20,"width":1280,"height":820,"scale":2,"maximized":false,"fullscreen":false}"#;
-        assert_eq!(parse(good), Some(Saved { x: Some(10.5), y: Some(-20.0), ..saved(0.0, 0.0, 1280.0, 820.0, 2.0) }));
-        let no_spot = r#"{"v":1,"width":1280,"height":820,"scale":1,"maximized":true,"fullscreen":false}"#;
-        assert_eq!(parse(no_spot).map(|s| (s.x, s.maximized)), Some((None, true)));
+        assert_eq!(
+            parse(good),
+            Some(Saved {
+                x: Some(10.5),
+                y: Some(-20.0),
+                ..saved(0.0, 0.0, 1280.0, 820.0, 2.0)
+            })
+        );
+        let no_spot =
+            r#"{"v":1,"width":1280,"height":820,"scale":1,"maximized":true,"fullscreen":false}"#;
+        assert_eq!(
+            parse(no_spot).map(|s| (s.x, s.maximized)),
+            Some((None, true))
+        );
         for bad in [
             "",
             "null",
@@ -956,16 +1357,33 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(path(&home)).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(path(&home)).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
         assert!(!home.join(".omher/window.json.tmp").exists());
-        assert!(write(&home, &Saved { width: f64::NAN, ..s }).is_err(), "an invalid frame is never written");
+        assert!(
+            write(
+                &home,
+                &Saved {
+                    width: f64::NAN,
+                    ..s
+                }
+            )
+            .is_err(),
+            "an invalid frame is never written"
+        );
         assert_eq!(read(&home), Some(s));
         // a 10 MB file is not read
         std::fs::write(path(&home), vec![b' '; 10 * 1024 * 1024]).unwrap();
         assert_eq!(read(&home), None);
         // a valid frame padded past the cap is not read either
-        let padded = format!("{}{}", serde_json::to_string(&s).unwrap(), " ".repeat(MAX_FILE as usize));
+        let padded = format!(
+            "{}{}",
+            serde_json::to_string(&s).unwrap(),
+            " ".repeat(MAX_FILE as usize)
+        );
         std::fs::write(path(&home), padded).unwrap();
         assert_eq!(read(&home), None);
         // a folder in its place
@@ -980,7 +1398,11 @@ mod tests {
     fn a_symlinked_file_is_not_read() {
         let home = tmp_home("link");
         let real = home.join("real.json");
-        std::fs::write(&real, serde_json::to_string(&saved(1.0, 2.0, 1000.0, 700.0, 1.0)).unwrap()).unwrap();
+        std::fs::write(
+            &real,
+            serde_json::to_string(&saved(1.0, 2.0, 1000.0, 700.0, 1.0)).unwrap(),
+        )
+        .unwrap();
         std::fs::create_dir_all(home.join(".omher")).unwrap();
         std::os::unix::fs::symlink(&real, path(&home)).unwrap();
         assert_eq!(read(&home), None);
@@ -988,29 +1410,96 @@ mod tests {
     }
 
     fn seen(x: f64, y: f64, w: f64, h: f64) -> Seen {
-        Seen { x: Some(x), y: Some(y), width: w, height: h, scale: 2.0, minimized: false, maximized: false, fullscreen: false }
+        Seen {
+            x: Some(x),
+            y: Some(y),
+            width: w,
+            height: h,
+            scale: 2.0,
+            minimized: false,
+            maximized: false,
+            fullscreen: false,
+        }
     }
 
     #[test]
     fn what_is_saved_after_seeing_the_window() {
         let prev = saved(10.0, 20.0, 1200.0, 800.0, 2.0);
         // an ordinary frame replaces the saved one, rounded to hundredths
-        assert_eq!(merge(Some(&prev), &seen(30.004, 40.0, 1300.0, 850.0)), Some(saved(30.0, 40.0, 1300.0, 850.0, 2.0)));
+        assert_eq!(
+            merge(Some(&prev), &seen(30.004, 40.0, 1300.0, 850.0)),
+            Some(saved(30.0, 40.0, 1300.0, 850.0, 2.0))
+        );
         // unchanged: nothing to write
         assert_eq!(merge(Some(&prev), &seen(10.0, 20.0, 1200.0, 800.0)), None);
         // minimised: nothing, whatever its frame
-        assert_eq!(merge(Some(&prev), &Seen { minimized: true, ..seen(-32000.0, -32000.0, 160.0, 28.0) }), None);
+        assert_eq!(
+            merge(
+                Some(&prev),
+                &Seen {
+                    minimized: true,
+                    ..seen(-32000.0, -32000.0, 160.0, 28.0)
+                }
+            ),
+            None
+        );
         // maximised: the ordinary frame stays, the flag is saved
-        let max = merge(Some(&prev), &Seen { maximized: true, ..seen(0.0, 0.0, 1512.0, 957.0) }).unwrap();
-        assert_eq!(max, Saved { maximized: true, ..prev });
-        let full = merge(Some(&max), &Seen { fullscreen: true, ..seen(0.0, 0.0, 1512.0, 982.0) }).unwrap();
-        assert_eq!(full, Saved { fullscreen: true, ..prev });
+        let max = merge(
+            Some(&prev),
+            &Seen {
+                maximized: true,
+                ..seen(0.0, 0.0, 1512.0, 957.0)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            max,
+            Saved {
+                maximized: true,
+                ..prev
+            }
+        );
+        let full = merge(
+            Some(&max),
+            &Seen {
+                fullscreen: true,
+                ..seen(0.0, 0.0, 1512.0, 982.0)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            full,
+            Saved {
+                fullscreen: true,
+                ..prev
+            }
+        );
         // maximised before any ordinary frame is known: nothing
-        assert_eq!(merge(None, &Seen { maximized: true, ..seen(0.0, 0.0, 1512.0, 957.0) }), None);
+        assert_eq!(
+            merge(
+                None,
+                &Seen {
+                    maximized: true,
+                    ..seen(0.0, 0.0, 1512.0, 957.0)
+                }
+            ),
+            None
+        );
         // back to an ordinary frame: both flags off
-        assert_eq!(merge(Some(&full), &seen(10.0, 20.0, 1200.0, 800.0)), Some(prev));
+        assert_eq!(
+            merge(Some(&full), &seen(10.0, 20.0, 1200.0, 800.0)),
+            Some(prev)
+        );
         // no position here (Wayland)
-        let w = merge(None, &Seen { x: None, y: None, ..seen(0.0, 0.0, 1000.0, 700.0) }).unwrap();
+        let w = merge(
+            None,
+            &Seen {
+                x: None,
+                y: None,
+                ..seen(0.0, 0.0, 1000.0, 700.0)
+            },
+        )
+        .unwrap();
         assert_eq!((w.x, w.y, w.width), (None, None, 1000.0));
         // a degenerate frame (a zero-sized window) is never saved
         assert_eq!(merge(Some(&prev), &seen(10.0, 20.0, 0.0, 0.0)), None);

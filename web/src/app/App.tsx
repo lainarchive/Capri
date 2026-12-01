@@ -3,18 +3,18 @@ import "../theme/tokens.css";
 import "../theme/base.css";
 import "./app.css";
 import { getStore, useStore } from "../state/store";
+import { slots } from "../features";
 import { MentionContext, type Mentions } from "../chat/parts/Mention";
 import { botResolver } from "../chat/parts/mentions";
-import { slots } from "../features";
+import { Chat } from "../chat/Chat";
 import { Sidebar } from "../sidebar/Sidebar";
 import { DetailsFallback } from "./DetailsFallback";
 import { PanelResizer } from "./PanelResizer";
 import { TermMenu } from "../sessions/term/TermMenu";
 import { SettingsView } from "./SettingsView";
+import { LocalPluginsPage } from "../pages/LocalPluginsPage";
 import { AutomationsPage } from "../pages/Automations";
-import { PluginsPage } from "../pages/Plugins";
 import { AppsPage } from "../apps/AppsPage";
-import { TasksPage } from "../tasks/TasksPage";
 import { useLookAttributes, useThemeAttribute } from "./theme";
 import { useShortcuts } from "./shortcuts";
 import { useAsksBadge } from "./badge";
@@ -42,6 +42,7 @@ export function App() {
   }, []);
 
   const bot = s.bots.find((b) => b.name === s.selectedBot) ?? null;
+  const DetailsPanel = slots.detailsPanel;
   // a new question of this bot turns an open panel to Needs you (a closed one stays closed)
   // the terminal panel's next tab starts in the open thread's folder (the bot's main chat: home)
   const threadCwd = s.ui.view === "chat" && bot && s.ui.thread ? ((s.threads[bot.name] ?? []).find((r) => r.thread === s.ui.thread)?.cwd ?? null) : null;
@@ -64,10 +65,9 @@ export function App() {
   // a bot's chat shows its Details and Plans; a SESSIONS chat shows Plans for that session alone
   // on a server (rule 47) a session of this computer has no Plans panel: its agent's records are here, not there
   const onSession = s.ui.view === "session" && !!s.ui.session;
-  const panelOpen = s.ui.panelOpen && onSession;
+  const panelOpen = s.ui.panelOpen && (onSession || !!bot);
   // maximised in place: the panel takes the chat column's room; the chat stays mounted (draft, scroll, stream)
   const panelMax = panelOpen && !onSession && s.ui.panelMax;
-  const Details = slots.detailsPanel;
   const close = () => s.togglePanel(false);
 
   return (
@@ -75,18 +75,12 @@ export function App() {
     <div className={`window${panelOpen ? " panel-open" : ""}${panelMax ? " panel-max" : ""}`} data-testid="window" lang={s.ui.lang}>
       <Sidebar />
       <main className="main" inert={panelMax} aria-hidden={panelMax || undefined}>
-        {s.ui.view === "settings" ? <SettingsView /> : s.ui.view === "automations" ? (
-          <AutomationsPage />
-        ) : s.ui.view === "plugins" ? (
-          <PluginsPage />
-        ) : s.ui.view === "apps" ? (
-          <AppsPage />
-        ) : s.ui.view === "tasks" ? (
-          <TasksPage />
-        ) : s.ui.view === "session" ? (
+        {s.ui.view === "settings" ? <SettingsView /> : s.ui.view === "plugins" ? <LocalPluginsPage /> : s.ui.view === "apps" ? <AppsPage /> : s.ui.view === "automations" ? <AutomationsPage /> : s.ui.view === "session" ? (
           <Suspense fallback={null}>
             <SessionView />
           </Suspense>
+        ) : s.ui.view === "chat" && bot ? (
+          <Chat />
         ) : (
           <div className="agent-start" data-testid="agent-start">
             <span className="agent-start-mark" aria-hidden="true">C</span>
@@ -114,12 +108,7 @@ export function App() {
               <SessionPanel onClose={close} />
             </Suspense>
           )
-        ) : bot &&
-          (Details ? (
-            <Details bot={bot} open={panelOpen} onClose={close} />
-          ) : (
-            <DetailsFallback bot={bot} onClose={close} />
-          ))}
+        ) : bot && (DetailsPanel ? <DetailsPanel bot={bot} open={panelOpen} onClose={close} /> : <DetailsFallback bot={bot} onClose={close} />)}
       </aside>
     </div>
     </MentionContext.Provider>

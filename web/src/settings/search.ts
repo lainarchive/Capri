@@ -38,7 +38,7 @@ export type RowDef = { title: Key; alias: Key; when?: When };
 const KEYBOARD = "keyboard";
 
 /** The labelled rows and headings of each page, in the order the page shows them. */
-export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | "agents" | "providers" | "mcp" | "computer", readonly (RowDef | typeof KEYBOARD)[]> = {
+export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | "agents" | "providers" | "mcp" | "computer" | "voice", readonly (RowDef | typeof KEYBOARD)[]> = {
   accounts: [{ title: "acc.gh.title", alias: "acc.gh.titleAlias" }],
   bot: [
     { title: "bp.persona", alias: "bp.personaAlias" },
@@ -54,7 +54,6 @@ export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | 
     { title: "set.change", alias: "set.changeAlias" },
     { title: "set.work", alias: "set.workAlias" },
     { title: "set.mainChat", alias: "set.mainChatAlias" },
-    { title: "set.routines", alias: "set.routinesAlias" },
     { title: "set.askBefore", alias: "set.askBeforeAlias" },
     { title: "set.useComputer", alias: "set.useComputerAlias" },
   ],
@@ -138,6 +137,10 @@ export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | 
     { title: "provider.enabled", alias: "provider.enabled" },
     { title: "provider.configured", alias: "provider.configured" },
   ],
+  voice: [
+    { title: "voice.provider", alias: "voice.providerHint" },
+    { title: "voice.model", alias: "voice.modelHint" },
+  ],
   mcp: [
     { title: "mcp.title", alias: "mcp.title" },
     { title: "mcp.name", alias: "mcp.name" },
@@ -158,6 +161,7 @@ const APP_PAGES = [
   { id: "terminal", title: "set.terminal", alias: "set.terminalAlias" },
   { id: "agents", title: "set.agents", alias: "set.agentsAlias" },
   { id: "providers", title: "set.providers", alias: "set.providersAlias" },
+  { id: "voice", title: "set.voice", alias: "set.voiceAlias" },
   { id: "mcp", title: "set.mcp", alias: "set.mcpAlias" },
   { id: "computer", title: "set.computer", alias: "set.computerAlias" },
 ] as const satisfies readonly { id: keyof typeof SETTING_ROWS; title: Key; alias: Key }[];

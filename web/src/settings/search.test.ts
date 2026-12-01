@@ -139,12 +139,14 @@ const PAGE_SOURCE: Record<keyof typeof SETTING_ROWS, string[]> = {
   computer: [read("settings/computer/ComputerPage.tsx")],
   providers: [read("settings/providers/ProvidersPage.tsx")],
   mcp: [read("settings/providers/McpPage.tsx")],
+  voice: [read("settings/voice/VoicePage.tsx")],
 };
 
 /** Labels on a page that are not entries, and why. */
 const NOT_OFFERED: Partial<Record<keyof typeof SETTING_ROWS, Record<string, string>>> = {
   accounts: { "nav.accounts": "the page's own title: the page is the entry" },
   agents: { "ag.addTitle": "the add form's heading, shown only while the form is open" },
+  voice: { "voice.title": "the page's own title: the page is the entry" },
   computer: {
     "set.computer": "the page's own title: the page is the entry",
     "cu.cannotTell": "a status line: what Hermes reported",

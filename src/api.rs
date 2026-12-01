@@ -18,7 +18,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 use tokio::{io::AsyncReadExt, process::Command};
 use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
@@ -30,7 +30,7 @@ use crate::{
     provider::{self, ChatMessage, ProviderKind, ProviderView},
     store::{
         Agent, ChatMessage as StoredMessage, Effort, Image, McpServer, McpTransport, Mode,
-        Provider, RouteEntry, Store, Thread, ToolRun, Usage, now_ms,
+        Provider, RouteEntry, Store, Thread, ToolRun, Usage, VoiceSettings, now_ms,
     },
 };
 
@@ -38,14 +38,63 @@ const BODY_LIMIT: usize = 24 * 1024 * 1024;
 const READ_FILE_MAX_BYTES: usize = 256 * 1024;
 const READ_FILE_TRUNCATION: &str = "\n[truncated]";
 type ApprovalKey = (String, String);
-type ApprovalMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sender<bool>>>>;
+pub(crate) type ApprovalMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sender<bool>>>>;
+type ClarificationMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sender<String>>>>;
 
 #[derive(Clone)]
-struct AppState {
-    store: Store,
+pub(crate) struct AppState {
+    pub(crate) store: Store,
     client: reqwest::Client,
     running: Arc<Mutex<HashMap<String, CancellationToken>>>,
-    approvals: ApprovalMap,
+    pub(crate) approvals: ApprovalMap,
+    pub(crate) session_auto_approve: Arc<tokio::sync::Mutex<HashSet<String>>>,
+    clarifications: ClarificationMap,
+}
+
+impl AppState {
+    pub(crate) fn new(store: Store) -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(provider::CONNECT_TIMEOUT)
+            .read_timeout(Duration::from_secs(120))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(Self {
+            store,
+            client,
+            running: Arc::new(Mutex::new(HashMap::new())),
+            approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        })
+    }
+}
+
+pub(crate) async fn bridge_voice_info(state: &AppState) -> Value {
+    crate::voice::info(&state.store).await
+}
+
+pub(crate) async fn bridge_voice_transcribe(
+    state: &AppState,
+    data_base64: &str,
+    mime: &str,
+) -> std::result::Result<Value, String> {
+    crate::voice::transcribe(&state.client, &state.store, data_base64, mime)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+impl AppState {
+    pub(crate) fn test(store: Store) -> Self {
+        Self {
+            store,
+            client: reqwest::Client::new(),
+            running: Arc::new(Mutex::new(HashMap::new())),
+            approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        }
+    }
 }
 
 struct RunningGuard {
@@ -69,17 +118,10 @@ fn lock_running(
 }
 
 pub fn router(store: Store, allowed_hosts: Vec<String>) -> Result<Router> {
-    let client = reqwest::Client::builder()
-        .connect_timeout(provider::CONNECT_TIMEOUT)
-        .read_timeout(Duration::from_secs(120))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    let state = AppState {
-        store,
-        client,
-        running: Arc::new(Mutex::new(HashMap::new())),
-        approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-    };
+    router_with_state(AppState::new(store)?, allowed_hosts)
+}
+
+pub(crate) fn router_with_state(state: AppState, allowed_hosts: Vec<String>) -> Result<Router> {
     let allowed_hosts = allowed_hosts
         .into_iter()
         .map(|host| {
@@ -91,8 +133,15 @@ pub fn router(store: Store, allowed_hosts: Vec<String>) -> Result<Router> {
         .filter(|host| !host.is_empty())
         .collect();
     Ok(Router::new()
+        .route("/bridge", get(crate::bridge::upgrade))
         .route("/api/health", get(health))
         .route("/api/providers", get(list_providers).post(create_provider))
+        .route(
+            "/api/settings/voice",
+            get(get_voice_settings)
+                .put(update_voice_settings)
+                .patch(update_voice_settings),
+        )
         .route("/api/providers/test", post(test_provider))
         .route("/api/mcp", get(list_mcp_servers).post(create_mcp_server))
         .route(
@@ -117,6 +166,7 @@ pub fn router(store: Store, allowed_hosts: Vec<String>) -> Result<Router> {
         .route("/api/threads/{id}/shell", post(shell_thread))
         .route("/api/threads/{id}/files", get(search_thread_files))
         .route("/api/threads/{id}/compact", post(compact_thread))
+        .route("/api/threads/{id}/rewind", post(rewind_thread))
         .route(
             "/api/threads/{id}/approvals/{call_id}",
             post(resolve_approval),
@@ -193,6 +243,48 @@ async fn list_providers(State(state): State<AppState>) -> Json<Vec<ProviderView>
             .map(|(provider, available)| ProviderView::from_provider(provider, *available)),
     );
     Json(views)
+}
+
+async fn get_voice_settings(State(state): State<AppState>) -> Json<VoiceSettings> {
+    Json(state.store.state.lock().await.voice.clone())
+}
+
+#[derive(Deserialize)]
+struct UpdateVoiceSettings {
+    provider_id: Option<String>,
+    model: String,
+}
+
+async fn update_voice_settings(
+    State(state): State<AppState>,
+    Json(input): Json<UpdateVoiceSettings>,
+) -> std::result::Result<Json<VoiceSettings>, ApiError> {
+    let model = input.model.trim();
+    if model.is_empty() {
+        return Err(Error::Invalid("A transcription model is required.".into()).into());
+    }
+    let provider_id = input.provider_id.filter(|id| !id.trim().is_empty());
+    let mut stored = state.store.state.lock().await;
+    if let Some(id) = provider_id.as_deref() {
+        let provider = stored
+            .providers
+            .iter()
+            .find(|provider| provider.id == id && provider.enabled)
+            .ok_or_else(|| Error::NotFound("Enabled provider not found.".into()))?;
+        if provider.kind != ProviderKind::Openai || provider.base_url.is_none() {
+            return Err(Error::Invalid(
+                "Voice transcription requires an enabled OpenAI-compatible provider.".into(),
+            )
+            .into());
+        }
+    }
+    let settings = VoiceSettings {
+        provider_id,
+        model: model.to_owned(),
+    };
+    stored.voice = settings.clone();
+    state.store.save(&stored).await?;
+    Ok(Json(settings))
 }
 
 #[derive(Deserialize)]
@@ -391,18 +483,22 @@ async fn refresh_models(
         .iter()
         .position(|provider| provider.id == id)
         .ok_or_else(|| Error::NotFound("Provider not found.".into()))?;
-    let mut candidate = stored.providers[index].clone();
+    let candidate = stored.providers[index].clone();
     drop(stored);
 
-    candidate.models = provider::fetch_models(&state.client, &candidate).await?;
+    let (models, context_lengths) =
+        provider::fetch_models_with_context(&state.client, &candidate).await?;
     stored = state.store.state.lock().await;
-    let current = stored
-        .providers
-        .iter_mut()
-        .find(|provider| provider.id == id)
-        .ok_or_else(|| Error::NotFound("Provider not found.".into()))?;
-    current.models = candidate.models;
-    let view = provider::view(current);
+    let view = {
+        let current = stored
+            .providers
+            .iter_mut()
+            .find(|provider| provider.id == id)
+            .ok_or_else(|| Error::NotFound("Provider not found.".into()))?;
+        current.models = models;
+        provider::view(current)
+    };
+    stored.model_context_lengths.insert(id, context_lengths);
     state.store.save(&stored).await?;
     Ok(Json(view))
 }
@@ -755,14 +851,14 @@ async fn delete_thread(
 }
 
 #[derive(Deserialize)]
-struct PostMessage {
-    content: String,
-    route: Option<Vec<RouteEntry>>,
-    replace_from: Option<String>,
+pub(crate) struct PostMessage {
+    pub(crate) content: String,
+    pub(crate) route: Option<Vec<RouteEntry>>,
+    pub(crate) replace_from: Option<String>,
     #[serde(default)]
-    attachments: Vec<String>,
+    pub(crate) attachments: Vec<String>,
     #[serde(default)]
-    images: Vec<Image>,
+    pub(crate) images: Vec<Image>,
 }
 
 fn validate_images(images: &[Image]) -> Result<()> {
@@ -807,11 +903,49 @@ async fn post_message(
     PathParam(id): PathParam<String>,
     Json(input): Json<PostMessage>,
 ) -> std::result::Result<Response, ApiError> {
-    if input.content.trim().is_empty() && input.images.is_empty() {
+    let receiver = start_message(state, id, input).await?;
+    let stream = UnboundedReceiverStream::new(receiver)
+        .map(|event| Ok::<Bytes, Infallible>(Bytes::from(event)));
+    let mut response = Response::new(Body::from_stream(stream));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/event-stream"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
+    );
+    Ok(response)
+}
+
+pub(crate) async fn start_bridge_message(
+    state: &AppState,
+    id: &str,
+    input: PostMessage,
+) -> std::result::Result<UnboundedReceiver<String>, String> {
+    start_message(state.clone(), id.to_owned(), input)
+        .await
+        .map_err(|error| error.0.to_string())
+}
+
+async fn start_message(
+    state: AppState,
+    id: String,
+    input: PostMessage,
+) -> std::result::Result<UnboundedReceiver<String>, ApiError> {
+    start_message_cancellable(state, id, input, CancellationToken::new()).await
+}
+
+async fn start_message_cancellable(
+    state: AppState,
+    id: String,
+    input: PostMessage,
+    cancellation: CancellationToken,
+) -> std::result::Result<UnboundedReceiver<String>, ApiError> {
+    if input.content.trim().is_empty() && input.images.is_empty() && input.attachments.is_empty() {
         return Err(Error::Invalid("Message content is required.".into()).into());
     }
     validate_images(&input.images)?;
-    let cancellation = CancellationToken::new();
     let running_guard = {
         let mut running = lock_running(&state.running);
         if running.contains_key(&id) {
@@ -888,18 +1022,7 @@ async fn post_message(
         let _running_guard = running_guard;
         run_route(state, thread, route, task_sender, cancellation).await;
     });
-    let stream = UnboundedReceiverStream::new(receiver)
-        .map(|event| Ok::<Bytes, Infallible>(Bytes::from(event)));
-    let mut response = Response::new(Body::from_stream(stream));
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static("text/event-stream"),
-    );
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-cache"),
-    );
-    Ok(response)
+    Ok(receiver)
 }
 
 async fn stop_thread(
@@ -922,7 +1045,64 @@ async fn stop_thread(
             let _ = sender.send(false);
         }
     }
+    let mut clarifications = state.clarifications.lock().await;
+    let clarification_keys: Vec<_> = clarifications
+        .keys()
+        .filter(|(thread_id, _)| thread_id == &id)
+        .cloned()
+        .collect();
+    for key in clarification_keys {
+        if let Some(sender) = clarifications.remove(&key) {
+            let _ = sender.send(String::new());
+        }
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn interrupt_bridge_thread(state: &AppState, id: &str) {
+    let cancellation = lock_running(&state.running).get(id).cloned();
+    if let Some(cancellation) = cancellation {
+        cancellation.cancel();
+        let mut approvals = state.approvals.lock().await;
+        let keys: Vec<_> = approvals
+            .keys()
+            .filter(|(thread_id, _)| thread_id == id)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(sender) = approvals.remove(&key) {
+                let _ = sender.send(false);
+            }
+        }
+        let mut clarifications = state.clarifications.lock().await;
+        let keys: Vec<_> = clarifications
+            .keys()
+            .filter(|(thread_id, _)| thread_id == id)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(sender) = clarifications.remove(&key) {
+                let _ = sender.send(String::new());
+            }
+        }
+    }
+}
+
+pub(crate) async fn respond_bridge_approval(
+    state: &AppState,
+    thread_id: &str,
+    call_id: &str,
+    allow: bool,
+) -> std::result::Result<(), String> {
+    let sender = state
+        .approvals
+        .lock()
+        .await
+        .remove(&(thread_id.to_owned(), call_id.to_owned()))
+        .ok_or_else(|| "Approval not found.".to_owned())?;
+    sender
+        .send(allow)
+        .map_err(|_| "Approval not found.".to_owned())
 }
 
 #[derive(Deserialize)]
@@ -1266,6 +1446,94 @@ async fn compact_thread(
     Ok(Json(updated))
 }
 
+pub(crate) async fn compact_bridge_thread(
+    state: &AppState,
+    id: &str,
+) -> std::result::Result<(), String> {
+    compact_thread(State(state.clone()), PathParam(id.to_owned()))
+        .await
+        .map(|_| ())
+        .map_err(|error| error.0.to_string())
+}
+
+async fn rewind_thread(
+    State(state): State<AppState>,
+    PathParam(id): PathParam<String>,
+) -> std::result::Result<Json<Thread>, ApiError> {
+    if lock_running(&state.running).contains_key(&id) {
+        return Err(Error::Busy("Stop the chat before rewinding.".into()).into());
+    }
+    let snapshot = state
+        .store
+        .state
+        .lock()
+        .await
+        .threads
+        .iter()
+        .find(|thread| thread.id == id)
+        .cloned()
+        .ok_or_else(|| Error::NotFound("Thread not found.".into()))?;
+    let index = snapshot
+        .messages
+        .iter()
+        .rposition(|message| message.role == "user")
+        .ok_or_else(|| Error::Invalid("There is no user turn to rewind.".into()))?;
+    let turn_id = snapshot.messages[index].id.clone();
+    if let Some(project_dir) = snapshot.project_dir.as_deref() {
+        crate::checkpoint::undo_turn(
+            state.store.data_dir(),
+            &snapshot.id,
+            &turn_id,
+            project_dir,
+            false,
+        )
+        .await?;
+    }
+    let mut stored = state.store.state.lock().await;
+    let thread = stored
+        .threads
+        .iter_mut()
+        .find(|thread| thread.id == id)
+        .ok_or_else(|| Error::NotFound("Thread not found.".into()))?;
+    let index = thread
+        .messages
+        .iter()
+        .rposition(|message| message.role == "user")
+        .ok_or_else(|| Error::Invalid("There is no user turn to rewind.".into()))?;
+    thread.messages.truncate(index);
+    thread.updated_at = now_ms();
+    let updated = thread.clone();
+    state.store.save(&stored).await?;
+    Ok(Json(updated))
+}
+
+pub(crate) async fn rewind_bridge_thread(
+    state: &AppState,
+    id: &str,
+) -> std::result::Result<(), String> {
+    rewind_thread(State(state.clone()), PathParam(id.to_owned()))
+        .await
+        .map(|_| ())
+        .map_err(|error| error.0.to_string())
+}
+
+pub(crate) async fn respond_bridge_clarification(
+    state: &AppState,
+    thread_id: &str,
+    request_id: &str,
+    answer: String,
+) -> std::result::Result<(), String> {
+    let sender = state
+        .clarifications
+        .lock()
+        .await
+        .remove(&(thread_id.to_owned(), request_id.to_owned()))
+        .ok_or_else(|| "Clarification not found.".to_owned())?;
+    sender
+        .send(answer)
+        .map_err(|_| "Clarification not found.".to_owned())
+}
+
 #[derive(Deserialize)]
 struct ResolveApproval {
     allow: bool,
@@ -1304,15 +1572,33 @@ enum BuiltinTool {
     ListDir,
     WriteFile,
     RunCommand,
+    AskUser,
+    LoadSkill,
+    PluginManager,
+    Delegate,
+    UpdateTodos,
 }
 
 #[derive(Clone)]
 enum ToolTarget {
     Builtin(BuiltinTool),
+    Plugin {
+        directory: PathBuf,
+        tool: crate::plugin::PluginTool,
+    },
     Mcp {
         server_id: String,
         tool_name: String,
     },
+}
+
+fn tool_mutates_workspace(target: &ToolTarget) -> bool {
+    matches!(
+        target,
+        ToolTarget::Builtin(BuiltinTool::WriteFile | BuiltinTool::RunCommand)
+            | ToolTarget::Plugin { .. }
+            | ToolTarget::Mcp { .. }
+    )
 }
 
 struct AgentToolset {
@@ -1320,6 +1606,7 @@ struct AgentToolset {
     targets: HashMap<String, ToolTarget>,
     connections: HashMap<String, mcp::Connection>,
     servers: HashMap<String, McpServer>,
+    skills: HashMap<String, crate::plugin::SkillSource>,
 }
 
 struct AgentOutcome {
@@ -1348,7 +1635,7 @@ struct AgentAttempt<'a> {
     provider: &'a Provider,
     model: &'a str,
     thread: &'a Thread,
-    toolset: &'a AgentToolset,
+    toolset: &'a mut AgentToolset,
     messages: &'a [ChatMessage],
     attempt_notes: &'a mut Vec<String>,
     sender: &'a UnboundedSender<String>,
@@ -1428,11 +1715,119 @@ async fn agent_toolset(
         targets: HashMap::new(),
         connections: HashMap::new(),
         servers: HashMap::new(),
+        skills: HashMap::new(),
     };
     let mut aliases = HashSet::new();
+    let ask_user = provider::ProviderTool {
+        name: "ask_user".into(),
+        description: "Ask the user a question and wait for their answer.".into(),
+        input_schema: json!({
+            "type":"object",
+            "properties":{
+                "question":{"type":"string"},
+                "choices":{"type":"array","items":{"type":"string"}}
+            },
+            "required":["question"]
+        }),
+    };
+    toolset.targets.insert(
+        ask_user.name.clone(),
+        ToolTarget::Builtin(BuiltinTool::AskUser),
+    );
+    toolset.definitions.push(ask_user);
+    let load_skill = provider::ProviderTool {
+        name: "load_skill".into(),
+        description: "Load the markdown body of an available skill.".into(),
+        input_schema: json!({
+            "type":"object",
+            "properties":{"name":{"type":"string"}},
+            "required":["name"]
+        }),
+    };
+    toolset.targets.insert(
+        load_skill.name.clone(),
+        ToolTarget::Builtin(BuiltinTool::LoadSkill),
+    );
+    toolset.definitions.push(load_skill);
+    let update_todos = provider::ProviderTool {
+        name: "update_todos".into(),
+        description: "Update the current thread's todo list.".into(),
+        input_schema: json!({
+            "type":"object",
+            "properties":{
+                "items":{"type":"array","items":{
+                    "type":"object",
+                    "properties":{
+                        "text":{"type":"string"},
+                        "status":{"type":"string","enum":["pending","in_progress","done"]}
+                    },
+                    "required":["text","status"],
+                    "additionalProperties":false
+                }}
+            },
+            "required":["items"],
+            "additionalProperties":false
+        }),
+    };
+    toolset.targets.insert(
+        update_todos.name.clone(),
+        ToolTarget::Builtin(BuiltinTool::UpdateTodos),
+    );
+    toolset.definitions.push(update_todos);
+    if mode == Mode::Creator {
+        let plugin_manager = provider::ProviderTool {
+            name: "plugin_manager".into(),
+            description: "Manage Capri plugins in the current project.".into(),
+            input_schema: json!({
+                "type":"object",
+                "properties":{
+                    "action":{"type":"string","enum":["install","reload","list","inspect","enable","disable","remove"]},
+                    "path":{"type":"string"},
+                    "id":{"type":"string"},
+                    "replace":{"type":"boolean"}
+                },
+                "required":["action"]
+            }),
+        };
+        toolset.targets.insert(
+            plugin_manager.name.clone(),
+            ToolTarget::Builtin(BuiltinTool::PluginManager),
+        );
+        toolset.definitions.push(plugin_manager);
+    }
+    if matches!(mode, Mode::Build | Mode::Creator) {
+        let delegate = provider::ProviderTool {
+            name: "delegate".into(),
+            description: "Delegate up to four read-only research tasks to child threads.".into(),
+            input_schema: json!({
+                "type":"object",
+                "properties":{
+                    "tasks":{"type":"array","maxItems":4,"items":{
+                        "type":"object",
+                        "properties":{"title":{"type":"string"},"prompt":{"type":"string"}},
+                        "required":["title","prompt"],
+                        "additionalProperties":false
+                    }}
+                },
+                "required":["tasks"],
+                "additionalProperties":false
+            }),
+        };
+        toolset.targets.insert(
+            delegate.name.clone(),
+            ToolTarget::Builtin(BuiltinTool::Delegate),
+        );
+        toolset.definitions.push(delegate);
+    }
+    let mut skill_notes = Vec::new();
+    for skill in crate::plugin::skill_sources(&state.store, &mut skill_notes).await {
+        toolset.skills.entry(skill.name.clone()).or_insert(skill);
+    }
+    notes.extend(skill_notes);
     if project_dir.is_some() {
         for (target, definition) in builtin_definitions().into_iter().filter(|(target, _)| {
-            mode == Mode::Build || matches!(target, BuiltinTool::ReadFile | BuiltinTool::ListDir)
+            matches!(mode, Mode::Build | Mode::Creator)
+                || matches!(target, BuiltinTool::ReadFile | BuiltinTool::ListDir)
         }) {
             toolset
                 .targets
@@ -1443,7 +1838,36 @@ async fn agent_toolset(
     if mode == Mode::Plan {
         return toolset;
     }
-    let servers = state.store.state.lock().await.mcp_servers.clone();
+    let enabled_plugins = crate::plugin::enabled(&state.store, notes).await;
+    let mut servers = state.store.state.lock().await.mcp_servers.clone();
+    for plugin in enabled_plugins {
+        for tool in &plugin.manifest.tools {
+            let alias = format!("plugin__{}__{}", plugin.manifest.id, tool.name);
+            if !aliases.insert(alias.clone()) {
+                notes.push(format!("Plugin tool alias {alias} is already in use."));
+                continue;
+            }
+            toolset.targets.insert(
+                alias.clone(),
+                ToolTarget::Plugin {
+                    directory: plugin.root.clone(),
+                    tool: tool.clone(),
+                },
+            );
+            toolset.definitions.push(provider::ProviderTool {
+                name: alias,
+                description: tool.description.clone(),
+                input_schema: tool.input_schema.clone(),
+            });
+        }
+        for mut server in plugin.manifest.mcp {
+            if server.enabled {
+                server.id = format!("plugin__{}__{}", plugin.manifest.id, server.id);
+                server.name = format!("{} · {}", plugin.manifest.name, server.name);
+                servers.push(server);
+            }
+        }
+    }
     // shortcut: connect per run; pool only if startup latency becomes measurable.
     for server in servers.into_iter().filter(|server| server.enabled) {
         let connection = match mcp::connect(&server).await {
@@ -1519,7 +1943,58 @@ async fn request_tool_approval(
     allowed
 }
 
-async fn thread_auto_approve(state: &AppState, thread_id: &str) -> bool {
+async fn request_user_answer(
+    state: &AppState,
+    thread_id: &str,
+    call_id: &str,
+    args: &Value,
+    sender: &UnboundedSender<String>,
+    cancellation: &CancellationToken,
+) -> Option<String> {
+    let question = args.get("question")?.as_str()?.trim();
+    if question.is_empty() {
+        return None;
+    }
+    let choices = args
+        .get("choices")
+        .and_then(Value::as_array)
+        .map(|choices| {
+            choices
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        });
+    let key = (thread_id.to_owned(), call_id.to_owned());
+    let (reply, receiver) = oneshot::channel();
+    state.clarifications.lock().await.insert(key.clone(), reply);
+    let mut event = json!({
+        "type":"clarify",
+        "id":call_id,
+        "question":question,
+    });
+    if let Some(choices) = choices {
+        event["choices"] = json!(choices);
+    }
+    emit(sender, event);
+    let answer = tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(600), receiver) => result.ok().and_then(|reply| reply.ok()),
+        _ = sender.closed() => None,
+        _ = cancellation.cancelled() => None,
+    };
+    state.clarifications.lock().await.remove(&key);
+    answer
+}
+
+pub(crate) async fn thread_auto_approve(state: &AppState, thread_id: &str) -> bool {
+    if state
+        .session_auto_approve
+        .lock()
+        .await
+        .contains(thread_id)
+    {
+        return true;
+    }
     state
         .store
         .state
@@ -1628,7 +2103,385 @@ async fn agent_system_prompt(state: &AppState, thread: &Thread) -> Option<String
                 .into(),
         );
     }
+    if thread.mode == Mode::Creator {
+        parts.push("Creator mode: the user wants a Capri plugin. Load the plugin-development skill first, then build the plugin in .capri/plugins/<id>/ in this project, install it with plugin_manager, and test every new tool before you finish.".into());
+    }
+    let mut notes = Vec::new();
+    let skills = crate::plugin::skill_sources(&state.store, &mut notes).await;
+    if !skills.is_empty() {
+        parts.push(format!(
+            "Available skills:\n{}",
+            skills
+                .iter()
+                .map(|skill| format!("- {}: {}", skill.name, skill.description))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
     (!parts.is_empty()).then(|| parts.join("\n\n"))
+}
+
+async fn plugin_manager_approval_summary(
+    state: &AppState,
+    thread: &Thread,
+    arguments: &Value,
+) -> std::result::Result<Value, String> {
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let manifest = if action == "install" {
+        let project_dir = thread
+            .project_dir
+            .as_deref()
+            .ok_or_else(|| "Project folder is required.".to_owned())?;
+        let path = arguments
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Plugin path is required.".to_owned())?;
+        let directory = crate::plugin::resolve_project_plugin_path(Path::new(project_dir), path)
+            .await
+            .map_err(|error| error.to_string())?;
+        crate::plugin::read_manifest(&directory)
+            .await
+            .map_err(|error| error.to_string())?
+    } else {
+        let id = arguments
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Plugin id is required.".to_owned())?;
+        crate::plugin::installed_manifest(&state.store, id)
+            .await
+            .map_err(|error| error.to_string())?
+            .1
+    };
+    Ok(json!({
+        "tools":manifest.tools.iter().map(|tool| json!({"name":tool.name,"argv":tool.command})).collect::<Vec<_>>(),
+        "mcp":manifest.mcp.iter().map(|server| json!({"id":server.id,"name":server.name,"transport":server.transport})).collect::<Vec<_>>(),
+        "panels":manifest.panels.iter().map(|panel| json!({"id":panel.id,"title":panel.title})).collect::<Vec<_>>()
+    }))
+}
+
+async fn update_thread_todos(
+    state: &AppState,
+    thread: &Thread,
+    arguments: &Value,
+    sender: &UnboundedSender<String>,
+) -> std::result::Result<String, String> {
+    let items: Vec<crate::store::TodoItem> = serde_json::from_value(
+        arguments
+            .get("items")
+            .cloned()
+            .ok_or_else(|| "Todo items are required.".to_owned())?,
+    )
+    .map_err(|_| "Todo items must have text and a valid status.".to_owned())?;
+    if items.len() > 100
+        || items
+            .iter()
+            .any(|item| item.text.trim().is_empty() || item.text.len() > 500)
+    {
+        return Err("Todo items must have text and no more than 100 items are allowed.".into());
+    }
+    let mut stored = state.store.state.lock().await;
+    let current = stored
+        .threads
+        .iter_mut()
+        .find(|current| current.id == thread.id)
+        .ok_or_else(|| "Thread not found.".to_owned())?;
+    current.todos = items.clone();
+    current.updated_at = now_ms();
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| error.to_string())?;
+    let event_items: Vec<_> = items
+        .iter()
+        .map(|item| {
+            json!({
+                "text":item.text,
+                "status":match item.status {
+                    crate::store::TodoStatus::Pending => "pending",
+                    crate::store::TodoStatus::InProgress => "in_progress",
+                    crate::store::TodoStatus::Done => "completed"
+                }
+            })
+        })
+        .collect();
+    emit(sender, json!({"type":"plan","items":event_items}));
+    Ok(format!("Updated {} todo items.", items.len()))
+}
+
+async fn run_delegate(
+    state: &AppState,
+    parent: &Thread,
+    arguments: &Value,
+    sender: &UnboundedSender<String>,
+    cancellation: &CancellationToken,
+) -> std::result::Result<String, String> {
+    let tasks = arguments
+        .get("tasks")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Delegation tasks are required.".to_owned())?;
+    if tasks.len() > 4 {
+        return Err("Delegation accepts at most four tasks.".into());
+    }
+    let jobs: Vec<(String, String)> = tasks
+        .iter()
+        .map(|task| {
+            let title = task
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|title| !title.is_empty() && title.len() <= 100)
+                .ok_or_else(|| {
+                    "Each delegation task needs a title of at most 100 characters.".to_owned()
+                })?;
+            let prompt = task
+                .get("prompt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|prompt| !prompt.is_empty() && prompt.len() <= 20_000)
+                .ok_or_else(|| {
+                    "Each delegation task needs a prompt of at most 20,000 characters.".to_owned()
+                })?;
+            Ok((title.to_owned(), prompt.to_owned()))
+        })
+        .collect::<std::result::Result<_, String>>()?;
+    let children = {
+        let mut stored = state.store.state.lock().await;
+        if !stored.threads.iter().any(|thread| thread.id == parent.id) {
+            return Err("Parent thread not found.".into());
+        }
+        let mut children = Vec::with_capacity(jobs.len());
+        for (title, prompt) in &jobs {
+            let mut child = Thread::new(
+                format!("Research: {title}"),
+                parent.project_dir.clone(),
+                parent.route.clone(),
+            );
+            child.mode = Mode::Plan;
+            child.agent_id = parent.agent_id.clone();
+            child.parent_thread_id = Some(parent.id.clone());
+            children.push((child.id.clone(), title.clone(), prompt.clone()));
+            stored.threads.push(child);
+        }
+        state
+            .store
+            .save(&stored)
+            .await
+            .map_err(|error| error.to_string())?;
+        children
+    };
+    for (id, title, _) in &children {
+        emit(
+            sender,
+            json!({
+                "type":"thread_added",
+                "thread":id,
+                "title":format!("Research: {title}"),
+                "parent_thread_id":parent.id
+            }),
+        );
+    }
+    let mut joined = tokio::task::JoinSet::new();
+    let mut next = 0usize;
+    let mut replies: Vec<Option<Value>> = vec![None; children.len()];
+    let mut interrupted = false;
+    while next < children.len() || !joined.is_empty() {
+        while !interrupted && next < children.len() && joined.len() < 3 {
+            let (id, title, prompt) = children[next].clone();
+            let child_index = next;
+            next += 1;
+            let child_state = state.clone();
+            let child_cancel = cancellation.child_token();
+            joined.spawn(async move {
+                let reply = run_child_task(child_state, id.clone(), prompt, child_cancel).await;
+                (child_index, id, title, reply)
+            });
+        }
+        if joined.is_empty() {
+            break;
+        }
+        tokio::select! {
+            _ = cancellation.cancelled(), if !interrupted => {
+                interrupted = true;
+            }
+            result = joined.join_next() => {
+                match result {
+                    Some(Ok((index, id, title, reply))) => {
+                        replies[index] = Some(json!({
+                            "thread":id,
+                            "title":title,
+                            "reply":reply
+                        }));
+                    }
+                    Some(Err(error)) => {
+                        let slot = replies.iter_mut().find(|reply| reply.is_none());
+                        if let Some(slot) = slot {
+                            *slot = Some(json!({"reply":format!("Child task failed: {error}")}));
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    if interrupted {
+        return Err("Delegation interrupted.".into());
+    }
+    let results: Vec<_> = replies.into_iter().flatten().collect();
+    serde_json::to_string(&results).map_err(|error| error.to_string())
+}
+
+fn run_child_task(
+    state: AppState,
+    thread_id: String,
+    prompt: String,
+    cancellation: CancellationToken,
+) -> futures_util::future::BoxFuture<'static, String> {
+    Box::pin(async move {
+        let mut receiver = match start_message_cancellable(
+            state,
+            thread_id,
+            PostMessage {
+                content: prompt,
+                route: None,
+                replace_from: None,
+                attachments: Vec::new(),
+                images: Vec::new(),
+            },
+            cancellation,
+        )
+        .await
+        {
+            Ok(receiver) => receiver,
+            Err(error) => return error.0.to_string(),
+        };
+        let mut reply = String::new();
+        while let Some(frame) = receiver.recv().await {
+            let data = frame.trim().strip_prefix("data: ").unwrap_or(frame.trim());
+            let Ok(event) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            if matches!(
+                event.get("type").and_then(Value::as_str),
+                Some("done" | "message")
+            ) {
+                if let Some(content) = event.pointer("/message/content").and_then(Value::as_str) {
+                    reply = content.to_owned();
+                }
+            } else if event.get("type").and_then(Value::as_str) == Some("error") {
+                reply = event
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Child task failed.")
+                    .to_owned();
+            }
+        }
+        reply
+    })
+}
+
+async fn run_plugin_manager(
+    state: &AppState,
+    thread: &Thread,
+    arguments: &Value,
+) -> (std::result::Result<String, String>, bool) {
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let id = arguments
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match action {
+        "install" => {
+            let result = async {
+                let project_dir = thread
+                    .project_dir
+                    .as_deref()
+                    .ok_or_else(|| "Project folder is required.".to_owned())?;
+                let path = arguments
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Plugin path is required.".to_owned())?;
+                let source =
+                    crate::plugin::resolve_project_plugin_path(Path::new(project_dir), path)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                let plugin = crate::plugin::install(
+                    &state.store,
+                    &source,
+                    arguments.get("replace").and_then(Value::as_bool) == Some(true),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+                crate::plugin::toggle(&state.store, &plugin.id, true)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let plugin = crate::plugin::inspect(&state.store, &plugin.id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                serde_json::to_string(&plugin).map_err(|error| error.to_string())
+            }
+            .await;
+            let refresh = result.is_ok();
+            (result, refresh)
+        }
+        "reload" => {
+            let result = crate::plugin::reload(&state.store)
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|plugins| {
+                    serde_json::to_string(&plugins).map_err(|error| error.to_string())
+                });
+            let refresh = result.is_ok();
+            (result, refresh)
+        }
+        "list" => {
+            let result = crate::plugin::list(&state.store)
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|plugins| {
+                    serde_json::to_string(&plugins).map_err(|error| error.to_string())
+                });
+            (result, false)
+        }
+        "inspect" => {
+            let result = crate::plugin::inspect(&state.store, id)
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|plugin| {
+                    serde_json::to_string(&plugin).map_err(|error| error.to_string())
+                });
+            (result, false)
+        }
+        "enable" | "disable" => {
+            let enabled = action == "enable";
+            let result = async {
+                crate::plugin::toggle(&state.store, id, enabled)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let plugin = crate::plugin::inspect(&state.store, id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                serde_json::to_string(&plugin).map_err(|error| error.to_string())
+            }
+            .await;
+            let refresh = enabled && result.is_ok();
+            (result, refresh)
+        }
+        "remove" => {
+            let result = crate::plugin::remove(&state.store, id)
+                .await
+                .map_err(|error| error.to_string())
+                .map(|()| json!({"id":id,"removed":true}).to_string());
+            (result, false)
+        }
+        _ => (Err("Unknown plugin_manager action.".into()), false),
+    }
 }
 
 async fn provider_chat_messages(thread: &Thread, system_prompt: Option<&str>) -> Vec<ChatMessage> {
@@ -1813,6 +2666,15 @@ async fn run_builtin(tool: BuiltinTool, args: &Value, project_dir: &str) -> mcp:
                     .ok_or_else(|| Error::Invalid("A command is required.".into()))?;
                 run_project_command(project_dir, command).await
             }
+            BuiltinTool::AskUser => Err(Error::Invalid(
+                "The ask_user tool requires an active chat turn.".into(),
+            )),
+            BuiltinTool::LoadSkill => Err(Error::Invalid(
+                "The load_skill tool requires an active chat turn.".into(),
+            )),
+            BuiltinTool::PluginManager | BuiltinTool::Delegate | BuiltinTool::UpdateTodos => Err(
+                Error::Invalid("This tool requires an active chat turn.".into()),
+            ),
         }
     }
     .await;
@@ -1895,7 +2757,7 @@ async fn execute_agent_tool(
     context: &AgentToolContext<'_>,
     call: &provider::ToolCall,
     execution: &mut AgentToolRunState,
-) -> (bool, String) {
+) -> (bool, String, bool) {
     let AgentToolContext {
         state,
         thread,
@@ -1906,12 +2768,38 @@ async fn execute_agent_tool(
     } = context;
     let auto_approve = thread_auto_approve(state, &thread.id).await;
     let target = toolset.targets.get(&call.name);
-    let safe_args = redact_tool_args(&call.arguments, provider.api_key.as_deref());
-    let requires_approval = match target {
-        Some(ToolTarget::Builtin(BuiltinTool::ReadFile | BuiltinTool::ListDir)) => false,
+    let mut safe_args = redact_tool_args(&call.arguments, provider.api_key.as_deref());
+    let mut requires_approval = match target {
+        Some(ToolTarget::Builtin(
+            BuiltinTool::ReadFile
+            | BuiltinTool::ListDir
+            | BuiltinTool::AskUser
+            | BuiltinTool::LoadSkill
+            | BuiltinTool::Delegate
+            | BuiltinTool::UpdateTodos,
+        )) => false,
+        Some(ToolTarget::Builtin(BuiltinTool::PluginManager)) => matches!(
+            call.arguments.get("action").and_then(Value::as_str),
+            Some("install" | "enable" | "remove")
+        ),
         Some(_) => true,
         None => false,
     };
+    if requires_approval
+        && matches!(
+            target,
+            Some(ToolTarget::Builtin(BuiltinTool::PluginManager))
+        )
+    {
+        match plugin_manager_approval_summary(state, thread, &call.arguments).await {
+            Ok(summary) => {
+                if let Some(args) = safe_args.as_object_mut() {
+                    args.insert("manifest_summary".into(), summary);
+                }
+            }
+            Err(_) => requires_approval = false,
+        }
+    }
     if requires_approval
         && !auto_approve
         && !request_tool_approval(
@@ -1926,9 +2814,13 @@ async fn execute_agent_tool(
         .await
     {
         if cancellation.is_cancelled() {
-            return (false, String::new());
+            return (false, String::new(), false);
         }
-        let output = "The user declined this tool call.".to_owned();
+        let output = if thread.automation_id.is_some() {
+            "Needs approval: open this thread to continue.".to_owned()
+        } else {
+            "The user declined this tool call.".to_owned()
+        };
         emit(
             sender,
             json!({"type":"tool_result","id":call.id,"ok":false,"output":output}),
@@ -1940,23 +2832,149 @@ async fn execute_agent_tool(
             ok: false,
             output: output.clone(),
         });
-        return (false, output);
+        return (false, output, false);
     }
 
     if cancellation.is_cancelled() {
-        return (false, String::new());
+        return (false, String::new(), false);
     }
     emit(
         sender,
         json!({"type":"tool","id":call.id,"name":call.name,"args":safe_args}),
     );
-    let result = tokio::select! {
+    let checkpoint = if target.is_some_and(tool_mutates_workspace)
+        && let Some(project_dir) = thread.project_dir.as_deref()
+        && let Some(turn_id) = thread
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "user")
+            .map(|message| message.id.as_str())
+    {
+        match crate::checkpoint::begin(&state.store, &thread.id, turn_id, Some(project_dir)).await {
+            Ok(checkpoint) => checkpoint,
+            Err(error) => {
+                let output = error.to_string();
+                emit(
+                    sender,
+                    json!({"type":"tool_result","id":call.id,"ok":false,"output":output}),
+                );
+                execution.tools.push(ToolRun {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    args: safe_args,
+                    ok: false,
+                    output: output.clone(),
+                });
+                return (false, output, false);
+            }
+        }
+    } else {
+        None
+    };
+    if matches!(target, Some(ToolTarget::Builtin(BuiltinTool::Delegate))) {
+        execution.tools_ran = true;
+        let result = run_delegate(state, thread, &call.arguments, sender, cancellation).await;
+        let (ok, output) = result.map_or_else(|output| (false, output), |output| (true, output));
+        emit(
+            sender,
+            json!({"type":"tool_result","id":call.id,"ok":ok,"output":output}),
+        );
+        execution.tools.push(ToolRun {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            args: safe_args,
+            ok,
+            output: output.clone(),
+        });
+        return (ok, output, false);
+    }
+    let mut refresh_toolset = false;
+    let mut result = tokio::select! {
         result = async {
             match target {
                 Some(ToolTarget::Builtin(tool)) => {
-                    if let Some(project_dir) = thread.project_dir.as_deref() {
+                    if matches!(tool, BuiltinTool::AskUser) {
+                        let answer = request_user_answer(
+                            state,
+                            &thread.id,
+                            &call.id,
+                            &call.arguments,
+                            sender,
+                            cancellation,
+                        )
+                        .await;
+                        answer.map_or_else(
+                            || mcp::ToolResult {
+                                ok: false,
+                                output: "The clarification was cancelled.".into(),
+                            },
+                            |output| mcp::ToolResult { ok: true, output },
+                        )
+                    } else if matches!(tool, BuiltinTool::LoadSkill) {
+                        let name = call
+                            .arguments
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        match toolset.skills.get(name) {
+                            Some(skill) => {
+                                let body = match skill.body {
+                                    Some(body) => Ok(body.to_owned()),
+                                    None => crate::plugin::skill_body(&skill.root, &skill.path)
+                                        .await
+                                        .map_err(|error| error.to_string()),
+                                };
+                                match body {
+                                    Ok(output) => mcp::ToolResult { ok: true, output },
+                                    Err(output) => mcp::ToolResult { ok: false, output },
+                                }
+                            }
+                            None => mcp::ToolResult { ok: false, output: "Skill not found.".into() },
+                        }
+                    } else if matches!(tool, BuiltinTool::PluginManager) {
+                        execution.tools_ran = true;
+                        let (result, refresh) =
+                            run_plugin_manager(state, thread, &call.arguments).await;
+                        refresh_toolset = refresh;
+                        result.map_or_else(
+                            |output| mcp::ToolResult { ok: false, output },
+                            |output| mcp::ToolResult { ok: true, output },
+                        )
+                    } else if matches!(tool, BuiltinTool::UpdateTodos) {
+                        execution.tools_ran = true;
+                        match update_thread_todos(state, thread, &call.arguments, sender).await {
+                            Ok(output) => mcp::ToolResult { ok: true, output },
+                            Err(output) => mcp::ToolResult { ok: false, output },
+                        }
+                    } else if let Some(project_dir) = thread.project_dir.as_deref() {
                         execution.tools_ran = true;
                         run_builtin(*tool, &call.arguments, project_dir).await
+                    } else {
+                        mcp::ToolResult {
+                            ok: false,
+                            output: "Project folder is required.".into(),
+                        }
+                    }
+                }
+                Some(ToolTarget::Plugin { directory, tool }) => {
+                    if let Some(project_dir) = thread.project_dir.as_deref() {
+                        execution.tools_ran = true;
+                        match crate::plugin::run_tool(
+                            directory,
+                            tool,
+                            Path::new(project_dir),
+                            &call.arguments,
+                            cancellation,
+                        )
+                        .await
+                        {
+                            Ok(output) => mcp::ToolResult { ok: true, output },
+                            Err(error) => mcp::ToolResult {
+                                ok: false,
+                                output: error.to_string(),
+                            },
+                        }
                     } else {
                         mcp::ToolResult {
                             ok: false,
@@ -1998,8 +3016,27 @@ async fn execute_agent_tool(
                 },
             }
         } => result,
-        _ = cancellation.cancelled() => return (false, String::new()),
+        _ = cancellation.cancelled() => mcp::ToolResult {
+            ok: false,
+            output: "Tool interrupted.".into(),
+        },
     };
+    if let Some(checkpoint) = checkpoint {
+        match crate::checkpoint::finish(checkpoint).await {
+            Ok(files) if !files.is_empty() => emit(
+                sender,
+                json!({"type":"tool_diff","id":call.id,"files":files}),
+            ),
+            Ok(_) => {}
+            Err(error) => {
+                result.ok = false;
+                result.output = format!(
+                    "{} File checkpoint could not be finalized: {error}",
+                    result.output
+                );
+            }
+        }
+    }
     let visible_output = truncate_output(&result.output, 4 * 1024);
     emit(
         sender,
@@ -2012,7 +3049,7 @@ async fn execute_agent_tool(
         ok: result.ok,
         output: visible_output,
     });
-    (result.ok, result.output)
+    (result.ok, result.output, refresh_toolset)
 }
 
 async fn run_agent_attempt(
@@ -2035,7 +3072,12 @@ async fn run_agent_attempt(
     let mut disable_tools = false;
     let mut usage: Option<Usage> = None;
 
-    for step_index in 0..=25 {
+    let max_steps = if thread.parent_thread_id.is_some() {
+        20
+    } else {
+        26
+    };
+    for step_index in 0..max_steps {
         if cancellation.is_cancelled() {
             return Err(AgentFailure {
                 error: Error::Upstream("Stopped.".into()),
@@ -2175,15 +3217,18 @@ async fn run_agent_attempt(
             });
         }
         match provider.kind {
-            ProviderKind::Openai => conversation.push(json!({
-                "role":"assistant",
-                "content": if step.text.is_empty() { Value::Null } else { Value::String(step.text) },
-                "tool_calls": step.tool_calls.iter().map(|call| json!({
-                    "id":call.id,
-                    "type":"function",
-                    "function":{"name":call.name,"arguments":call.arguments.to_string()},
-                })).collect::<Vec<_>>(),
-            })),
+            ProviderKind::Openai => {
+                let tool_calls = step
+                    .tool_calls
+                    .iter()
+                    .map(|call| call.to_openai_value(step.tool_call_extras.get(&call.id)))
+                    .collect::<Vec<_>>();
+                conversation.push(json!({
+                    "role":"assistant",
+                    "content": if step.text.is_empty() { Value::Null } else { Value::String(step.text) },
+                    "tool_calls": tool_calls,
+                }));
+            }
             ProviderKind::Anthropic => conversation.push(json!({
                 "role":"assistant",
                 "content":step.anthropic_content.unwrap_or_else(|| {
@@ -2213,11 +3258,23 @@ async fn run_agent_attempt(
                 state,
                 thread,
                 provider,
-                toolset,
+                toolset: &*toolset,
                 sender,
                 cancellation,
             };
-            let (ok, output) = execute_agent_tool(&context, &call, &mut execution).await;
+            let (ok, output, refresh_tools) =
+                execute_agent_tool(&context, &call, &mut execution).await;
+            if refresh_tools {
+                let mut refresh_notes = Vec::new();
+                *toolset = agent_toolset(
+                    state,
+                    thread.project_dir.as_deref(),
+                    thread.mode,
+                    &mut refresh_notes,
+                )
+                .await;
+                attempt_notes.extend(refresh_notes);
+            }
             if cancellation.is_cancelled() {
                 return Err(AgentFailure {
                     error: Error::Upstream("Stopped.".into()),
@@ -2362,7 +3419,7 @@ async fn run_route(
         .map(Path::new)
         .filter(|directory| directory.is_dir());
     let mut notes = Vec::new();
-    let mut toolset: Option<Arc<AgentToolset>> = None;
+    let mut toolset: Option<AgentToolset> = None;
 
     for (index, entry) in route.iter().enumerate() {
         if sender.is_closed() {
@@ -2453,7 +3510,7 @@ async fn run_route(
         if candidate.kind != ProviderKind::Cli && toolset.is_none() {
             toolset = tokio::select! {
                 tools = agent_toolset(&state, thread.project_dir.as_deref(), thread.mode, &mut notes) => {
-                    Some(Arc::new(tools))
+                    Some(tools)
                 },
                 _ = cancellation.cancelled() => {
                     save_stopped_message(
@@ -2475,7 +3532,6 @@ async fn run_route(
                 _ = sender.closed() => return,
             };
         }
-        let attempt_toolset = toolset.clone();
         let mut messages = base_messages.clone();
         if candidate.kind != ProviderKind::Cli
             && let Some(system_prompt) = system_prompt.as_deref()
@@ -2529,7 +3585,7 @@ async fn run_route(
                     }),
                 }
             } else {
-                match attempt_toolset.as_deref() {
+                match toolset.as_mut() {
                     Some(toolset) => {
                         run_agent_attempt(AgentAttempt {
                             state: &state,
@@ -2724,6 +3780,8 @@ mod tests {
             client: reqwest::Client::new(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         };
 
         assert!(!thread_auto_approve(&state, "thread").await);
@@ -2731,6 +3789,30 @@ mod tests {
         stored.threads[0].auto_approve = true;
         drop(stored);
         assert!(thread_auto_approve(&state, "thread").await);
+    }
+
+    #[tokio::test]
+    async fn voice_settings_are_updated_with_patch() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let app = router(store.clone(), Vec::new()).expect("router");
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/settings/voice")
+                    .header("host", "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"provider_id":null,"model":"whisper-1"}"#))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let voice = store.state.lock().await.voice.clone();
+        assert_eq!(voice.provider_id, None);
+        assert_eq!(voice.model, "whisper-1");
     }
 
     #[test]
@@ -2851,6 +3933,8 @@ mod tests {
                 client: reqwest::Client::new(),
                 running,
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+                clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             });
         let response = app
             .oneshot(
@@ -2953,6 +4037,8 @@ mod tests {
                 client: reqwest::Client::new(),
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+                clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             });
         let response = app
             .oneshot(
@@ -3112,6 +4198,8 @@ mod tests {
                 client: reqwest::Client::new(),
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+                clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             },
             thread,
             vec![RouteEntry {
@@ -3240,6 +4328,8 @@ data: [DONE]
                 client: reqwest::Client::new(),
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::clone(&approvals),
+                session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+                clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             },
             thread,
             route,
@@ -3378,6 +4468,8 @@ data: [DONE]
                 client: reqwest::Client::new(),
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+                clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             },
             thread,
             vec![RouteEntry {
@@ -3707,7 +4799,16 @@ data: [DONE]
             .iter()
             .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
             .collect();
-        assert_eq!(names, ["read_file", "list_dir"]);
+        assert_eq!(
+            names,
+            [
+                "ask_user",
+                "load_skill",
+                "update_todos",
+                "read_file",
+                "list_dir"
+            ]
+        );
         fake.server.abort();
     }
 
@@ -4031,5 +5132,944 @@ data: [DONE]
             Some("Provide a concise summary preserving decisions, file paths, and open tasks.")
         );
         fake.server.abort();
+    }
+
+    #[tokio::test]
+    async fn ask_user_is_available_in_plan_and_waits_for_a_response() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let state = AppState {
+            store,
+            client: reqwest::Client::new(),
+            running: Arc::new(Mutex::new(HashMap::new())),
+            approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        };
+        let mut notes = Vec::new();
+        let tools = agent_toolset(&state, None, Mode::Plan, &mut notes).await;
+        assert!(tools.targets.contains_key("ask_user"));
+
+        let (events, mut receiver) = mpsc::unbounded_channel();
+        let task_state = state.clone();
+        let task_events = events.clone();
+        let question = json!({"question":"Which file should I edit?","choices":["a","b"]});
+        let cancellation = CancellationToken::new();
+        let task = tokio::spawn(async move {
+            request_user_answer(
+                &task_state,
+                "thread",
+                "request",
+                &question,
+                &task_events,
+                &cancellation,
+            )
+            .await
+        });
+        let event: Value = serde_json::from_str(
+            receiver
+                .recv()
+                .await
+                .expect("clarify event")
+                .trim_start_matches("data: ")
+                .trim(),
+        )
+        .expect("event json");
+        assert_eq!(event["type"], "clarify");
+        assert_eq!(event["choices"], json!(["a", "b"]));
+        respond_bridge_clarification(&state, "thread", "request", "a".into())
+            .await
+            .expect("answer clarification");
+        assert_eq!(task.await.expect("ask_user task").as_deref(), Some("a"));
+    }
+
+    #[tokio::test]
+    async fn rewind_removes_the_last_user_message_and_everything_after_it() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let project = directory.path().join("project");
+        tokio::fs::create_dir(&project)
+            .await
+            .expect("project directory");
+        tokio::fs::write(project.join("README.md"), "before turn")
+            .await
+            .expect("original file");
+        let store = Store::open(directory.path()).await.expect("store");
+        let mut thread = Thread::new(
+            "Thread".into(),
+            Some(project.to_string_lossy().into_owned()),
+            Vec::new(),
+        );
+        thread.id = "thread".into();
+        thread.messages = vec![
+            stored_message("user-1", "user", "first"),
+            stored_message("assistant-1", "assistant", "answer"),
+            stored_message("user-2", "user", "second"),
+            stored_message("assistant-2", "assistant", "later"),
+        ];
+        store.state.lock().await.threads.push(thread);
+        let snapshot =
+            crate::checkpoint::begin(&store, "thread", "user-2", Some(&project.to_string_lossy()))
+                .await
+                .expect("checkpoint begins")
+                .expect("project checkpoint");
+        tokio::fs::write(project.join("README.md"), "after turn")
+            .await
+            .expect("changed file");
+        crate::checkpoint::finish(snapshot)
+            .await
+            .expect("checkpoint finishes");
+        let state = AppState {
+            store: store.clone(),
+            client: reqwest::Client::new(),
+            running: Arc::new(Mutex::new(HashMap::new())),
+            approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        };
+
+        rewind_bridge_thread(&state, "thread")
+            .await
+            .expect("rewind");
+
+        let stored = store.state.lock().await;
+        let messages = &stored.threads[0].messages;
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].content, "first");
+        assert_eq!(messages[1].content, "answer");
+        drop(stored);
+        assert_eq!(
+            tokio::fs::read_to_string(project.join("README.md"))
+                .await
+                .expect("restored file"),
+            "before turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_todos_persists_items_and_emits_a_plan_event() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let mut thread = Thread::new("Thread".into(), None, Vec::new());
+        thread.id = "thread".into();
+        store.state.lock().await.threads.push(thread.clone());
+        let state = AppState::test(store.clone());
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        for mode in [Mode::Plan, Mode::Build, Mode::Creator] {
+            let mut notes = Vec::new();
+            let tools = agent_toolset(&state, Some(&thread.id), mode, &mut notes).await;
+            assert!(tools.targets.contains_key("update_todos"));
+        }
+        let items = json!({
+            "items":[
+                {"text":"Read the file","status":"done"},
+                {"text":"Summarize it","status":"in_progress"}
+            ]
+        });
+        update_thread_todos(&state, &thread, &items, &sender)
+            .await
+            .expect("todo update");
+        let event: Value = serde_json::from_str(
+            receiver
+                .recv()
+                .await
+                .expect("plan event")
+                .trim_start_matches("data: ")
+                .trim(),
+        )
+        .expect("event json");
+        assert_eq!(event["type"], "plan");
+        assert_eq!(event["items"][0]["status"], "completed");
+        assert_eq!(event["items"][1]["status"], "in_progress");
+        let stored = store.state.lock().await;
+        assert_eq!(stored.threads[0].todos.len(), 2);
+        assert_eq!(stored.threads[0].todos[0].text, "Read the file");
+    }
+
+    async fn delegation_test_state(
+        directory: &std::path::Path,
+        delay: std::time::Duration,
+    ) -> (
+        AppState,
+        Thread,
+        tokio::task::JoinHandle<()>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+    ) {
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake provider listener");
+        let address = listener.local_addr().expect("fake provider address");
+        let fake = Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                move |Json(_body): Json<Value>| {
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(current, Ordering::SeqCst);
+                    let active = Arc::clone(&active);
+                    async move {
+                        tokio::time::sleep(delay).await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"child reply\"}}]}\n\ndata: [DONE]\n\n",
+                            ))
+                            .expect("fake provider response")
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, fake)
+                .await
+                .expect("fake provider server");
+        });
+        let store = Store::open(directory).await.expect("delegation store");
+        let mut parent = Thread::new(
+            "Parent".into(),
+            Some(directory.to_string_lossy().into_owned()),
+            vec![RouteEntry {
+                provider_id: "mock".into(),
+                model: "test-model".into(),
+            }],
+        );
+        parent.id = "parent".into();
+        {
+            let mut stored = store.state.lock().await;
+            stored.providers.push(Provider {
+                id: "mock".into(),
+                kind: ProviderKind::Openai,
+                name: "Mock".into(),
+                enabled: true,
+                base_url: Some(format!("http://{address}/v1")),
+                api_key: None,
+                models: vec!["test-model".into()],
+                cli: None,
+            });
+            stored.threads.push(parent.clone());
+        }
+        (AppState::test(store), parent, server, active, peak)
+    }
+
+    #[tokio::test]
+    async fn delegate_runs_children_three_at_a_time_and_returns_their_replies() {
+        let directory = tempfile::tempdir().expect("delegation data");
+        let (state, parent, server, _, peak) =
+            delegation_test_state(directory.path(), std::time::Duration::from_millis(80)).await;
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let tasks = json!({"tasks":[
+            {"title":"One","prompt":"Task one"},
+            {"title":"Two","prompt":"Task two"},
+            {"title":"Three","prompt":"Task three"},
+            {"title":"Four","prompt":"Task four"}
+        ]});
+        let result = run_delegate(&state, &parent, &tasks, &sender, &CancellationToken::new())
+            .await
+            .expect("delegation replies");
+        let replies: Value = serde_json::from_str(&result).expect("reply JSON");
+        assert_eq!(replies.as_array().map_or(0, Vec::len), 4);
+        assert!(
+            replies
+                .as_array()
+                .expect("reply list")
+                .iter()
+                .all(|reply| { reply["reply"] == "child reply" && reply["thread"].is_string() })
+        );
+        assert_eq!(peak.load(Ordering::SeqCst), 3);
+        let stored = state.store.state.lock().await;
+        let children: Vec<_> = stored
+            .threads
+            .iter()
+            .filter(|thread| thread.parent_thread_id.as_deref() == Some("parent"))
+            .collect();
+        assert_eq!(children.len(), 4);
+        assert!(
+            children
+                .iter()
+                .all(|child| child.mode == Mode::Plan && child.project_dir == parent.project_dir)
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn interrupting_parent_cancels_delegated_children() {
+        let directory = tempfile::tempdir().expect("delegation data");
+        let (state, parent, server, active, _) =
+            delegation_test_state(directory.path(), std::time::Duration::from_secs(5)).await;
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let tasks = json!({"tasks":[
+            {"title":"One","prompt":"Task one"},
+            {"title":"Two","prompt":"Task two"}
+        ]});
+        let cancellation = CancellationToken::new();
+        let task_cancel = cancellation.clone();
+        let task = tokio::spawn(async move {
+            run_delegate(&state, &parent, &tasks, &sender, &task_cancel).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while active.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("delegated provider requests started");
+        cancellation.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("delegation cancels promptly")
+            .expect("delegation task")
+            .expect_err("interrupted result");
+        assert_eq!(result, "Delegation interrupted.");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn plugin_tools_are_enabled_in_build_and_creator_and_load_skill_is_read_only() {
+        let data = tempfile::tempdir().expect("data directory");
+        let store = Store::open(data.path()).await.expect("store");
+        let example =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/plugins/word-count");
+        crate::plugin::install(&store, &example, false)
+            .await
+            .expect("install example plugin");
+        crate::plugin::toggle(&store, "word-count", true)
+            .await
+            .expect("enable example plugin");
+        let state = AppState {
+            store: store.clone(),
+            client: reqwest::Client::new(),
+            running: Arc::new(Mutex::new(HashMap::new())),
+            approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        };
+        let project = tempfile::tempdir().expect("project directory");
+        let project_dir = project.path().to_string_lossy().into_owned();
+        let mut notes = Vec::new();
+        let build = agent_toolset(&state, Some(&project_dir), Mode::Build, &mut notes).await;
+        assert!(
+            build
+                .targets
+                .contains_key("plugin__word-count__count_words")
+        );
+        assert!(!build.targets.contains_key("plugin_manager"));
+        assert!(build.targets.contains_key("load_skill"));
+        let prompt = agent_system_prompt(
+            &state,
+            &Thread::new("Thread".into(), Some(project_dir.clone()), Vec::new()),
+        )
+        .await
+        .expect("skill prompt");
+        assert!(prompt.contains("word-count"));
+        assert!(prompt.contains("Use the word-count tool"));
+        assert!(!prompt.contains("Use `plugin__word-count__count_words`"));
+        let thread = Thread::new("Thread".into(), Some(project_dir.clone()), Vec::new());
+        let provider = Provider {
+            id: "provider".into(),
+            kind: ProviderKind::Openai,
+            name: "Provider".into(),
+            enabled: true,
+            base_url: Some("http://127.0.0.1".into()),
+            api_key: None,
+            models: vec!["model".into()],
+            cli: None,
+        };
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let call = provider::ToolCall {
+            id: "skill-call".into(),
+            name: "load_skill".into(),
+            arguments: serde_json::json!({"name":"word-count"}),
+        };
+        let context = AgentToolContext {
+            state: &state,
+            thread: &thread,
+            provider: &provider,
+            toolset: &build,
+            sender: &sender,
+            cancellation: &CancellationToken::new(),
+        };
+        let (ok, skill, _) =
+            execute_agent_tool(&context, &call, &mut AgentToolRunState::default()).await;
+        assert!(ok);
+        assert!(skill.contains("plugin__word-count__count_words"));
+
+        let mut plan_notes = Vec::new();
+        let plan = agent_toolset(&state, Some(&project_dir), Mode::Plan, &mut plan_notes).await;
+        assert!(!plan.targets.contains_key("plugin__word-count__count_words"));
+        assert!(!plan.targets.contains_key("plugin_manager"));
+        assert!(plan.targets.contains_key("load_skill"));
+
+        let mut creator_notes = Vec::new();
+        let creator = agent_toolset(
+            &state,
+            Some(&project_dir),
+            Mode::Creator,
+            &mut creator_notes,
+        )
+        .await;
+        assert!(creator.targets.contains_key("plugin_manager"));
+        assert!(
+            creator
+                .targets
+                .contains_key("plugin__word-count__count_words")
+        );
+        let creator_prompt = agent_system_prompt(
+            &state,
+            &Thread {
+                mode: Mode::Creator,
+                ..thread.clone()
+            },
+        )
+        .await
+        .expect("creator prompt");
+        assert!(creator_prompt.contains("Creator mode: the user wants a Capri plugin. Load the plugin-development skill first, then build the plugin in .capri/plugins/<id>/ in this project, install it with plugin_manager, and test every new tool before you finish."));
+        let builtin_call = provider::ToolCall {
+            id: "builtin-skill".into(),
+            name: "load_skill".into(),
+            arguments: serde_json::json!({"name":"plugin-development"}),
+        };
+        let creator_thread = Thread {
+            mode: Mode::Creator,
+            ..thread.clone()
+        };
+        let context = AgentToolContext {
+            state: &state,
+            thread: &creator_thread,
+            provider: &provider,
+            toolset: &creator,
+            sender: &sender,
+            cancellation: &CancellationToken::new(),
+        };
+        let (ok, body, _) =
+            execute_agent_tool(&context, &builtin_call, &mut AgentToolRunState::default()).await;
+        assert!(ok);
+        assert!(body.contains("Capri plugin"));
+
+        crate::plugin::toggle(&store, "word-count", false)
+            .await
+            .expect("disable plugin");
+        let mut disabled_notes = Vec::new();
+        let disabled =
+            agent_toolset(&state, Some(&project_dir), Mode::Build, &mut disabled_notes).await;
+        assert!(
+            !disabled
+                .targets
+                .contains_key("plugin__word-count__count_words")
+        );
+    }
+
+    #[tokio::test]
+    async fn creator_plugin_manager_install_is_approved_and_can_be_denied() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let source = project.path().join(".capri/plugins/approval-plugin");
+        tokio::fs::create_dir_all(&source)
+            .await
+            .expect("plugin source");
+        let manifest = serde_json::json!({
+            "id":"approval-plugin",
+            "name":"Approval Plugin",
+            "version":"1.0.0",
+            "description":"Approval test plugin.",
+            "tools":[{
+                "name":"run",
+                "description":"Run a tool.",
+                "command":["cat"],
+                "input_schema":{"type":"object"}
+            }],
+            "skills":[],
+            "mcp":[],
+            "panels":[]
+        });
+        tokio::fs::write(
+            source.join("capri-plugin.json"),
+            serde_json::to_vec(&manifest).expect("manifest json"),
+        )
+        .await
+        .expect("write manifest");
+        let store = Store::open(data.path()).await.expect("store");
+        let mut thread = Thread::new(
+            "Thread".into(),
+            Some(project.path().to_string_lossy().into_owned()),
+            Vec::new(),
+        );
+        thread.id = "thread".into();
+        thread.mode = Mode::Creator;
+        store.state.lock().await.threads.push(thread.clone());
+        let state = AppState {
+            store: store.clone(),
+            client: reqwest::Client::new(),
+            running: Arc::new(Mutex::new(HashMap::new())),
+            approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        };
+        let provider = Provider {
+            id: "provider".into(),
+            kind: ProviderKind::Openai,
+            name: "Provider".into(),
+            enabled: true,
+            base_url: Some("http://127.0.0.1".into()),
+            api_key: None,
+            models: vec!["model".into()],
+            cli: None,
+        };
+        let mut notes = Vec::new();
+        let toolset = agent_toolset(
+            &state,
+            thread.project_dir.as_deref(),
+            Mode::Creator,
+            &mut notes,
+        )
+        .await;
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let task_state = state.clone();
+        let task_thread = thread.clone();
+        let task_toolset = toolset;
+        let task_sender = sender.clone();
+        let task_provider = provider.clone();
+        let task = tokio::spawn(async move {
+            let context = AgentToolContext {
+                state: &task_state,
+                thread: &task_thread,
+                provider: &task_provider,
+                toolset: &task_toolset,
+                sender: &task_sender,
+                cancellation: &CancellationToken::new(),
+            };
+            execute_agent_tool(
+                &context,
+                &provider::ToolCall {
+                    id: "install".into(),
+                    name: "plugin_manager".into(),
+                    arguments: serde_json::json!({
+                        "action":"install",
+                        "path":".capri/plugins/approval-plugin"
+                    }),
+                },
+                &mut AgentToolRunState::default(),
+            )
+            .await
+        });
+        let approval: Value = serde_json::from_str(
+            receiver
+                .recv()
+                .await
+                .expect("approval event")
+                .trim_start_matches("data: ")
+                .trim(),
+        )
+        .expect("approval json");
+        assert_eq!(approval["type"], "approval");
+        assert_eq!(
+            approval["args"]["manifest_summary"]["tools"][0]["argv"],
+            serde_json::json!(["cat"])
+        );
+        respond_bridge_approval(&state, "thread", "install", false)
+            .await
+            .expect("deny plugin install");
+        let (ok, output, refresh) = task.await.expect("plugin manager task");
+        assert!(!ok);
+        assert!(!refresh);
+        assert!(output.contains("declined"));
+        assert!(
+            crate::plugin::list(&store)
+                .await
+                .expect("plugins")
+                .is_empty()
+        );
+
+        let mut notes = Vec::new();
+        let toolset = agent_toolset(
+            &state,
+            thread.project_dir.as_deref(),
+            Mode::Creator,
+            &mut notes,
+        )
+        .await;
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let task_state = state.clone();
+        let task_thread = thread.clone();
+        let task_provider = provider.clone();
+        let task = tokio::spawn(async move {
+            let context = AgentToolContext {
+                state: &task_state,
+                thread: &task_thread,
+                provider: &task_provider,
+                toolset: &toolset,
+                sender: &sender,
+                cancellation: &CancellationToken::new(),
+            };
+            execute_agent_tool(
+                &context,
+                &provider::ToolCall {
+                    id: "install-approved".into(),
+                    name: "plugin_manager".into(),
+                    arguments: serde_json::json!({
+                        "action":"install",
+                        "path":".capri/plugins/approval-plugin"
+                    }),
+                },
+                &mut AgentToolRunState::default(),
+            )
+            .await
+        });
+        let _approval = receiver.recv().await.expect("install approval");
+        respond_bridge_approval(&state, "thread", "install-approved", true)
+            .await
+            .expect("approve plugin install");
+        let (ok, output, refresh) = task.await.expect("approved plugin manager task");
+        assert!(ok, "{output}");
+        assert!(refresh);
+        assert!(
+            crate::plugin::list(&store)
+                .await
+                .expect("installed plugins")
+                .iter()
+                .any(|plugin| plugin.id == "approval-plugin" && plugin.enabled)
+        );
+    }
+
+    #[tokio::test]
+    async fn creator_plugin_manager_rejects_paths_outside_the_project() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let store = Store::open(data.path()).await.expect("store");
+        let mut thread = Thread::new(
+            "Thread".into(),
+            Some(project.path().to_string_lossy().into_owned()),
+            Vec::new(),
+        );
+        thread.id = "thread".into();
+        thread.mode = Mode::Creator;
+        store.state.lock().await.threads.push(thread.clone());
+        let state = AppState {
+            store: store.clone(),
+            client: reqwest::Client::new(),
+            running: Arc::new(Mutex::new(HashMap::new())),
+            approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        };
+        let mut notes = Vec::new();
+        let toolset = agent_toolset(
+            &state,
+            thread.project_dir.as_deref(),
+            Mode::Creator,
+            &mut notes,
+        )
+        .await;
+        let provider = Provider {
+            id: "provider".into(),
+            kind: ProviderKind::Openai,
+            name: "Provider".into(),
+            enabled: true,
+            base_url: Some("http://127.0.0.1".into()),
+            api_key: None,
+            models: vec!["model".into()],
+            cli: None,
+        };
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let context = AgentToolContext {
+            state: &state,
+            thread: &thread,
+            provider: &provider,
+            toolset: &toolset,
+            sender: &sender,
+            cancellation: &CancellationToken::new(),
+        };
+        let (ok, output, _) = execute_agent_tool(
+            &context,
+            &provider::ToolCall {
+                id: "install".into(),
+                name: "plugin_manager".into(),
+                arguments: serde_json::json!({"action":"install","path":"../outside"}),
+            },
+            &mut AgentToolRunState::default(),
+        )
+        .await;
+        assert!(!ok);
+        assert!(output.contains("project-relative"));
+        assert!(
+            crate::plugin::list(&store)
+                .await
+                .expect("plugins")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn creator_install_exposes_the_plugin_tool_on_the_next_model_step() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let source = project.path().join(".capri/plugins/same-turn");
+        tokio::fs::create_dir_all(&source)
+            .await
+            .expect("plugin source");
+        let manifest = serde_json::json!({
+            "id":"same-turn",
+            "name":"Same Turn",
+            "version":"1.0.0",
+            "description":"Same turn test.",
+            "tools":[{
+                "name":"echo",
+                "description":"Echo JSON input.",
+                "command":["cat"],
+                "input_schema":{"type":"object"}
+            }],
+            "skills":[],
+            "mcp":[],
+            "panels":[]
+        });
+        tokio::fs::write(
+            source.join("capri-plugin.json"),
+            serde_json::to_vec(&manifest).expect("manifest json"),
+        )
+        .await
+        .expect("write manifest");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let saw_plugin_tool = Arc::new(AtomicBool::new(false));
+        let saw_thought_signature = Arc::new(AtomicBool::new(false));
+        let fake = Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let requests = Arc::clone(&requests);
+                let saw_plugin_tool = Arc::clone(&saw_plugin_tool);
+                let saw_thought_signature = Arc::clone(&saw_thought_signature);
+                move |Json(body): Json<Value>| {
+                    let step = requests.fetch_add(1, Ordering::SeqCst);
+                    if step == 1 {
+                        saw_plugin_tool.store(
+                            body["tools"].as_array().is_some_and(|tools| {
+                                tools.iter().any(|tool| {
+                                    tool["function"]["name"] == "plugin__same-turn__echo"
+                                })
+                            }),
+                            Ordering::SeqCst,
+                        );
+                        saw_thought_signature.store(
+                            body["messages"].as_array().is_some_and(|messages| {
+                                messages.iter().any(|message| {
+                                    message["role"] == "assistant"
+                                        && message["tool_calls"][0]["extra_content"]["google"]
+                                            ["thought_signature"]
+                                            == "opaque-signature"
+                                })
+                            }),
+                            Ordering::SeqCst,
+                        );
+                    }
+                    async move {
+                        let stream = match step {
+                            0 => r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"install","type":"function","extra_content":{"google":{"thought_signature":"opaque-signature"}},"function":{"name":"plugin_manager","arguments":"{\"action\":\"install\",\"path\":\".capri/plugins/same-turn\"}"}}]}}]}
+
+data: [DONE]
+
+"#,
+                            1 => r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"plugin-tool","type":"function","function":{"name":"plugin__same-turn__echo","arguments":"{\"value\":\"ok\"}"}}]}}]}
+
+data: [DONE]
+
+"#,
+                            _ => "data: {\"choices\":[{\"delta\":{\"content\":\"Plugin tested.\"}}]}\n\ndata: [DONE]\n\n",
+                        };
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(stream))
+                            .expect("fake response")
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, fake).await.expect("fake server");
+        });
+        let store = Store::open(data.path()).await.expect("store");
+        let route = vec![RouteEntry {
+            provider_id: "mock".into(),
+            model: "m".into(),
+        }];
+        let mut thread = Thread::new(
+            "Thread".into(),
+            Some(project.path().to_string_lossy().into_owned()),
+            route.clone(),
+        );
+        thread.id = "thread".into();
+        thread.mode = Mode::Creator;
+        thread.auto_approve = true;
+        thread
+            .messages
+            .push(stored_message("user", "user", "Install and test it."));
+        {
+            let mut stored = store.state.lock().await;
+            stored.providers.push(Provider {
+                id: "mock".into(),
+                kind: ProviderKind::Openai,
+                name: "Mock".into(),
+                enabled: true,
+                base_url: Some(format!("http://{address}/v1")),
+                api_key: None,
+                models: vec!["m".into()],
+                cli: None,
+            });
+            stored.threads.push(thread.clone());
+            store.save(&stored).await.expect("save fixture");
+        }
+        let state = AppState {
+            store: store.clone(),
+            client: reqwest::Client::new(),
+            running: Arc::new(Mutex::new(HashMap::new())),
+            approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        };
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        run_route(state, thread, route, sender, CancellationToken::new()).await;
+        assert!(saw_plugin_tool.load(Ordering::SeqCst));
+        assert!(saw_thought_signature.load(Ordering::SeqCst));
+        let stored = store.state.lock().await;
+        let assistant = stored.threads[0]
+            .messages
+            .last()
+            .expect("assistant response");
+        assert_eq!(assistant.content, "Plugin tested.");
+        assert!(
+            assistant
+                .tools
+                .iter()
+                .any(|tool| tool.name == "plugin__same-turn__echo" && tool.ok)
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn plugin_tool_waits_for_approval_and_returns_a_denial_to_the_model() {
+        let data = tempfile::tempdir().expect("data directory");
+        let store = Store::open(data.path()).await.expect("store");
+        let source = tempfile::tempdir().expect("plugin source");
+        let manifest = serde_json::json!({
+            "id":"approval-plugin",
+            "name":"Approval Plugin",
+            "version":"1.0.0",
+            "description":"Approval test plugin.",
+            "tools":[{
+                "name":"run",
+                "description":"Run an approved command.",
+                "command":["node","-e","process.stdout.write('ran')"],
+                "input_schema":{"type":"object"}
+            }],
+            "skills":[],
+            "mcp":[],
+            "panels":[]
+        });
+        tokio::fs::write(
+            source.path().join("capri-plugin.json"),
+            serde_json::to_vec(&manifest).expect("manifest json"),
+        )
+        .await
+        .expect("write manifest");
+        crate::plugin::install(&store, source.path(), false)
+            .await
+            .expect("install plugin");
+        crate::plugin::toggle(&store, "approval-plugin", true)
+            .await
+            .expect("enable plugin");
+
+        let mut thread = Thread::new(
+            "Thread".into(),
+            Some(source.path().to_string_lossy().into_owned()),
+            Vec::new(),
+        );
+        thread.id = "thread".into();
+        store.state.lock().await.threads.push(thread.clone());
+        let state = AppState {
+            store: store.clone(),
+            client: reqwest::Client::new(),
+            running: Arc::new(Mutex::new(HashMap::new())),
+            approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        };
+        let provider = Provider {
+            id: "provider".into(),
+            kind: ProviderKind::Openai,
+            name: "Provider".into(),
+            enabled: true,
+            base_url: Some("http://127.0.0.1".into()),
+            api_key: None,
+            models: vec!["model".into()],
+            cli: None,
+        };
+        let cancellation = CancellationToken::new();
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let task_state = state.clone();
+        let task_thread = thread.clone();
+        let task_project = thread.project_dir.clone().expect("project directory");
+        let task_provider = provider.clone();
+        let task_sender = sender.clone();
+        let task_cancellation = cancellation.clone();
+        let call = provider::ToolCall {
+            id: "call".into(),
+            name: "plugin__approval-plugin__run".into(),
+            arguments: serde_json::json!({}),
+        };
+        let task = tokio::spawn(async move {
+            let mut notes = Vec::new();
+            let toolset =
+                agent_toolset(&task_state, Some(&task_project), Mode::Build, &mut notes).await;
+            let context = AgentToolContext {
+                state: &task_state,
+                thread: &task_thread,
+                provider: &task_provider,
+                toolset: &toolset,
+                sender: &task_sender,
+                cancellation: &task_cancellation,
+            };
+            execute_agent_tool(&context, &call, &mut AgentToolRunState::default()).await
+        });
+        let approval: Value = serde_json::from_str(
+            receiver
+                .recv()
+                .await
+                .expect("approval event")
+                .trim_start_matches("data: ")
+                .trim(),
+        )
+        .expect("approval json");
+        assert_eq!(approval["type"], "approval");
+        assert_eq!(approval["name"], "plugin__approval-plugin__run");
+        respond_bridge_approval(&state, "thread", "call", false)
+            .await
+            .expect("deny plugin tool");
+        let (ok, output, _) = task.await.expect("tool task");
+        assert!(!ok);
+        assert!(output.contains("declined"));
+        let result: Value = serde_json::from_str(
+            receiver
+                .recv()
+                .await
+                .expect("tool result event")
+                .trim_start_matches("data: ")
+                .trim(),
+        )
+        .expect("tool result json");
+        assert_eq!(result["type"], "tool_result");
+        assert_eq!(result["ok"], false);
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("declined")
+        );
     }
 }

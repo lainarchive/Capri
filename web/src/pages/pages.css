@@ -10,6 +10,10 @@
 .pg-head {
   border-bottom: 1px solid var(--line-soft);
 }
+.plugin-manager > .pg-head .head-title {
+  font-size: 14px;
+  font-weight: 600;
+}
 .pg-sub {
   color: var(--quiet);
   font-size: 12px;
@@ -26,6 +30,9 @@
 }
 .pg-body.has-detail {
   grid-template-columns: minmax(0, 1fr) 320px;
+}
+.plugin-manager {
+  grid-template-rows: auto minmax(0, 1fr);
 }
 .pg-scroll {
   overflow-y: auto;
@@ -737,6 +744,60 @@
   gap: 10px 12px;
   align-items: start;
 }
+.pl-local-install {
+  margin: 16px 0;
+  padding: 14px;
+  border: 1px solid var(--line-soft);
+  border-radius: 12px;
+  background: var(--raise);
+  color: var(--ink);
+}
+.pl-local-install > label {
+  display: block;
+  margin-bottom: 8px;
+  color: var(--body);
+  font-size: 12px;
+  font-weight: 600;
+}
+.pl-local-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.pl-local-controls > input {
+  flex: 1 1 260px;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--ink);
+}
+.pl-local-replace {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.pl-local-details {
+  position: relative;
+  grid-column: 1 / -1;
+  padding: 12px 28px 4px 0;
+  border-top: 1px solid var(--line-soft);
+  color: var(--body);
+}
+.pl-local-details h3 {
+  margin: 10px 0 4px;
+  color: var(--ink);
+  font-size: 12px;
+}
+.pl-local-details p {
+  margin: 4px 0;
+  font-size: 12px;
+}
 .pl-card .pl-pic {
   grid-row: span 2;
 }
@@ -998,6 +1059,151 @@
 }
 .pl-sheet-btns {
   justify-content: flex-end;
+}
+
+.pl-local-content {
+  padding: 18px 28px 32px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  min-height: 0;
+}
+.pl-local-list {
+  width: min(100%, 760px);
+  margin: 0 auto;
+}
+.pl-local-row {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 16px 4px;
+  border-bottom: 1px solid var(--line);
+}
+.pl-local-main {
+  min-width: 0;
+  flex: 1;
+}
+.pl-local-name {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--ink);
+}
+.pl-local-name strong {
+  font-size: 13px;
+  font-weight: 620;
+}
+.pl-local-main > p {
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.pl-local-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.pl-local-menu {
+  position: relative;
+}
+.pl-local-dots {
+  min-width: 30px;
+  padding: 0 6px;
+  font-size: 19px;
+  line-height: 1;
+}
+.pl-local-menu-items {
+  display: grid;
+  gap: 2px;
+}
+.pl-local-menu-items button {
+  text-align: left;
+  padding: 7px 9px;
+  border-radius: var(--r-sm);
+  color: var(--body);
+}
+.pl-local-menu-items button:hover {
+  background: var(--raise2);
+  color: var(--ink);
+}
+.pl-local-empty {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-direction: column;
+  max-width: 480px;
+  margin: 12vh auto 0;
+  text-align: center;
+  padding: 28px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--side) 78%, transparent);
+}
+.pl-local-empty b {
+  color: var(--ink);
+  font-size: 14px;
+}
+.pl-local-empty span {
+  color: var(--muted);
+}
+.pl-local-status {
+  color: var(--quiet);
+  font-size: 11px;
+  text-align: right;
+  padding: 10px;
+}
+.pl-local-label {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  margin-bottom: 6px;
+}
+.pl-local-controls {
+  display: flex;
+  gap: 8px;
+}
+.pl-local-controls input {
+  flex: 1;
+  min-width: 0;
+  border-radius: var(--r);
+  border: 1px solid var(--line-strong);
+  background: var(--raise);
+  padding: 7px 9px;
+  color: var(--ink);
+}
+.pl-local-replace {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 12px 0;
+  color: var(--body);
+  font-size: 12px;
+}
+.pl-local-inspect {
+  width: min(620px, calc(100vw - 48px));
+  max-height: min(80vh, 760px);
+  overflow: auto;
+}
+.pl-local-inspect .pl-facts {
+  grid-template-columns: 95px minmax(0, 1fr);
+}
+.pl-local-inspect .pl-facts dd p + p {
+  margin-top: 4px;
+}
+@media (max-width: 680px) {
+  .pl-local-content {
+    padding: 12px 16px 24px;
+  }
+  .pl-local-row {
+    align-items: flex-start;
+    gap: 12px;
+  }
+  .pl-local-actions {
+    gap: 7px;
+  }
+  .pl-local-row .pl-tog {
+    flex: none;
+  }
 }
 
 /* ---- chat cards: what the bot made in this chat ---- */

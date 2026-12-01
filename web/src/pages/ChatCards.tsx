@@ -3,12 +3,10 @@
 // or Plugins page lists; omher keeps no copy of its own. Their actions are the pages' own: a chat message, the
 // bot's `cron.manage remove`, its `plugins.manage toggle`.
 import { useState } from "react";
-import type { Automation } from "../lib/protocol";
 import { botNames, chatTarget, useStore, type PluginAddedItem, type RoutineAddedItem } from "../state/store";
 import { t } from "../i18n";
 import { RunOnce } from "./RunOnce";
-import { Avatar, SourceIcon } from "../ui";
-import { deliverParts } from "./Automations";
+import { Avatar } from "../ui";
 import { addsOf } from "./Plugins";
 import { ClockIcon, PlugIcon } from "./icons";
 import { errorLine, nextWords, toSec } from "./kit";
@@ -24,8 +22,7 @@ export function RoutineAddedCard({ bot: key, item }: { bot: string; item: Routin
   // the freshest copy the Automations list has (a later pause or edit shows here too)
   const live = s.automations?.find((a) => a.bot === bot && a.id === item.routine_id);
   const gone = state === "undone";
-  const next = toSec(live?.next_run_at ?? item.next_run_at);
-  const asAuto = { bot, deliver: item.deliver, origin: item.origin } as Automation;
+  const next = toSec(live?.next_run ?? live?.next_run_at ?? item.next_run_at);
   const undo = async () => {
     setState("busy");
     setErr(null);
@@ -51,15 +48,6 @@ export function RoutineAddedCard({ bot: key, item }: { bot: string; item: Routin
         <dd>
           {scheduleWords(live?.schedule ?? item.schedule)}
           {next && !gone && <span className="mk-quiet"> · {t("auto.next", { when: nextWords(next) })}</span>}
-        </dd>
-        <dt>{t("card.deliver")}</dt>
-        <dd className="mk-dl">
-          {deliverParts(asAuto, s.bots).map((d, i) => (
-            <span key={i}>
-              {d.bot ? <Avatar bot={d.bot} size={14} /> : d.source ? <SourceIcon source={d.source} size={13} /> : null}
-              {d.text}
-            </span>
-          ))}
         </dd>
       </dl>
       {err && <p className="pg-err">{err}</p>}

@@ -1,3 +1,5 @@
+import { invoke } from "@tauri-apps/api/core";
+
 import type { BridgeError, BridgeEvent, EventName, EventOf, Op, OpParams, OpResult } from "./protocol";
 import { modeIsKnown, modeKnown, remoteOnly } from "../app/remote";
 import { t } from "../i18n";
@@ -9,13 +11,28 @@ export const DEFAULT_BRIDGE_URL = "ws://127.0.0.1:5308/?token=dev";
 
 /** The browser stand-in, configured endpoint or development default. */
 export async function resolveBridgeUrl(): Promise<string> {
-  const standIn = typeof window !== "undefined" ? (window as { __OMHER_BRIDGE_URL__?: () => Promise<string> }).__OMHER_BRIDGE_URL__ : undefined;
+  const host = typeof window !== "undefined"
+      ? (window as {
+          __CAPRI_BRIDGE_URL__?: () => Promise<string>;
+          __TAURI_INTERNALS__?: unknown;
+        })
+    : undefined;
+  const standIn = host?.__CAPRI_BRIDGE_URL__;
   if (standIn) return standIn();
-  const fromEnv = import.meta.env?.VITE_OMHER_BRIDGE as string | undefined;
-  return fromEnv || DEFAULT_BRIDGE_URL;
+  if (host?.__TAURI_INTERNALS__) return invoke<string>("capri_bridge_endpoint");
+  const fromEnv = import.meta.env?.VITE_CAPRI_BRIDGE as string | undefined;
+  if (fromEnv) return fromEnv;
+  if (typeof window !== "undefined" && /^https?:$/.test(window.location.protocol)) {
+    const scheme = window.location.protocol === "https:" ? "wss" : "ws";
+    const token = new URLSearchParams(window.location.search).get("token");
+    return `${scheme}://${window.location.host}/bridge${token === null ? "" : `?token=${encodeURIComponent(token)}`}`;
+  }
+  return DEFAULT_BRIDGE_URL;
 }
 
-type Pending = { resolve: (v: never) => void; reject: (e: BridgeError) => void };
+const REQUEST_TIMEOUT_MS = 30_000;
+
+type Pending = { resolve: (v: never) => void; reject: (e: BridgeError) => void; timer: ReturnType<typeof setTimeout> };
 type Handler<K extends EventName> = (ev: EventOf<K>) => void;
 
 export interface BridgeOptions {
@@ -81,8 +98,31 @@ export class BridgeClient {
     }
     const id = `r${++this.seq}`;
     return new Promise<OpResult<K>>((resolve, reject) => {
-      this.pending.set(id, { resolve: resolve as (v: never) => void, reject });
-      ws.send(JSON.stringify({ ...(params ?? {}), id, op }));
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject({ code: "timeout", message: "Bridge request timed out after 30 seconds." });
+      }, REQUEST_TIMEOUT_MS);
+      this.pending.set(id, { resolve: resolve as (v: never) => void, reject, timer });
+      try {
+        const wireParams = { ...(params ?? {}) } as Record<string, unknown>;
+        if (op.startsWith("plugins.") && typeof wireParams.id === "string") {
+          wireParams.plugin_id = wireParams.id;
+          delete wireParams.id;
+        }
+        if (op.startsWith("apps.") && typeof wireParams.id === "string") {
+          wireParams.app_id = wireParams.id;
+          delete wireParams.id;
+        }
+        if (op.startsWith("automations.") && typeof wireParams.id === "string") {
+          wireParams.automation_id = wireParams.id;
+          delete wireParams.id;
+        }
+        ws.send(JSON.stringify({ ...wireParams, id, op }));
+      } catch {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject({ code: "send_failed", message: "Could not send bridge request." });
+      }
     });
   }
 
@@ -164,7 +204,10 @@ export class BridgeClient {
   private failPending(err: BridgeError) {
     const all = [...this.pending.values()];
     this.pending.clear();
-    for (const p of all) p.reject(err);
+    for (const p of all) {
+      clearTimeout(p.timer);
+      p.reject(err);
+    }
   }
 
   private onFrame(raw: string) {
@@ -187,6 +230,7 @@ export class BridgeClient {
       const p = this.pending.get(msg.id);
       if (!p) return;
       this.pending.delete(msg.id);
+      clearTimeout(p.timer);
       if (msg.ok) p.resolve(msg.result as never);
       else p.reject((msg.error as BridgeError) ?? { code: "unknown", message: "request failed" });
     }

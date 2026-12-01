@@ -1,0 +1,3112 @@
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::Path,
+    sync::Arc,
+};
+
+use axum::{
+    extract::{
+        Extension, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderMap, StatusCode, Uri, header::{HOST, ORIGIN}},
+    response::{IntoResponse, Response},
+};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, mpsc, oneshot};
+use uuid::Uuid;
+
+use crate::{
+    api::{AppState, PostMessage},
+    plugin,
+    store::{Agent, Image, Mode, RouteEntry, Store, Thread},
+};
+
+type BridgeError = (&'static str, String);
+
+#[derive(Clone, Default)]
+struct BridgeRuntime {
+    inner: Arc<Mutex<RuntimeState>>,
+}
+
+#[derive(Default)]
+struct RuntimeState {
+    active: HashSet<String>,
+    queued: HashMap<String, VecDeque<QueuedMessage>>,
+    attachments: HashMap<String, StagedAttachment>,
+}
+
+struct QueuedMessage {
+    id: String,
+    bot: String,
+    text: String,
+    attachments: Vec<String>,
+    images: Vec<Image>,
+}
+
+struct StagedAttachment {
+    thread_id: String,
+    path: Option<String>,
+    image: Option<Image>,
+}
+
+struct PendingTurn {
+    bot: String,
+    thread_id: String,
+    receiver: tokio::sync::mpsc::UnboundedReceiver<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct BridgeAccess {
+    pub(crate) access_token: Option<String>,
+}
+
+pub(crate) async fn upgrade(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+    access: Option<Extension<BridgeAccess>>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let mut origins = headers.get_all(ORIGIN).iter();
+    let origin = origins.next();
+    let allowed = match origin {
+        None => true,
+        Some(value) => {
+            origins.next().is_none()
+                && value.to_str().ok().is_some_and(|origin| {
+                    bridge_origin_allowed(
+                        origin,
+                        headers.get(HOST).and_then(|host| host.to_str().ok()),
+                        uri.query(),
+                        access
+                            .as_ref()
+                            .and_then(|Extension(access)| access.access_token.as_deref()),
+                    )
+                })
+        }
+    };
+    if !allowed {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    upgrade.on_upgrade(move |socket| run(state, socket))
+}
+
+fn bridge_origin_allowed(
+    origin: &str,
+    request_host: Option<&str>,
+    query: Option<&str>,
+    access_token: Option<&str>,
+) -> bool {
+    let Ok(origin) = url::Url::parse(origin) else {
+        return false;
+    };
+    let host = origin.host();
+    let tauri_local = match host {
+        Some(url::Host::Domain(host)) if host.eq_ignore_ascii_case("localhost") => {
+            origin.scheme() == "tauri"
+        }
+        Some(url::Host::Domain(host)) if host.eq_ignore_ascii_case("tauri.localhost") => {
+            matches!(origin.scheme(), "http" | "https")
+        }
+        _ => false,
+    };
+    if tauri_local
+        || request_host.is_some_and(|host| origin_matches_request_host(&origin, host))
+    {
+        return true;
+    }
+    let loopback = match host {
+        Some(url::Host::Ipv4(host)) => host.is_loopback(),
+        Some(url::Host::Ipv6(host)) => host.is_loopback(),
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    loopback
+        && access_token.is_none_or(|token| {
+            query.is_some_and(|query| {
+                url::form_urlencoded::parse(query.as_bytes())
+                    .any(|(key, value)| key == "token" && value == token)
+            })
+        })
+}
+
+fn origin_matches_request_host(origin: &url::Url, request_host: &str) -> bool {
+    if !matches!(origin.scheme(), "http" | "https") {
+        return false;
+    }
+    let Ok(request_host) = request_host.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    let Some(origin_host) = origin.host_str() else {
+        return false;
+    };
+    let request_host_name = request_host.host();
+    let default_port = match origin.scheme() {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => None,
+    };
+    normalize_authority_host(origin_host).eq_ignore_ascii_case(normalize_authority_host(request_host_name))
+        && origin.port().or(default_port)
+            == request_host.port_u16().or(default_port)
+}
+
+fn normalize_authority_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+async fn run(state: AppState, socket: WebSocket) {
+    let (mut sink, mut stream) = socket.split();
+    let (outgoing, mut messages) = mpsc::unbounded_channel::<Message>();
+    let mut events = state.store.subscribe_events();
+    let event_outgoing = outgoing.clone();
+    let (stop_events, mut stop_receiver) = oneshot::channel();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_receiver => break,
+                event = events.recv() => match event {
+                    Ok(event) => {
+                        if send_frame(&event_outgoing, event).is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Some(message) = messages.recv().await {
+            if sink.send(message).await.is_err() {
+                break;
+            }
+        }
+    });
+    let runtime = BridgeRuntime::default();
+    while let Some(Ok(Message::Text(text))) = stream.next().await {
+        let request: Value = match serde_json::from_str(&text) {
+            Ok(request) => request,
+            Err(_) => {
+                if send_frame(
+                    &outgoing,
+                    json!({"error":{"code":"bad_request","message":"Invalid JSON request."}}),
+                )
+                .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let op = request.get("op").and_then(Value::as_str).unwrap_or("");
+        let (result, pending) = if op == "chat.send" {
+            let result = prepare_send(&state, &runtime, &outgoing, &request).await;
+            match result {
+                Ok((result, pending)) => (Ok(result), pending),
+                Err(error) => (Err(error), None),
+            }
+        } else if op == "chat.steer" {
+            (steer(&state, &runtime, &outgoing, &request).await, None)
+        } else {
+            (
+                dispatch(&state, &runtime, &outgoing, op, &request).await,
+                None,
+            )
+        };
+        let frame = match result {
+            Ok(result) => json!({"id":id,"ok":true,"result":result}),
+            Err((code, message)) => {
+                json!({"id":id,"ok":false,"error":{"code":code,"message":message}})
+            }
+        };
+        if send_frame(&outgoing, frame).is_err() {
+            break;
+        }
+        if let Some(pending) = pending {
+            tokio::spawn(run_turns(
+                state.clone(),
+                runtime.clone(),
+                outgoing.clone(),
+                pending,
+            ));
+        }
+    }
+    let active = runtime
+        .inner
+        .lock()
+        .await
+        .active
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    for thread_id in active {
+        crate::api::interrupt_bridge_thread(&state, &thread_id).await;
+    }
+    let _ = stop_events.send(());
+}
+
+fn send_frame(
+    outgoing: &mpsc::UnboundedSender<Message>,
+    frame: Value,
+) -> Result<(), mpsc::error::SendError<Message>> {
+    outgoing.send(Message::Text(frame.to_string().into()))
+}
+
+fn send_event(outgoing: &mpsc::UnboundedSender<Message>, event: Value) -> bool {
+    send_frame(outgoing, event).is_ok()
+}
+
+async fn prepare_send(
+    state: &AppState,
+    runtime: &BridgeRuntime,
+    outgoing: &mpsc::UnboundedSender<Message>,
+    request: &Value,
+) -> Result<(Value, Option<PendingTurn>), BridgeError> {
+    let bot = bot_param(request)?;
+    let text = request
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let thread_id = chat_thread_id(
+        state,
+        &bot,
+        request.get("session").and_then(Value::as_str),
+        true,
+    )
+    .await?;
+    if request.get("session").and_then(Value::as_str).is_none() {
+        let mut stored = state.store.state.lock().await;
+        let route = stored.providers.iter().find(|provider| provider.enabled).map(|provider| {
+            RouteEntry {
+                provider_id: provider.id.clone(),
+                model: provider.models.first().cloned().unwrap_or_default(),
+            }
+        });
+        if let Some(thread) = stored
+            .threads
+            .iter_mut()
+            .find(|thread| thread.id == thread_id && thread.title == "Bot Chat")
+            && thread.route.is_empty()
+            && let Some(route) = route
+        {
+            thread.route.push(route);
+            state
+                .store
+                .save(&stored)
+                .await
+                .map_err(|error| ("internal", error.to_string()))?;
+        }
+    }
+    let input_id = Uuid::new_v4().to_string();
+    let attachment_ids = request
+        .get("attachment_ids")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if text.trim().is_empty() && attachment_ids.is_empty() {
+        return Err((
+            "bad_request",
+            "Message text or an attachment is required.".into(),
+        ));
+    }
+    if runtime.inner.lock().await.active.contains(&thread_id)
+        && request.get("queued").and_then(Value::as_bool) != Some(true)
+    {
+        return Err(("busy", "This chat is already running.".into()));
+    }
+    let (attachments, images) = take_attachments(runtime, &thread_id, &attachment_ids).await?;
+    {
+        let mut inner = runtime.inner.lock().await;
+        if inner.active.contains(&thread_id) {
+            inner
+                .queued
+                .entry(thread_id.clone())
+                .or_default()
+                .push_back(QueuedMessage {
+                    id: input_id.clone(),
+                    bot: bot.clone(),
+                    text,
+                    attachments,
+                    images,
+                });
+            let mut queued = json!({"event":"message.queued","bot":bot,"id":input_id});
+            if request.get("session").and_then(Value::as_str).is_some() {
+                queued["session"] = json!(thread_id);
+            }
+            send_event(outgoing, queued);
+            return Ok((json!({"input_id":input_id,"paused":true}), None));
+        }
+    }
+    let post = PostMessage {
+        content: text.clone(),
+        route: None,
+        replace_from: None,
+        attachments,
+        images,
+    };
+    let receiver = crate::api::start_bridge_message(state, &thread_id, post)
+        .await
+        .map_err(|error| ("bad_request", error))?;
+    if request.get("session").and_then(Value::as_str).is_some() && !text.trim().is_empty() {
+        let title = text
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(80)
+            .collect::<String>();
+        if !title.is_empty() {
+            let mut stored = state.store.state.lock().await;
+            if let Some(thread) = stored
+                .threads
+                .iter_mut()
+                .find(|thread| thread.id == thread_id)
+                && matches!(thread.title.as_str(), "" | "New Chat")
+            {
+                thread.title = title.clone();
+                state
+                    .store
+                    .save(&stored)
+                    .await
+                    .map_err(|error| ("internal", error.to_string()))?;
+                send_event(
+                    outgoing,
+                    json!({
+                        "event":"session.title","bot":bot,"session":thread_id,"title":title
+                    }),
+                );
+            }
+        }
+    }
+    runtime.inner.lock().await.active.insert(thread_id.clone());
+    Ok((
+        json!({"input_id":input_id}),
+        Some(PendingTurn {
+            bot,
+            thread_id,
+            receiver,
+        }),
+    ))
+}
+
+async fn take_attachments(
+    runtime: &BridgeRuntime,
+    thread_id: &str,
+    ids: &[String],
+) -> Result<(Vec<String>, Vec<Image>), BridgeError> {
+    let mut inner = runtime.inner.lock().await;
+    for id in ids {
+        if !inner
+            .attachments
+            .get(id)
+            .is_some_and(|attachment| attachment.thread_id == thread_id)
+        {
+            return Err(("not_found", "Attachment not found for this chat.".into()));
+        }
+    }
+    let mut files = Vec::new();
+    let mut images = Vec::new();
+    for id in ids {
+        if let Some(attachment) = inner.attachments.remove(id) {
+            if let Some(path) = attachment.path {
+                files.push(path);
+            }
+            if let Some(image) = attachment.image {
+                images.push(image);
+            }
+        }
+    }
+    Ok((files, images))
+}
+
+async fn attach(
+    state: &AppState,
+    runtime: &BridgeRuntime,
+    request: &Value,
+) -> Result<Value, BridgeError> {
+    let bot = bot_param(request)?;
+    let thread_id = chat_thread_id(
+        state,
+        &bot,
+        request.get("session").and_then(Value::as_str),
+        true,
+    )
+    .await?;
+    let kind = request
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|kind| matches!(*kind, "image" | "pdf" | "file"))
+        .ok_or((
+            "bad_request",
+            "Attachment kind must be image, pdf, or file.".into(),
+        ))?;
+    let name = request
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .ok_or(("bad_request", "Attachment name is required.".into()))?;
+    let safe_name = Path::new(name)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty() && name != "." && name != "..")
+        .ok_or(("bad_request", "Attachment name is invalid.".into()))?;
+    let data = request
+        .get("data_base64")
+        .and_then(Value::as_str)
+        .ok_or(("bad_request", "Attachment data is required.".into()))?;
+    if data.len() > 28 * 1024 * 1024 {
+        return Err((
+            "bad_request",
+            "Attachments must be no larger than 20 MB.".into(),
+        ));
+    }
+    let bytes = decode_base64(data)?;
+    if bytes.len() > 20 * 1024 * 1024 {
+        return Err((
+            "bad_request",
+            "Attachments must be no larger than 20 MB.".into(),
+        ));
+    }
+    let attachment_id = Uuid::new_v4().to_string();
+    let (path, image, ref_text) = if kind == "image" {
+        let media_type = match Path::new(&safe_name)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            _ => {
+                return Err((
+                    "bad_request",
+                    "Images must be PNG, JPEG, GIF, or WebP.".into(),
+                ));
+            }
+        };
+        (
+            None,
+            Some(Image {
+                media_type: media_type.into(),
+                data: data.to_owned(),
+            }),
+            String::new(),
+        )
+    } else {
+        let project_dir = {
+            let stored = state.store.state.lock().await;
+            stored
+                .threads
+                .iter()
+                .find(|thread| thread.id == thread_id)
+                .and_then(|thread| thread.project_dir.clone())
+                .ok_or((
+                    "bad_request",
+                    "Attachments require a project folder.".into(),
+                ))?
+        };
+        let root = tokio::fs::canonicalize(&project_dir)
+            .await
+            .map_err(|_| ("bad_request", "Project folder not found.".into()))?;
+        let relative = format!(".capri-{}-{safe_name}", attachment_id);
+        let destination = root.join(&relative);
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&destination)
+            .await
+            .map_err(|_| ("internal", "Could not stage attachment.".into()))?;
+        use tokio::io::AsyncWriteExt;
+        file.write_all(&bytes)
+            .await
+            .map_err(|_| ("internal", "Could not stage attachment.".into()))?;
+        (Some(relative.clone()), None, format!("@file:{relative}"))
+    };
+    runtime.inner.lock().await.attachments.insert(
+        attachment_id.clone(),
+        StagedAttachment {
+            thread_id,
+            path,
+            image,
+        },
+    );
+    Ok(json!({
+        "kind":kind,
+        "name":safe_name,
+        "text":format!("[User attached {kind}: {safe_name}]"),
+        "ref_text":ref_text,
+        "attachment_id":attachment_id
+    }))
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, BridgeError> {
+    if !input.len().is_multiple_of(4) || !input.is_ascii() {
+        return Err(("bad_request", "Attachment data is not valid base64.".into()));
+    }
+    let mut decoded = Vec::with_capacity(input.len() / 4 * 3);
+    for (index, chunk) in input.as_bytes().as_chunks::<4>().0.iter().enumerate() {
+        let last = index + 1 == input.len() / 4;
+        if chunk[0] == b'=' || chunk[1] == b'=' {
+            return Err(("bad_request", "Attachment data is not valid base64.".into()));
+        }
+        let a = base64_value(chunk[0])
+            .ok_or(("bad_request", "Attachment data is not valid base64.".into()))?;
+        let b = base64_value(chunk[1])
+            .ok_or(("bad_request", "Attachment data is not valid base64.".into()))?;
+        let c = if chunk[2] == b'=' {
+            if !last || chunk[3] != b'=' {
+                return Err(("bad_request", "Attachment data is not valid base64.".into()));
+            }
+            0
+        } else {
+            base64_value(chunk[2])
+                .ok_or(("bad_request", "Attachment data is not valid base64.".into()))?
+        };
+        let d = if chunk[3] == b'=' {
+            if !last {
+                return Err(("bad_request", "Attachment data is not valid base64.".into()));
+            }
+            0
+        } else {
+            base64_value(chunk[3])
+                .ok_or(("bad_request", "Attachment data is not valid base64.".into()))?
+        };
+        if (chunk[2] == b'=' && b & 0x0f != 0) || (chunk[3] == b'=' && c & 0x03 != 0) {
+            return Err(("bad_request", "Attachment data is not valid base64.".into()));
+        }
+        decoded.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            decoded.push((b << 4) | (c >> 2));
+        }
+        if chunk[3] != b'=' {
+            decoded.push((c << 6) | d);
+        }
+    }
+    Ok(decoded)
+}
+
+fn base64_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+async fn steer(
+    state: &AppState,
+    runtime: &BridgeRuntime,
+    outgoing: &mpsc::UnboundedSender<Message>,
+    request: &Value,
+) -> Result<Value, BridgeError> {
+    let bot = bot_param(request)?;
+    let thread_id = chat_thread_id(
+        state,
+        &bot,
+        request.get("session").and_then(Value::as_str),
+        false,
+    )
+    .await?;
+    let text = request
+        .get("text")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .ok_or(("bad_request", "Message text is required.".into()))?
+        .to_owned();
+    let id = Uuid::new_v4().to_string();
+    let queued = {
+        let mut inner = runtime.inner.lock().await;
+        if !inner.active.contains(&thread_id) {
+            false
+        } else {
+            inner
+                .queued
+                .entry(thread_id.clone())
+                .or_default()
+                .push_back(QueuedMessage {
+                    id: id.clone(),
+                    bot: bot.clone(),
+                    text,
+                    attachments: Vec::new(),
+                    images: Vec::new(),
+                });
+            true
+        }
+    };
+    if queued {
+        let mut event = json!({"event":"message.queued","bot":bot,"id":id});
+        if request.get("session").and_then(Value::as_str).is_some() {
+            event["session"] = json!(thread_id);
+        }
+        send_event(outgoing, event);
+        Ok(json!({"status":"queued"}))
+    } else {
+        Ok(json!({"status":"rejected"}))
+    }
+}
+
+async fn run_turns(
+    state: AppState,
+    runtime: BridgeRuntime,
+    outgoing: mpsc::UnboundedSender<Message>,
+    mut pending: PendingTurn,
+) {
+    let is_main = is_main_thread(&state, &pending.thread_id).await;
+    loop {
+        let mut started = json!({"event":"turn.start","bot":pending.bot});
+        let mut status =
+            json!({"event":"bot.status","bot":pending.bot,"status":"online","running":true});
+        if !is_main {
+            started["session"] = json!(pending.thread_id);
+            status["session"] = json!(pending.thread_id);
+        }
+        if !send_event(&outgoing, started) {
+            crate::api::interrupt_bridge_thread(&state, &pending.thread_id).await;
+            break;
+        }
+        send_event(&outgoing, status);
+        let mut ended = false;
+        let mut tool_names = HashMap::new();
+        while let Some(chunk) = pending.receiver.recv().await {
+            for line in chunk.lines() {
+                let Some(data) = line.strip_prefix("data: ") else {
+                    continue;
+                };
+                let Ok(source) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                for event in translate_core_event(&pending.bot, &source, &mut tool_names) {
+                    let mut event = event;
+                    if event.get("event").and_then(Value::as_str) == Some("turn.end")
+                        && !finish_open_tools(
+                            &outgoing,
+                            &pending.bot,
+                            &pending.thread_id,
+                            is_main,
+                            &mut tool_names,
+                        )
+                    {
+                        crate::api::interrupt_bridge_thread(&state, &pending.thread_id).await;
+                        return;
+                    }
+                    if !is_main {
+                        event["session"] = json!(pending.thread_id);
+                    }
+                    ended |= event.get("event").and_then(Value::as_str) == Some("turn.end");
+                    if !send_event(&outgoing, event) {
+                        crate::api::interrupt_bridge_thread(&state, &pending.thread_id).await;
+                        return;
+                    }
+                }
+            }
+        }
+        if !ended {
+            if !finish_open_tools(
+                &outgoing,
+                &pending.bot,
+                &pending.thread_id,
+                is_main,
+                &mut tool_names,
+            ) {
+                break;
+            }
+            let message = "The chat stream ended before the turn completed.".to_owned();
+            let mut message_event =
+                json!({"event":"message","bot":pending.bot,"id":"error-1","text":message});
+            let mut end_event = json!({
+                "event":"turn.end","bot":pending.bot,"outcome":"error","error":message
+            });
+            if !is_main {
+                message_event["session"] = json!(pending.thread_id);
+                end_event["session"] = json!(pending.thread_id);
+            }
+            send_event(&outgoing, message_event);
+            send_event(&outgoing, end_event);
+        }
+        let next = {
+            let mut inner = runtime.inner.lock().await;
+            let next = inner
+                .queued
+                .get_mut(&pending.thread_id)
+                .and_then(VecDeque::pop_front);
+            if inner
+                .queued
+                .get(&pending.thread_id)
+                .is_some_and(VecDeque::is_empty)
+            {
+                inner.queued.remove(&pending.thread_id);
+            }
+            if next.is_none() {
+                inner.active.remove(&pending.thread_id);
+            }
+            next
+        };
+        let Some(next) = next else {
+            let mut status = json!({
+                "event":"bot.status","bot":pending.bot,"status":"online","running":false
+            });
+            if !is_main {
+                status["session"] = json!(pending.thread_id);
+            }
+            send_event(&outgoing, status);
+            break;
+        };
+        let mut taken = json!({"event":"message.taken","bot":next.bot,"id":next.id});
+        if !is_main {
+            taken["session"] = json!(pending.thread_id);
+        }
+        send_event(&outgoing, taken);
+        let receiver = match crate::api::start_bridge_message(
+            &state,
+            &pending.thread_id,
+            PostMessage {
+                content: next.text,
+                route: None,
+                replace_from: None,
+                attachments: next.attachments,
+                images: next.images,
+            },
+        )
+        .await
+        {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                let mut message_event =
+                    json!({"event":"message","bot":next.bot,"id":"error-1","text":error});
+                let mut end_event =
+                    json!({"event":"turn.end","bot":next.bot,"outcome":"error","error":error});
+                if !is_main {
+                    message_event["session"] = json!(pending.thread_id);
+                    end_event["session"] = json!(pending.thread_id);
+                }
+                send_event(&outgoing, message_event);
+                send_event(&outgoing, end_event);
+                continue;
+            }
+        };
+        pending = PendingTurn {
+            bot: next.bot,
+            thread_id: pending.thread_id,
+            receiver,
+        };
+    }
+}
+
+fn finish_open_tools(
+    outgoing: &mpsc::UnboundedSender<Message>,
+    bot: &str,
+    thread_id: &str,
+    is_main: bool,
+    tool_names: &mut HashMap<String, String>,
+) -> bool {
+    for (tool_id, name) in tool_names.drain() {
+        let mut event = json!({
+            "event":"tool.end","bot":bot,"tool_id":tool_id,"name":name,
+            "ok":false,"ms":0,"error":"The turn ended before this tool completed."
+        });
+        if !is_main {
+            event["session"] = json!(thread_id);
+        }
+        if !send_event(outgoing, event) {
+            return false;
+        }
+    }
+    true
+}
+
+async fn is_main_thread(state: &AppState, thread_id: &str) -> bool {
+    state
+        .store
+        .state
+        .lock()
+        .await
+        .threads
+        .iter()
+        .any(|thread| thread.id == thread_id && thread.title == "Bot Chat")
+}
+
+async fn chat_thread_id(
+    state: &AppState,
+    bot: &str,
+    session: Option<&str>,
+    create: bool,
+) -> Result<String, BridgeError> {
+    let agent = find_agent(&state.store, bot.to_owned()).await?;
+    let mut stored = state.store.state.lock().await;
+    if let Some(session) = session {
+        return stored
+            .threads
+            .iter()
+            .find(|thread| {
+                thread.id == session && thread.agent_id.as_deref() == Some(agent.id.as_str())
+            })
+            .map(|thread| thread.id.clone())
+            .ok_or(("not_found", "Chat not found.".into()));
+    }
+    if let Some(thread) = stored.threads.iter().find(|thread| {
+        thread.agent_id.as_deref() == Some(agent.id.as_str()) && thread.title == "Bot Chat"
+    }) {
+        return Ok(thread.id.clone());
+    }
+    if !create {
+        return Err(("not_found", "Main chat does not exist.".into()));
+    }
+    let route = stored
+        .providers
+        .iter()
+        .find(|provider| provider.enabled)
+        .map(|provider| {
+            vec![RouteEntry {
+                provider_id: provider.id.clone(),
+                model: provider.models.first().cloned().unwrap_or_default(),
+            }]
+        })
+        .unwrap_or_default();
+    let project_dir = std::env::current_dir()
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned());
+    let mut thread = Thread::new("Bot Chat".into(), project_dir, route);
+    thread.agent_id = Some(agent.id);
+    let id = thread.id.clone();
+    stored.threads.push(thread);
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| ("internal", error.to_string()))?;
+    Ok(id)
+}
+
+async fn dispatch(
+    state: &AppState,
+    runtime: &BridgeRuntime,
+    outgoing: &mpsc::UnboundedSender<Message>,
+    op: &str,
+    request: &Value,
+) -> Result<Value, BridgeError> {
+    match op {
+        "hello" => Ok(json!({
+            "bridge":"real",
+            "version":env!("CARGO_PKG_VERSION"),
+            "hermes":{"home":"","version":"Capri"}
+        })),
+        "bots.list" => bots_list(&state.store, runtime).await,
+        "bots.info" => {
+            let agent = find_agent(&state.store, bot_param(request)?).await?;
+            Ok(json!({
+                "places":{},"first_active":null,"last_active":null,
+                "skills":0,"routines":0,"description":agent.system_prompt,"sessions":0
+            }))
+        }
+        "bots.create" => {
+            let name = request
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+                .ok_or(("bad_request", "A bot name is required.".into()))?;
+            let mut stored = state.store.state.lock().await;
+            let agent = Agent {
+                id: Uuid::new_v4().to_string(),
+                name: name.trim().to_owned(),
+                system_prompt: request
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+            };
+            stored.agents.push(agent.clone());
+            state
+                .store
+                .save(&stored)
+                .await
+                .map_err(|error| ("internal", error.to_string()))?;
+            Ok(json!({"outcome":"ok","bot":agent.id}))
+        }
+        "bots.rename" => {
+            let name = request
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+                .ok_or(("bad_request", "A bot name is required.".into()))?;
+            let bot = bot_param(request)?;
+            let mut stored = state.store.state.lock().await;
+            let agent = stored
+                .agents
+                .iter_mut()
+                .find(|agent| agent.id == bot || agent.name == bot)
+                .ok_or(("not_found", "Bot not found.".into()))?;
+            agent.name = name.trim().to_owned();
+            let display_name = agent.name.clone();
+            state
+                .store
+                .save(&stored)
+                .await
+                .map_err(|error| ("internal", error.to_string()))?;
+            Ok(json!({"display_name":display_name}))
+        }
+        "bots.delete" => {
+            let bot = bot_param(request)?;
+            if request.get("confirm").and_then(Value::as_str) != Some(bot.as_str()) {
+                return Err((
+                    "bad_request",
+                    "Bot deletion confirmation did not match.".into(),
+                ));
+            }
+            let mut stored = state.store.state.lock().await;
+            let old_len = stored.agents.len();
+            let agent_id = stored
+                .agents
+                .iter()
+                .find(|agent| agent.id == bot || agent.name == bot)
+                .map(|agent| agent.id.clone())
+                .ok_or(("not_found", "Bot not found.".into()))?;
+            stored.agents.retain(|agent| agent.id != agent_id);
+            if old_len == 1 {
+                stored.agents.push(default_agent());
+            }
+            state
+                .store
+                .save(&stored)
+                .await
+                .map_err(|error| ("internal", error.to_string()))?;
+            Ok(json!({"outcome":"ok","bot":bot}))
+        }
+        "bots.ready" => {
+            let agent = find_agent(&state.store, bot_param(request)?).await?;
+            let model = main_route(&state.store, &agent.id).await;
+            let provider = model
+                .as_ref()
+                .and_then(|route| route.first())
+                .map(|route| route.provider_id.clone())
+                .unwrap_or_default();
+            let model_name = model
+                .as_ref()
+                .and_then(|route| route.first())
+                .map(|route| route.model.clone())
+                .unwrap_or_default();
+            Ok(json!({"ok":!provider.is_empty(),"provider":provider,"model":model_name,"error":""}))
+        }
+        "models.options" => models_options(state, bot_param(request)?).await,
+        "fallback.get" => fallback_get(state, bot_param(request)?).await,
+        "fallback.set" => fallback_set(state, request).await,
+        "voice.info" => Ok(crate::api::bridge_voice_info(state).await),
+        "voice.transcribe" => {
+            let data = request
+                .get("data_base64")
+                .and_then(Value::as_str)
+                .ok_or(("bad_request", "Audio data is required.".into()))?;
+            let mime = request
+                .get("mime")
+                .and_then(Value::as_str)
+                .ok_or(("bad_request", "Audio MIME type is required.".into()))?;
+            crate::api::bridge_voice_transcribe(state, data, mime)
+                .await
+                .map_err(|error| ("upstream", error))
+        }
+        "usage.read" => usage_read(state, request).await,
+        "panel.diff" => turn_diff(state, request).await,
+        "chat.undo" => undo_chat_turn(state, runtime, request).await,
+        "commands.list" => Ok(json!({"commands":[
+            {"name":"new","description":"Start a new chat","prefix":"/"},
+            {"name":"model","description":"Change the model","prefix":"/"},
+            {"name":"plan","description":"Switch to Plan mode","prefix":"/"},
+            {"name":"build","description":"Switch to Build mode","prefix":"/"},
+            {"name":"creator","description":"Switch to Creator mode","prefix":"/"},
+            {"name":"compact","description":"Compact the conversation","prefix":"/"},
+            {"name":"rewind","description":"Rewind the last turn","prefix":"/"}
+        ]})),
+        "skills.list" => skills_list(state, request).await,
+        "chat.open" => {
+            let mut opened = chat_open(state, request).await?;
+            if let Some(session) = opened.get("session_id").and_then(Value::as_str) {
+                opened["running"] = json!(runtime.inner.lock().await.active.contains(session));
+            }
+            Ok(opened)
+        }
+        "thread.list" => thread_list(state, runtime, request).await,
+        "thread.create" => thread_create(state, request).await,
+        "thread.open" => thread_open(state, runtime, request).await,
+        "thread.remove" => thread_remove(state, runtime, request).await,
+        "chat.interrupt" => {
+            let bot = bot_param(request)?;
+            let thread_id = chat_thread_id(
+                state,
+                &bot,
+                request.get("session").and_then(Value::as_str),
+                false,
+            )
+            .await?;
+            crate::api::interrupt_bridge_thread(state, &thread_id).await;
+            Ok(json!({}))
+        }
+        "chat.set_model" => set_model(state, request).await,
+        "chat.attach" => attach(state, runtime, request).await,
+        "chat.discard" => Ok(json!({"discarded":0})),
+        "chat.command" => chat_command(state, outgoing, request).await,
+        "approval.respond" => {
+            let bot = bot_param(request)?;
+            let thread_id = chat_thread_id(
+                state,
+                &bot,
+                request.get("session").and_then(Value::as_str),
+                false,
+            )
+            .await?;
+            let request_id = request
+                .get("request_id")
+                .and_then(Value::as_str)
+                .ok_or(("bad_request", "An approval request id is required.".into()))?;
+            let choice = request
+                .get("choice")
+                .and_then(Value::as_str)
+                .unwrap_or("deny");
+            let allow = choice != "deny";
+            crate::api::respond_bridge_approval(state, &thread_id, request_id, allow)
+                .await
+                .map_err(|error| ("not_found", error))?;
+            if choice == "always" {
+                let mut stored = state.store.state.lock().await;
+                let thread = stored
+                    .threads
+                    .iter_mut()
+                    .find(|thread| thread.id == thread_id)
+                    .ok_or(("not_found", "Chat not found.".into()))?;
+                thread.auto_approve = true;
+                state
+                    .store
+                    .save(&stored)
+                    .await
+                    .map_err(|error| ("internal", error.to_string()))?;
+            } else if choice == "session" {
+                state
+                    .session_auto_approve
+                    .lock()
+                    .await
+                    .insert(thread_id);
+            }
+            Ok(json!({}))
+        }
+        "clarify.respond" => {
+            let bot = bot_param(request)?;
+            let thread_id = chat_thread_id(
+                state,
+                &bot,
+                request.get("session").and_then(Value::as_str),
+                false,
+            )
+            .await?;
+            let request_id = request.get("request_id").and_then(Value::as_str).ok_or((
+                "bad_request",
+                "A clarification request id is required.".into(),
+            ))?;
+            let answer = request
+                .get("answer")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| request.get("answers").map(Value::to_string))
+                .ok_or(("bad_request", "A clarification answer is required.".into()))?;
+            crate::api::respond_bridge_clarification(state, &thread_id, request_id, answer)
+                .await
+                .map_err(|error| ("not_found", error))?;
+            Ok(json!({}))
+        }
+        "plugins.list" => {
+            Ok(json!({"plugins":plugin::list(&state.store).await.map_err(plugin_bridge_error)?}))
+        }
+        "automations.list" => {
+            let automations = state.store.state.lock().await.automations.clone();
+            Ok(json!({"automations":automations}))
+        }
+        "automations.add" => add_automation(state, request).await,
+        "automations.pause" | "automations.resume" => {
+            set_automation_enabled(state, request, op == "automations.resume").await
+        }
+        "automations.remove" => remove_automation(state, request).await,
+        "automations.run_now" => {
+            let id = automation_id_param(request)?;
+            crate::automation::run_now(&state.store, &id)
+                .await
+                .map_err(|error| ("not_found", error))?;
+            Ok(json!({"id":id}))
+        }
+        "apps.list" => {
+            let (mcp, skills) = crate::apps::list(&state.store)
+                .await
+                .map_err(apps_bridge_error)?;
+            Ok(json!({"mcp":mcp,"skills":skills}))
+        }
+        "apps.presets" => Ok(crate::apps::presets()),
+        "apps.install" => {
+            let input = crate::apps::InstallInput {
+                preset: request
+                    .get("preset")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                name: request
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                folder: request
+                    .get("folder")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                env: request
+                    .get("env")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|_| ("bad_request", "MCP environment must be an object.".into()))?
+                    .unwrap_or_default(),
+                server: request
+                    .get("server")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|_| ("bad_request", "Custom MCP configuration is invalid.".into()))?,
+            };
+            let server = crate::apps::install(&state.store, input)
+                .await
+                .map_err(apps_bridge_error)?;
+            state
+                .store
+                .publish_event(json!({"event":"apps.update","bot":""}));
+            Ok(json!({"id":server.id,"name":server.name}))
+        }
+        "apps.toggle" => {
+            let id = app_id_param(request)?;
+            let enabled = request
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or(("bad_request", "An enabled state is required.".into()))?;
+            crate::apps::toggle(&state.store, &id, enabled)
+                .await
+                .map_err(apps_bridge_error)?;
+            state
+                .store
+                .publish_event(json!({"event":"apps.update","bot":""}));
+            Ok(json!({"id":id,"enabled":enabled}))
+        }
+        "apps.remove" => {
+            let id = app_id_param(request)?;
+            crate::apps::remove(&state.store, &id)
+                .await
+                .map_err(apps_bridge_error)?;
+            state
+                .store
+                .publish_event(json!({"event":"apps.update","bot":""}));
+            Ok(json!({"id":id}))
+        }
+        "apps.tools" => {
+            let id = app_id_param(request)?;
+            let tools = crate::apps::tools(&state.store, &id)
+                .await
+                .map_err(apps_bridge_error)?;
+            Ok(json!({"tools":tools}))
+        }
+        "plugins.catalog" => {
+            Ok(json!({"total":0,"matched":0,"entries":[],"categories":{},"generated_at":null}))
+        }
+        "plugins.inspect" => {
+            let id = plugin_id_param(request)?;
+            Ok(
+                json!({"plugin":plugin::inspect(&state.store, &id).await.map_err(plugin_bridge_error)?}),
+            )
+        }
+        "plugins.install" => {
+            let path = request
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|path| !path.trim().is_empty())
+                .ok_or((
+                    "bad_request",
+                    "A local plugin folder path is required.".into(),
+                ))?;
+            let replace = request
+                .get("replace")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let plugin = plugin::install(&state.store, Path::new(path), replace)
+                .await
+                .map_err(plugin_bridge_error)?;
+            Ok(json!({"plugin":plugin}))
+        }
+        "plugins.toggle" => {
+            let id = plugin_id_param(request)?;
+            let enabled = request
+                .get("enabled")
+                .or_else(|| request.get("enable"))
+                .and_then(Value::as_bool)
+                .ok_or(("bad_request", "An enabled state is required.".into()))?;
+            plugin::toggle(&state.store, &id, enabled)
+                .await
+                .map_err(plugin_bridge_error)?;
+            Ok(json!({"id":id,"enabled":enabled}))
+        }
+        "plugins.remove" => {
+            let id = plugin_id_param(request)?;
+            plugin::remove(&state.store, &id)
+                .await
+                .map_err(plugin_bridge_error)?;
+            Ok(json!({"id":id}))
+        }
+        "plugins.reload" => {
+            Ok(json!({"plugins":plugin::reload(&state.store).await.map_err(plugin_bridge_error)?}))
+        }
+        "plugins.panel" => {
+            let id = plugin_id_param(request)?;
+            let panel = request
+                .get("panel")
+                .or_else(|| request.get("panel_id"))
+                .and_then(Value::as_str)
+                .ok_or(("bad_request", "A panel id is required.".into()))?;
+            let html = plugin::panel_html(&state.store, &id, panel)
+                .await
+                .map_err(plugin_bridge_error)?;
+            Ok(json!({"html":html}))
+        }
+        _ => not_available(op),
+    }
+}
+
+async fn add_automation(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let bot = request
+        .get("bot")
+        .and_then(Value::as_str)
+        .filter(|bot| !bot.trim().is_empty())
+        .ok_or(("bad_request", "An automation bot is required.".into()))?;
+    let name = request
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or(("bad_request", "An automation name is required.".into()))?;
+    let prompt = request
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|prompt| !prompt.is_empty())
+        .ok_or(("bad_request", "An automation prompt is required.".into()))?;
+    let schedule_text = request
+        .get("schedule")
+        .and_then(Value::as_str)
+        .ok_or(("bad_request", "An automation schedule is required.".into()))?;
+    let schedule = crate::automation::Schedule::parse(schedule_text)
+        .map_err(|error| ("bad_request", error))?;
+    let mode = match request
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("plan")
+    {
+        "plan" => crate::automation::AutomationMode::Plan,
+        "build" => crate::automation::AutomationMode::Build,
+        _ => {
+            return Err((
+                "bad_request",
+                "Automation mode must be plan or build.".into(),
+            ));
+        }
+    };
+    let now = chrono::Local::now();
+    let next_run = crate::automation::next_run_local(&schedule, now)
+        .and_then(|next| u64::try_from(next.timestamp_millis()).ok());
+    let mut stored = state.store.state.lock().await;
+    let agent = stored
+        .agents
+        .iter()
+        .find(|agent| agent.id == bot || agent.name == bot)
+        .ok_or(("not_found", "Bot not found.".into()))?;
+    let bot_id = agent.id.clone();
+    let automation = crate::automation::Automation {
+        id: Uuid::new_v4().to_string(),
+        name: name.to_owned(),
+        prompt: prompt.to_owned(),
+        bot: bot_id.clone(),
+        schedule: schedule_text.to_owned(),
+        mode,
+        enabled: true,
+        last_run: None,
+        next_run,
+        last_status: None,
+        last_error: None,
+    };
+    let id = automation.id.clone();
+    stored.automations.push(automation.clone());
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| ("internal", error.to_string()))?;
+    state
+        .store
+        .publish_event(json!({"event":"automations.update","bot":bot_id}));
+    Ok(json!({"automation":automation,"id":id}))
+}
+
+async fn set_automation_enabled(
+    state: &AppState,
+    request: &Value,
+    enabled: bool,
+) -> Result<Value, BridgeError> {
+    let id = automation_id_param(request)?;
+    let mut stored = state.store.state.lock().await;
+    let automation = stored
+        .automations
+        .iter_mut()
+        .find(|automation| automation.id == id)
+        .ok_or(("not_found", "Automation not found.".into()))?;
+    automation.enabled = enabled;
+    let bot = automation.bot.clone();
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| ("internal", error.to_string()))?;
+    state
+        .store
+        .publish_event(json!({"event":"automations.update","bot":bot}));
+    Ok(json!({"id":id,"enabled":enabled}))
+}
+
+async fn remove_automation(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let id = automation_id_param(request)?;
+    let mut stored = state.store.state.lock().await;
+    let index = stored
+        .automations
+        .iter()
+        .position(|automation| automation.id == id)
+        .ok_or(("not_found", "Automation not found.".into()))?;
+    let automation = stored.automations.remove(index);
+    if let Err(error) = state.store.save(&stored).await {
+        stored.automations.insert(index, automation);
+        return Err(("internal", error.to_string()));
+    }
+    state
+        .store
+        .publish_event(json!({"event":"automations.update","bot":automation.bot}));
+    Ok(json!({"id":id}))
+}
+
+fn automation_id_param(request: &Value) -> Result<String, BridgeError> {
+    request
+        .get("automation_id")
+        .or_else(|| request.get("id"))
+        .or_else(|| request.get("job"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or(("bad_request", "An automation id is required.".into()))
+}
+
+fn app_id_param(request: &Value) -> Result<String, BridgeError> {
+    request
+        .get("app_id")
+        .or_else(|| request.get("id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or(("bad_request", "An MCP server id is required.".into()))
+}
+
+fn apps_bridge_error(error: crate::Error) -> BridgeError {
+    let code = match &error {
+        crate::Error::NotFound(_) => "not_found",
+        crate::Error::Invalid(_) => "bad_request",
+        crate::Error::Busy(_) => "busy",
+        _ => "internal",
+    };
+    (code, error.to_string())
+}
+
+fn plugin_id_param(request: &Value) -> Result<String, BridgeError> {
+    request
+        .get("plugin_id")
+        .or_else(|| request.get("id"))
+        .or_else(|| request.get("name"))
+        .or_else(|| request.get("key"))
+        .or_else(|| request.get("catalog_name"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or(("bad_request", "A plugin id is required.".into()))
+}
+
+fn plugin_bridge_error(error: plugin::PluginError) -> BridgeError {
+    let code = match &error {
+        plugin::PluginError::NotFound => "not_found",
+        plugin::PluginError::Exists => "conflict",
+        plugin::PluginError::State(_) => "internal",
+        _ => "bad_request",
+    };
+    (code, error.to_string())
+}
+
+async fn thread_list(
+    state: &AppState,
+    runtime: &BridgeRuntime,
+    request: &Value,
+) -> Result<Value, BridgeError> {
+    let agent = find_agent(&state.store, bot_param(request)?).await?;
+    let active = runtime.inner.lock().await.active.clone();
+    let stored = state.store.state.lock().await;
+    let threads = stored
+        .threads
+        .iter()
+        .filter(|thread| {
+            thread.agent_id.as_deref() == Some(agent.id.as_str()) && thread.title != "Bot Chat"
+        })
+        .map(|thread| {
+            json!({
+                "thread":thread.id,
+                "title":thread.title,
+                "parent_thread_id":thread.parent_thread_id,
+                "cwd":thread.project_dir.as_deref().unwrap_or(""),
+                "started_at":thread.created_at as f64 / 1000.0,
+                "running":active.contains(&thread.id),
+                "needs":false,
+                "message_count":thread.messages.len(),
+                "preview":thread.messages.last().map(|message| message.content.chars().take(120).collect::<String>()).unwrap_or_default(),
+                "last":thread.updated_at as f64 / 1000.0
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({"threads":threads}))
+}
+
+async fn thread_create(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let bot = bot_param(request)?;
+    let agent = find_agent(&state.store, bot).await?;
+    let mut stored = state.store.state.lock().await;
+    let main = stored.threads.iter().find(|thread| {
+        thread.agent_id.as_deref() == Some(agent.id.as_str()) && thread.title == "Bot Chat"
+    });
+    let route = main
+        .map(|thread| thread.route.clone())
+        .or_else(|| {
+            stored
+                .providers
+                .iter()
+                .find(|provider| provider.enabled)
+                .map(|provider| {
+                    vec![RouteEntry {
+                        provider_id: provider.id.clone(),
+                        model: provider.models.first().cloned().unwrap_or_default(),
+                    }]
+                })
+        })
+        .unwrap_or_default();
+    let project_dir = request
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| main.and_then(|thread| thread.project_dir.clone()))
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|path| path.to_string_lossy().into_owned())
+        });
+    let title = request
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("New Chat")
+        .to_owned();
+    let mut thread = Thread::new(title, project_dir, route);
+    thread.agent_id = Some(agent.id);
+    let model = thread
+        .route
+        .first()
+        .map(|route| route.model.clone())
+        .unwrap_or_default();
+    let provider = thread
+        .route
+        .first()
+        .map(|route| route.provider_id.clone())
+        .unwrap_or_default();
+    let id = thread.id.clone();
+    let row = json!({
+        "thread":id,
+        "title":thread.title,
+        "cwd":thread.project_dir.as_deref().unwrap_or(""),
+        "started_at":thread.created_at as f64 / 1000.0,
+        "running":false,
+        "needs":false,
+        "message_count":0,
+        "preview":"",
+        "last":thread.updated_at as f64 / 1000.0,
+        "model":model,
+        "provider":provider,
+        "reasoning":""
+    });
+    stored.threads.push(thread);
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| ("internal", error.to_string()))?;
+    Ok(row)
+}
+
+async fn thread_open(
+    state: &AppState,
+    runtime: &BridgeRuntime,
+    request: &Value,
+) -> Result<Value, BridgeError> {
+    let agent = find_agent(&state.store, bot_param(request)?).await?;
+    let id = request
+        .get("thread")
+        .and_then(Value::as_str)
+        .ok_or(("bad_request", "A thread id is required.".into()))?;
+    let stored = state.store.state.lock().await;
+    let thread = stored
+        .threads
+        .iter()
+        .find(|thread| thread.id == id && thread.agent_id.as_deref() == Some(agent.id.as_str()))
+        .ok_or(("not_found", "Thread not found.".into()))?;
+    let route = thread.route.first();
+    let messages = thread
+        .messages
+        .iter()
+        .map(|message| {
+            json!({
+                "id":message.id,
+                "role":message.role,
+                "text":message.content,
+                "ts":message.created_at as f64 / 1000.0
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "thread":thread.id,
+        "session_id":thread.id,
+        "title":thread.title,
+        "cwd":thread.project_dir.as_deref().unwrap_or(""),
+        "messages":messages,
+        "running":runtime.inner.lock().await.active.contains(&thread.id),
+        "model":route.map(|route| route.model.clone()).unwrap_or_default(),
+        "provider":route.map(|route| route.provider_id.clone()).unwrap_or_default(),
+        "reasoning":"",
+        "mode":match thread.mode {
+            crate::store::Mode::Build => "build",
+            crate::store::Mode::Plan => "plan",
+            crate::store::Mode::Creator => "creator"
+        },
+        "todos":thread.todos.iter().map(|todo| json!({
+            "text":todo.text,
+            "status":match todo.status {
+                crate::store::TodoStatus::Pending => "pending",
+                crate::store::TodoStatus::InProgress => "in_progress",
+                crate::store::TodoStatus::Done => "completed"
+            }
+        })).collect::<Vec<_>>()
+    }))
+}
+
+async fn thread_remove(
+    state: &AppState,
+    runtime: &BridgeRuntime,
+    request: &Value,
+) -> Result<Value, BridgeError> {
+    let agent = find_agent(&state.store, bot_param(request)?).await?;
+    let id = request
+        .get("thread")
+        .and_then(Value::as_str)
+        .ok_or(("bad_request", "A thread id is required.".into()))?;
+    if runtime.inner.lock().await.active.contains(id) {
+        return Err(("busy", "Stop the thread before removing it.".into()));
+    }
+    let mut stored = state.store.state.lock().await;
+    let target = stored
+        .threads
+        .iter()
+        .position(|thread| {
+            thread.id == id
+                && thread.agent_id.as_deref() == Some(agent.id.as_str())
+                && thread.title != "Bot Chat"
+        })
+        .ok_or(("not_found", "Thread not found.".into()))?;
+    stored.threads.remove(target);
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| ("internal", error.to_string()))?;
+    Ok(json!({"thread":id,"archived":false}))
+}
+
+async fn set_model(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let bot = bot_param(request)?;
+    let thread_id = chat_thread_id(
+        state,
+        &bot,
+        request.get("session").and_then(Value::as_str),
+        true,
+    )
+    .await?;
+    let requested_provider = request.get("provider").and_then(Value::as_str);
+    let requested_model = request.get("model").and_then(Value::as_str);
+    let mut stored = state.store.state.lock().await;
+    let thread_index = stored
+        .threads
+        .iter()
+        .position(|thread| thread.id == thread_id)
+        .ok_or(("not_found", "Chat not found.".into()))?;
+    let current = stored.threads[thread_index].route.first().cloned();
+    let provider = requested_provider
+        .and_then(|provider| {
+            stored.providers.iter().find(|candidate| {
+                candidate.enabled && (candidate.id == provider || candidate.name == provider)
+            })
+        })
+        .or_else(|| {
+            current.as_ref().and_then(|route| {
+                stored
+                    .providers
+                    .iter()
+                    .find(|provider| provider.id == route.provider_id && provider.enabled)
+            })
+        })
+        .cloned()
+        .ok_or(("not_found", "Provider not found or disabled.".into()))?;
+    let model = requested_model
+        .map(str::to_owned)
+        .or_else(|| {
+            current
+                .as_ref()
+                .filter(|route| route.provider_id == provider.id)
+                .map(|route| route.model.clone())
+        })
+        .or_else(|| provider.models.first().cloned())
+        .ok_or(("bad_request", "Provider has no configured models.".into()))?;
+    if !provider.models.iter().any(|candidate| candidate == &model) {
+        return Err((
+            "bad_request",
+            "Model is not configured for this provider.".into(),
+        ));
+    }
+    let route = RouteEntry {
+        provider_id: provider.id.clone(),
+        model: model.clone(),
+    };
+    if stored.threads[thread_index].route.is_empty() {
+        stored.threads[thread_index].route.push(route);
+    } else {
+        stored.threads[thread_index].route[0] = route;
+    }
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| ("internal", error.to_string()))?;
+    Ok(json!({
+        "provider":provider.id,
+        "model":model,
+        "reasoning":request.get("reasoning").and_then(Value::as_str).unwrap_or(""),
+        "reasoning_levels":["none","low","medium","high"]
+    }))
+}
+
+async fn chat_command(
+    state: &AppState,
+    outgoing: &mpsc::UnboundedSender<Message>,
+    request: &Value,
+) -> Result<Value, BridgeError> {
+    let bot = bot_param(request)?;
+    let text = request
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or(("bad_request", "Command text is required.".into()))?
+        .trim();
+    let command = text
+        .strip_prefix('/')
+        .ok_or(("bad_request", "Commands must start with /.".into()))?;
+    let (name, argument) = command
+        .split_once(char::is_whitespace)
+        .unwrap_or((command, ""));
+    let session = request.get("session").and_then(Value::as_str);
+    let thread_id = chat_thread_id(state, &bot, session, true).await?;
+    let output = match name {
+        "model" if !argument.trim().is_empty() => {
+            set_model(
+                state,
+                &json!({"bot":bot,"session":session,"model":argument.trim()}),
+            )
+            .await?;
+            format!("Model changed to {}.", argument.trim())
+        }
+        "model" => {
+            let stored = state.store.state.lock().await;
+            let model = stored
+                .threads
+                .iter()
+                .find(|thread| thread.id == thread_id)
+                .and_then(|thread| thread.route.first())
+                .map(|route| route.model.as_str())
+                .unwrap_or("not set");
+            format!("Current model: {model}")
+        }
+        "plan" | "build" | "creator" => {
+            let mut stored = state.store.state.lock().await;
+            let thread = stored
+                .threads
+                .iter_mut()
+                .find(|thread| thread.id == thread_id)
+                .ok_or(("not_found", "Chat not found.".into()))?;
+            let (mode, label) = mode_command(name);
+            thread.mode = mode;
+            state
+                .store
+                .save(&stored)
+                .await
+                .map_err(|error| ("internal", error.to_string()))?;
+            format!("Switched to {label} mode.")
+        }
+        "compact" => {
+            crate::api::compact_bridge_thread(state, &thread_id)
+                .await
+                .map_err(|error| ("bad_request", error))?;
+            "Conversation compacted.".to_owned()
+        }
+        "new" => {
+            let mut params = json!({"bot":bot});
+            if !argument.trim().is_empty() {
+                params["title"] = json!(argument.trim());
+            }
+            let thread = thread_create(state, &params).await?;
+            let id = thread["thread"].as_str().unwrap_or_default();
+            let title = thread["title"].as_str().unwrap_or("New Chat");
+            send_event(
+                outgoing,
+                json!({"event":"thread.added","bot":bot,"thread":id,"title":title}),
+            );
+            format!("Started thread: {title}")
+        }
+        "rewind" => {
+            crate::api::rewind_bridge_thread(state, &thread_id)
+                .await
+                .map_err(|error| ("bad_request", error))?;
+            "Last turn rewound.".to_owned()
+        }
+        _ => return Err(("bad_request", format!("Unknown command: /{name}"))),
+    };
+    send_event(
+        outgoing,
+        json!({
+            "event":"command.output","bot":bot,"id":Uuid::new_v4().to_string(),
+            "text":output,"command":text
+        }),
+    );
+    Ok(json!({}))
+}
+
+fn not_available(op: &str) -> Result<Value, (&'static str, String)> {
+    Err((
+        "not_available",
+        format!("{op} is not available in Capri yet."),
+    ))
+}
+
+async fn bots_list(
+    store: &Store,
+    runtime: &BridgeRuntime,
+) -> Result<Value, (&'static str, String)> {
+    let mut stored = store.state.lock().await;
+    if stored.agents.is_empty() {
+        stored.agents.push(default_agent());
+        store
+            .save(&stored)
+            .await
+            .map_err(|error| ("internal", error.to_string()))?;
+    }
+    let provider = stored.providers.iter().find(|provider| provider.enabled);
+    let active = runtime.inner.lock().await.active.clone();
+    let bots: Vec<_> = stored
+        .agents
+        .iter()
+        .enumerate()
+        .map(|(index, agent)| {
+            let route = stored
+                .threads
+                .iter()
+                .find(|thread| {
+                    thread.agent_id.as_deref() == Some(agent.id.as_str())
+                        && thread.title == "Bot Chat"
+                })
+                .and_then(|thread| thread.route.first());
+            let running = stored
+                .threads
+                .iter()
+                .any(|thread| {
+                    thread.agent_id.as_deref() == Some(agent.id.as_str())
+                        && active.contains(&thread.id)
+                });
+            json!({
+                "name":agent.id,
+                "display_name":agent.name,
+                "is_default":index == 0,
+                "model":route.map(|route|route.model.as_str()).unwrap_or(""),
+                "provider":route.map(|route|route.provider_id.as_str()).unwrap_or_else(||provider.map(|provider|provider.id.as_str()).unwrap_or("")),
+                "description":agent.system_prompt,
+                "status":if provider.is_some() {"online"} else {"offline"},
+                "running":running
+            })
+        })
+        .collect();
+    Ok(json!({"bots":bots}))
+}
+
+async fn find_agent(store: &Store, bot: String) -> Result<Agent, (&'static str, String)> {
+    let stored = store.state.lock().await;
+    stored
+        .agents
+        .iter()
+        .find(|agent| agent.id == bot || agent.name == bot)
+        .cloned()
+        .ok_or(("not_found", "Bot not found.".into()))
+}
+
+async fn main_route(store: &Store, agent_id: &str) -> Option<Vec<RouteEntry>> {
+    let stored = store.state.lock().await;
+    stored
+        .threads
+        .iter()
+        .find(|thread| thread.agent_id.as_deref() == Some(agent_id) && thread.title == "Bot Chat")
+        .map(|thread| thread.route.clone())
+        .or_else(|| {
+            stored
+                .providers
+                .iter()
+                .find(|provider| provider.enabled)
+                .map(|provider| {
+                    vec![RouteEntry {
+                        provider_id: provider.id.clone(),
+                        model: provider.models.first().cloned().unwrap_or_default(),
+                    }]
+                })
+        })
+}
+
+async fn models_options(state: &AppState, bot: String) -> Result<Value, (&'static str, String)> {
+    let agent = find_agent(&state.store, bot).await?;
+    let stored = state.store.state.lock().await;
+    let providers: Vec<_> = stored
+        .providers
+        .iter()
+        .filter(|provider| provider.enabled)
+        .map(|provider| {
+            json!({
+                "id":provider.id,
+                "slug":provider.id,
+                "name":provider.name,
+                "models":provider.models
+            })
+        })
+        .collect();
+    let route = stored
+        .threads
+        .iter()
+        .find(|thread| {
+            thread.agent_id.as_deref() == Some(agent.id.as_str()) && thread.title == "Bot Chat"
+        })
+        .and_then(|thread| thread.route.first());
+    let current_provider = route
+        .map(|route| route.provider_id.clone())
+        .or_else(|| {
+            stored
+                .providers
+                .iter()
+                .find(|provider| provider.enabled)
+                .map(|provider| provider.id.clone())
+        })
+        .unwrap_or_default();
+    let current_model = route
+        .map(|route| route.model.clone())
+        .or_else(|| {
+            stored
+                .providers
+                .iter()
+                .find(|provider| provider.id == current_provider)
+                .and_then(|provider| provider.models.first().cloned())
+        })
+        .unwrap_or_default();
+    Ok(json!({
+        "providers":providers,
+        "current":{"model":current_model,"provider":current_provider,"reasoning":"","reasoning_wire":""},
+        "reasoning_levels":[]
+    }))
+}
+
+async fn fallback_get(state: &AppState, bot: String) -> Result<Value, (&'static str, String)> {
+    let agent = find_agent(&state.store, bot).await?;
+    let route = main_route(&state.store, &agent.id)
+        .await
+        .unwrap_or_default();
+    let chain: Vec<_> = route
+        .iter()
+        .skip(1)
+        .map(|entry| json!({"provider":entry.provider_id,"model":entry.model}))
+        .collect();
+    Ok(json!({"chain":chain,"editable":true}))
+}
+
+async fn fallback_set(state: &AppState, request: &Value) -> Result<Value, (&'static str, String)> {
+    let bot = bot_param(request)?;
+    let agent = find_agent(&state.store, bot).await?;
+    let base = request
+        .get("base")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let chain = request
+        .get("chain")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut stored = state.store.state.lock().await;
+    let thread_index = stored
+        .threads
+        .iter()
+        .position(|thread| {
+            thread.agent_id.as_deref() == Some(agent.id.as_str()) && thread.title == "Bot Chat"
+        })
+        .ok_or(("not_found", "Main chat has not been created.".into()))?;
+    let current: Vec<_> = stored.threads[thread_index]
+        .route
+        .iter()
+        .skip(1)
+        .map(|entry| json!({"provider":entry.provider_id,"model":entry.model}))
+        .collect();
+    if current != base {
+        return Err((
+            "changed",
+            "Fallback list changed; reload it before editing.".into(),
+        ));
+    }
+    let mut next = stored.threads[thread_index]
+        .route
+        .first()
+        .cloned()
+        .into_iter()
+        .collect::<Vec<_>>();
+    for entry in &chain {
+        let provider = entry.get("provider").and_then(Value::as_str).unwrap_or("");
+        let model = entry.get("model").and_then(Value::as_str).unwrap_or("");
+        if !stored.providers.iter().any(|candidate| {
+            candidate.id == provider
+                && candidate.enabled
+                && candidate.models.iter().any(|item| item == model)
+        }) {
+            return Err(("bad_request", "Fallback model is not configured.".into()));
+        }
+        next.push(RouteEntry {
+            provider_id: provider.to_owned(),
+            model: model.to_owned(),
+        });
+    }
+    stored.threads[thread_index].route = next;
+    let response = json!({"chain":chain,"editable":true,"outcome":"ok"});
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| ("internal", error.to_string()))?;
+    Ok(response)
+}
+
+async fn chat_open(state: &AppState, request: &Value) -> Result<Value, (&'static str, String)> {
+    let bot = bot_param(request)?;
+    let agent = find_agent(&state.store, bot).await?;
+    let mut stored = state.store.state.lock().await;
+    let index = stored.threads.iter().position(|thread| {
+        thread.agent_id.as_deref() == Some(agent.id.as_str()) && thread.title == "Bot Chat"
+    });
+    let index = match index {
+        Some(index) => index,
+        None if request.get("existing_only").and_then(Value::as_bool) == Some(true) => {
+            return Err(("not_found", "Main chat does not exist.".into()));
+        }
+        None => {
+            let route = stored
+                .providers
+                .iter()
+                .find(|provider| provider.enabled)
+                .map(|provider| {
+                    vec![RouteEntry {
+                        provider_id: provider.id.clone(),
+                        model: provider.models.first().cloned().unwrap_or_default(),
+                    }]
+                })
+                .unwrap_or_default();
+            let project_dir = std::env::current_dir()
+                .ok()
+                .map(|path| path.to_string_lossy().into_owned());
+            let mut thread = Thread::new("Bot Chat".into(), project_dir, route);
+            thread.agent_id = Some(agent.id);
+            stored.threads.push(thread);
+            stored.threads.len() - 1
+        }
+    };
+    let route = stored.providers.iter().find(|provider| provider.enabled).map(|provider| {
+        RouteEntry {
+            provider_id: provider.id.clone(),
+            model: provider.models.first().cloned().unwrap_or_default(),
+        }
+    });
+    if stored.threads[index].route.is_empty()
+        && let Some(route) = route
+    {
+        stored.threads[index].route.push(route);
+    }
+    let thread = &stored.threads[index];
+    let messages: Vec<_> = thread
+        .messages
+        .iter()
+        .map(|message| {
+            json!({"id":message.id,"role":message.role,"text":message.content,"ts":message.created_at as f64 / 1000.0})
+        })
+        .collect();
+    let route = thread.route.first();
+    let provider = route
+        .map(|route| route.provider_id.clone())
+        .unwrap_or_default();
+    let model = route.map(|route| route.model.clone()).unwrap_or_default();
+    let session = thread.id.clone();
+    let result = json!({
+        "session_id":session,"messages":messages,"running":false,
+        "model":model,"provider":provider,"reasoning":"","reasoning_wire":"",
+        "mode":match thread.mode { Mode::Build => "build", Mode::Plan => "plan", Mode::Creator => "creator" },
+        "todos":thread.todos.iter().map(|todo| json!({
+            "text":todo.text,
+            "status":match todo.status {
+                crate::store::TodoStatus::Pending => "pending",
+                crate::store::TodoStatus::InProgress => "in_progress",
+                crate::store::TodoStatus::Done => "completed"
+            }
+        })).collect::<Vec<_>>()
+    });
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| ("internal", error.to_string()))?;
+    Ok(result)
+}
+
+async fn skills_list(state: &AppState, _request: &Value) -> Result<Value, BridgeError> {
+    let mut notes = Vec::new();
+    let skills = crate::plugin::skill_sources(&state.store, &mut notes).await;
+    Ok(json!({
+        "skills":skills.into_iter().map(|skill| json!({
+            "name":skill.name,
+            "description":skill.description
+        })).collect::<Vec<_>>()
+    }))
+}
+
+fn default_agent() -> Agent {
+    Agent {
+        id: Uuid::new_v4().to_string(),
+        name: "Capri".into(),
+        system_prompt: "You are Capri, a helpful coding assistant.".into(),
+    }
+}
+
+fn bot_param(request: &Value) -> Result<String, (&'static str, String)> {
+    request
+        .get("bot")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or(("bad_request", "A bot is required.".into()))
+}
+
+fn translate_core_event(
+    bot: &str,
+    source: &Value,
+    tool_names: &mut HashMap<String, String>,
+) -> Vec<Value> {
+    let text = |key: &str| source.get(key).and_then(Value::as_str).unwrap_or("");
+    let event = |name: &str| json!({"event":name,"bot":bot});
+    match text("type") {
+        "user" => Vec::new(),
+        "delta" => {
+            let mut value = event("delta");
+            value["text"] = source
+                .get("text")
+                .cloned()
+                .unwrap_or(Value::String(String::new()));
+            vec![value]
+        }
+        "attempt" => {
+            let mut value = event("status");
+            value["text"] = json!(format!(
+                "Using {} with model {}",
+                text("provider_name"),
+                text("model")
+            ));
+            vec![value]
+        }
+        "tool" => {
+            let id = text("id").to_owned();
+            let name = text("name").to_owned();
+            tool_names.insert(id.clone(), name.clone());
+            let mut value = event("tool.start");
+            value["tool_id"] = json!(id);
+            value["name"] = json!(name);
+            value["detail"] = json!(
+                source
+                    .get("args")
+                    .cloned()
+                    .unwrap_or(Value::Null)
+                    .to_string()
+            );
+            vec![value]
+        }
+        "tool_result" => {
+            let id = text("id").to_owned();
+            let name = tool_names.remove(&id).unwrap_or_default();
+            let ok = source.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            let mut value = event("tool.end");
+            value["tool_id"] = json!(id);
+            value["name"] = json!(name);
+            value["ok"] = json!(ok);
+            value["ms"] = json!(0);
+            if !ok {
+                value["error"] = json!(text("output"));
+            }
+            vec![value]
+        }
+        "tool_diff" => {
+            let mut value = event("tool.diff");
+            value["tool_id"] = source.get("id").cloned().unwrap_or(Value::Null);
+            value["files"] = source.get("files").cloned().unwrap_or_else(|| json!([]));
+            vec![value]
+        }
+        "plan" => {
+            let mut value = event("plan");
+            value["items"] = source.get("items").cloned().unwrap_or_else(|| json!([]));
+            vec![value]
+        }
+        "thread_added" => {
+            let mut value = event("thread.added");
+            value["thread"] = source.get("thread").cloned().unwrap_or(Value::Null);
+            value["title"] = source.get("title").cloned().unwrap_or(Value::Null);
+            value["parent_thread_id"] = source
+                .get("parent_thread_id")
+                .cloned()
+                .unwrap_or(Value::Null);
+            vec![value]
+        }
+        "approval" => {
+            let mut value = event("approval.request");
+            value["request_id"] = json!(text("id"));
+            value["title"] = json!(format!("Allow {}?", text("name")));
+            value["command"] = json!(
+                source
+                    .get("args")
+                    .cloned()
+                    .unwrap_or(Value::Null)
+                    .to_string()
+            );
+            value["choices"] = json!(["once", "session", "always", "deny"]);
+            vec![value]
+        }
+        "clarify" => {
+            let mut value = event("clarify.request");
+            value["request_id"] = json!(text("id"));
+            value["question"] = json!(text("question"));
+            if let Some(choices) = source.get("choices") {
+                value["choices"] = choices.clone();
+            }
+            value["timeout_s"] = json!(600);
+            vec![value]
+        }
+        "fallback" => {
+            let mut value = event("status");
+            value["fallback"] = json!(true);
+            value["text"] = json!(format!(
+                "Switching from {} to fallback model {}: {}",
+                text("provider_name"),
+                text("model"),
+                text("error")
+            ));
+            vec![value]
+        }
+        "done" => {
+            let message = source.get("message").cloned().unwrap_or(Value::Null);
+            let mut events = Vec::new();
+            if !message.is_null() {
+                let mut value = event("message");
+                value["id"] = message.get("id").cloned().unwrap_or(Value::Null);
+                value["text"] = message
+                    .get("content")
+                    .cloned()
+                    .unwrap_or(Value::String(String::new()));
+                events.push(value);
+                if let Some(changes) = message.get("changes").and_then(Value::as_array)
+                    && !changes.is_empty()
+                {
+                    let mut diff = event("tool.diff");
+                    diff["tool_id"] = json!("turn");
+                    diff["files"] = changes_to_diff(changes);
+                    events.push(diff);
+                }
+            }
+            if let Some(usage) = source.get("usage") {
+                let mut status = event("status");
+                status["text"] = json!(format!(
+                    "Usage: {} input, {} output tokens",
+                    usage.get("input").and_then(Value::as_u64).unwrap_or(0),
+                    usage.get("output").and_then(Value::as_u64).unwrap_or(0)
+                ));
+                events.push(status);
+            }
+            let mut ended = event("turn.end");
+            let stopped = message
+                .get("notes")
+                .and_then(Value::as_array)
+                .is_some_and(|notes| notes.iter().any(|note| note.as_str() == Some("Stopped.")));
+            ended["outcome"] = json!(if stopped { "interrupted" } else { "done" });
+            events.push(ended);
+            events
+        }
+        "error" => {
+            let error = text("error");
+            let mut message = event("message");
+            message["id"] = json!("error-1");
+            message["text"] = json!(error);
+            let mut ended = event("turn.end");
+            ended["outcome"] = json!("error");
+            ended["error"] = json!(error);
+            vec![message, ended]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn changes_to_diff(changes: &[Value]) -> Value {
+    Value::Array(
+        changes
+            .iter()
+            .map(|change| {
+                let before = change.get("before").and_then(Value::as_str).unwrap_or("");
+                let after = change.get("after").and_then(Value::as_str).unwrap_or("");
+                let kind = if before.is_empty() {
+                    "add"
+                } else if after.is_empty() {
+                    "delete"
+                } else {
+                    "update"
+                };
+                let lines = after
+                    .lines()
+                    .map(|line| format!("+{line}"))
+                    .chain(before.lines().map(|line| format!("-{line}")))
+                    .collect::<Vec<_>>();
+                json!({
+                    "path":change.get("path").and_then(Value::as_str).unwrap_or(""),
+                    "kind":kind,
+                    "lines":lines
+                })
+            })
+            .collect(),
+    )
+}
+
+async fn turn_diff(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let bot = bot_param(request)?;
+    let thread_id = crate::bridge::chat_thread_id(
+        state,
+        &bot,
+        request.get("session").and_then(Value::as_str),
+        false,
+    )
+    .await?;
+    let (thread, turn_id) = {
+        let stored = state.store.state.lock().await;
+        let thread = stored
+            .threads
+            .iter()
+            .find(|thread| thread.id == thread_id)
+            .cloned()
+            .ok_or(("not_found", "Chat not found.".into()))?;
+        let turn_id = request
+            .get("turn_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                thread
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == "user")
+                    .map(|message| message.id.clone())
+            })
+            .ok_or(("not_found", "No turn is available.".into()))?;
+        (thread, turn_id)
+    };
+    let files = crate::checkpoint::turn_diff(state.store.data_dir(), &thread.id, &turn_id)
+        .await
+        .map_err(|error| ("internal", error.to_string()))?;
+    Ok(json!({
+        "path":thread.project_dir.as_deref().unwrap_or(""),
+        "branch":"",
+        "repo":"",
+        "scope":"turn",
+        "files":[],
+        "patch":"",
+        "truncated":false,
+        "turn_id":turn_id,
+        "turn_files":files
+    }))
+}
+
+async fn undo_chat_turn(
+    state: &AppState,
+    runtime: &BridgeRuntime,
+    request: &Value,
+) -> Result<Value, BridgeError> {
+    let bot = bot_param(request)?;
+    let thread_id = crate::bridge::chat_thread_id(
+        state,
+        &bot,
+        request.get("session").and_then(Value::as_str),
+        false,
+    )
+    .await?;
+    if runtime.inner.lock().await.active.contains(&thread_id) {
+        return Err(("busy", "Stop the chat before undoing a turn.".into()));
+    }
+    let (thread, turn_id) = {
+        let stored = state.store.state.lock().await;
+        let thread = stored
+            .threads
+            .iter()
+            .find(|thread| thread.id == thread_id)
+            .cloned()
+            .ok_or(("not_found", "Chat not found.".into()))?;
+        let turn_id = request
+            .get("turn_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                thread
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == "user")
+                    .map(|message| message.id.clone())
+            })
+            .ok_or(("not_found", "No turn is available to undo.".into()))?;
+        if !thread
+            .messages
+            .iter()
+            .any(|message| message.id == turn_id && message.role == "user")
+        {
+            return Err(("not_found", "Turn not found.".into()));
+        }
+        (thread, turn_id)
+    };
+    let project_dir = thread
+        .project_dir
+        .as_deref()
+        .ok_or(("bad_request", "This chat has no project folder.".into()))?;
+    let force = request
+        .get("force")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let result = crate::checkpoint::undo_turn(
+        state.store.data_dir(),
+        &thread.id,
+        &turn_id,
+        project_dir,
+        force,
+    )
+    .await
+    .map_err(|error| {
+        let code = match error {
+            crate::Error::Busy(_) => "busy",
+            crate::Error::Invalid(_) => "bad_request",
+            _ => "internal",
+        };
+        (code, error.to_string())
+    })?;
+    Ok(json!({"turn_id":turn_id,"files":result.files}))
+}
+
+async fn usage_read(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let Some(bot) = request.get("bot").and_then(Value::as_str) else {
+        return Ok(json!({"providers":[],"context":null}));
+    };
+    let thread_id = crate::bridge::chat_thread_id(
+        state,
+        bot,
+        request.get("session").and_then(Value::as_str),
+        false,
+    )
+    .await?;
+    let stored = state.store.state.lock().await;
+    let Some(thread) = stored.threads.iter().find(|thread| thread.id == thread_id) else {
+        return Ok(json!({"providers":[],"context":null}));
+    };
+    let context_length = thread
+        .route
+        .first()
+        .and_then(|route| stored.model_context_lengths.get(&route.provider_id))
+        .and_then(|models| {
+            thread
+                .route
+                .first()
+                .and_then(|route| models.get(&route.model))
+        })
+        .copied();
+    Ok(json!({
+        "providers":[],
+        "context":context_meter(thread, context_length)
+    }))
+}
+
+fn context_meter(thread: &crate::store::Thread, context_length: Option<u64>) -> Value {
+    let input_tokens = thread
+        .messages
+        .iter()
+        .filter_map(|message| message.usage)
+        .fold(0u64, |total, usage| total.saturating_add(usage.input));
+    let output_tokens = thread
+        .messages
+        .iter()
+        .filter_map(|message| message.usage)
+        .fold(0u64, |total, usage| total.saturating_add(usage.output));
+    let last_prompt_tokens = thread
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "assistant")
+        .and_then(|message| message.usage)
+        .map_or(0, |usage| usage.input);
+    let percent = context_length.map(|length| {
+        if length == 0 {
+            0
+        } else {
+            ((u128::from(last_prompt_tokens) * 100) / u128::from(length)).min(100) as u64
+        }
+    });
+    json!({
+        "input_tokens":input_tokens,
+        "output_tokens":output_tokens,
+        "last_prompt_tokens":last_prompt_tokens,
+        "context_length":context_length,
+        "percent":percent
+    })
+}
+
+fn mode_command(name: &str) -> (Mode, &'static str) {
+    match name {
+        "plan" => (Mode::Plan, "Plan"),
+        "creator" => (Mode::Creator, "Creator"),
+        _ => (Mode::Build, "Build"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::HashMap,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use axum::{Json, Router, body::Body, http::header, response::Response, routing::post};
+
+    use super::*;
+    use crate::{provider::ProviderKind, store::Provider};
+
+    #[test]
+    fn plugin_id_is_separate_from_the_request_correlation_id() {
+        let request = json!({
+            "id": "request-17",
+            "plugin_id": "word-count",
+            "op": "plugins.toggle"
+        });
+        assert_eq!(plugin_id_param(&request).expect("plugin id"), "word-count");
+    }
+
+    #[test]
+    fn mode_acknowledgements_use_title_case() {
+        assert_eq!(mode_command("creator").1, "Creator");
+        assert_eq!(mode_command("plan").1, "Plan");
+        assert_eq!(mode_command("build").1, "Build");
+    }
+
+    #[tokio::test]
+    async fn session_approval_is_runtime_only_and_applies_to_later_tools() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let (state, server) =
+            mock_chat_state(data.path(), project.path(), Vec::new()).await;
+        {
+            let stored = state.store.state.lock().await;
+            state.store.save(&stored).await.expect("save state");
+        }
+        let (reply, approved) = oneshot::channel();
+        state
+            .approvals
+            .lock()
+            .await
+            .insert(("thread".into(), "call".into()), reply);
+        let (outgoing, _) = mpsc::unbounded_channel();
+        dispatch(
+            &state,
+            &BridgeRuntime::default(),
+            &outgoing,
+            "approval.respond",
+            &json!({"bot":"bot","request_id":"call","choice":"session"}),
+        )
+        .await
+        .expect("approval response");
+
+        assert!(approved.await.expect("approval decision"));
+        assert!(crate::api::thread_auto_approve(&state, "thread").await);
+        let stored = state.store.state.lock().await;
+        assert!(!stored.threads[0].auto_approve);
+        drop(stored);
+        let persisted: Value = serde_json::from_slice(
+            &tokio::fs::read(data.path().join("state.json"))
+                .await
+                .expect("state file"),
+        )
+        .expect("state JSON");
+        assert_eq!(persisted["threads"][0]["auto_approve"], false);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unknown_approval_id_does_not_change_approval_scope() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let (state, server) =
+            mock_chat_state(data.path(), project.path(), Vec::new()).await;
+        let (outgoing, _) = mpsc::unbounded_channel();
+        let error = dispatch(
+            &state,
+            &BridgeRuntime::default(),
+            &outgoing,
+            "approval.respond",
+            &json!({"bot":"bot","request_id":"missing","choice":"always"}),
+        )
+        .await
+        .expect_err("unknown approval");
+        assert_eq!(error.0, "not_found");
+        assert!(!crate::api::thread_auto_approve(&state, "thread").await);
+        assert!(
+            !state
+                .session_auto_approve
+                .lock()
+                .await
+                .contains("thread")
+        );
+        let stored = state.store.state.lock().await;
+        assert!(!stored.threads[0].auto_approve);
+        server.abort();
+    }
+
+    #[test]
+    fn context_meter_counts_tokens_and_omits_percentage_without_a_window() {
+        let mut thread = crate::store::Thread::new("Thread".into(), None, Vec::new());
+        for (id, role, input, output) in [
+            ("user", "user", None, None),
+            ("assistant-1", "assistant", Some(120), Some(30)),
+            ("assistant-2", "assistant", Some(80), Some(20)),
+        ] {
+            thread.messages.push(crate::store::ChatMessage {
+                id: id.into(),
+                role: role.into(),
+                content: String::new(),
+                provider_id: None,
+                provider_name: None,
+                model: None,
+                duration_ms: None,
+                notes: Vec::new(),
+                tools: Vec::new(),
+                usage: input
+                    .zip(output)
+                    .map(|(input, output)| crate::store::Usage { input, output }),
+                attachments: Vec::new(),
+                images: Vec::new(),
+                changes: Vec::new(),
+                kind: None,
+                created_at: 0,
+            });
+        }
+        let with_window = context_meter(&thread, Some(1000));
+        assert_eq!(with_window["input_tokens"], 200);
+        assert_eq!(with_window["output_tokens"], 50);
+        assert_eq!(with_window["last_prompt_tokens"], 80);
+        assert_eq!(with_window["context_length"], 1000);
+        assert_eq!(with_window["percent"], 8);
+        let without_window = context_meter(&thread, None);
+        assert_eq!(without_window["context_length"], Value::Null);
+        assert_eq!(without_window["percent"], Value::Null);
+        assert_eq!(without_window["last_prompt_tokens"], 80);
+    }
+
+    async fn mock_chat_state(
+        directory: &Path,
+        project: &Path,
+        responses: Vec<&'static str>,
+    ) -> (AppState, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let fake = Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let requests = Arc::clone(&requests);
+                move |Json(_body): Json<Value>| {
+                    let requests = Arc::clone(&requests);
+                    let responses = responses.clone();
+                    async move {
+                        let index = requests.fetch_add(1, Ordering::SeqCst);
+                        let body = responses.get(index).copied().unwrap_or("data: [DONE]\n\n");
+                        Response::builder()
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(body))
+                            .unwrap_or_else(|_| Response::new(Body::empty()))
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, fake).await.expect("fake server");
+        });
+        let store = Store::open(directory).await.expect("store");
+        let provider_id = "mock".to_owned();
+        let mut thread = Thread::new(
+            "Bot Chat".into(),
+            Some(project.to_string_lossy().into_owned()),
+            vec![RouteEntry {
+                provider_id: provider_id.clone(),
+                model: "m".into(),
+            }],
+        );
+        thread.id = "thread".into();
+        thread.agent_id = Some("bot".into());
+        {
+            let mut stored = store.state.lock().await;
+            stored.agents.push(Agent {
+                id: "bot".into(),
+                name: "Capri".into(),
+                system_prompt: String::new(),
+            });
+            stored.providers.push(Provider {
+                id: provider_id,
+                kind: ProviderKind::Openai,
+                name: "Mock".into(),
+                enabled: true,
+                base_url: Some(format!("http://{address}/v1")),
+                api_key: None,
+                models: vec!["m".into()],
+                cli: None,
+            });
+            stored.threads.push(thread);
+        }
+        (AppState::test(store), server)
+    }
+
+    #[tokio::test]
+    async fn empty_main_chat_route_is_repaired_on_open_and_send() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let (state, server) =
+            mock_chat_state(data.path(), project.path(), Vec::new()).await;
+        state.store.state.lock().await.threads[0].route.clear();
+
+        let opened = chat_open(&state, &json!({"bot":"bot"}))
+            .await
+            .expect("chat opens");
+        assert_eq!(opened["provider"], "mock");
+        assert_eq!(opened["model"], "m");
+        assert_eq!(state.store.state.lock().await.threads[0].route.len(), 1);
+
+        state.store.state.lock().await.threads[0].route.clear();
+        let (outgoing, _) = mpsc::unbounded_channel();
+        let (_, pending) = prepare_send(
+            &state,
+            &BridgeRuntime::default(),
+            &outgoing,
+            &json!({"bot":"bot","text":"hello"}),
+        )
+        .await
+        .expect("message prepares");
+        assert!(pending.is_some());
+        assert_eq!(state.store.state.lock().await.threads[0].route.len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn first_bot_is_capri() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = Store::open(directory.path()).await.expect("store opens");
+        let result = bots_list(&store, &BridgeRuntime::default())
+            .await
+            .expect("bots list");
+        assert_eq!(result["bots"][0]["display_name"], "Capri");
+        assert_eq!(result["bots"][0]["is_default"], true);
+        let stored = store.state.lock().await;
+        assert_eq!(stored.agents.len(), 1);
+        assert_eq!(stored.agents[0].name, "Capri");
+    }
+
+    #[test]
+    fn unimplemented_methods_have_a_capri_error() {
+        let error = not_available("plugins.list").expect_err("unsupported method");
+        assert_eq!(error.0, "not_available");
+        assert!(error.1.contains("not available in Capri"));
+    }
+
+    #[test]
+    fn core_events_translate_to_chat_events() {
+        let mut tool_names = HashMap::new();
+        assert_eq!(
+            translate_core_event(
+                "capri",
+                &json!({"type":"delta","text":"hello"}),
+                &mut tool_names
+            ),
+            vec![json!({"event":"delta","bot":"capri","text":"hello"})]
+        );
+        assert_eq!(
+            translate_core_event(
+                "capri",
+                &json!({"type":"tool","id":"tool-1","name":"list_dir","args":{"path":"."}}),
+                &mut tool_names
+            ),
+            vec![json!({
+                "event":"tool.start","bot":"capri","tool_id":"tool-1",
+                "name":"list_dir","detail":"{\"path\":\".\"}"
+            })]
+        );
+        assert_eq!(
+            translate_core_event(
+                "capri",
+                &json!({"type":"tool_result","id":"tool-1","ok":true,"output":"README.md"}),
+                &mut tool_names
+            ),
+            vec![json!({
+                "event":"tool.end","bot":"capri","tool_id":"tool-1",
+                "name":"list_dir","ok":true,"ms":0
+            })]
+        );
+        assert_eq!(
+            translate_core_event(
+                "capri",
+                &json!({"type":"approval","id":"tool-2","name":"run_command","args":{"command":"pwd"}}),
+                &mut tool_names
+            ),
+            vec![json!({
+                "event":"approval.request","bot":"capri","request_id":"tool-2",
+                "title":"Allow run_command?","command":"{\"command\":\"pwd\"}",
+                "choices":["once","session","always","deny"]
+            })]
+        );
+        assert_eq!(
+            translate_core_event(
+                "capri",
+                &json!({"type":"clarify","id":"ask-1","question":"Which file?","choices":["a","b"]}),
+                &mut tool_names
+            ),
+            vec![json!({
+                "event":"clarify.request","bot":"capri","request_id":"ask-1",
+                "question":"Which file?","choices":["a","b"],"timeout_s":600
+            })]
+        );
+        assert_eq!(
+            translate_core_event(
+                "capri",
+                &json!({"type":"done","message":{"id":"msg-1","content":"done"},"usage":{"input":3,"output":2}}),
+                &mut tool_names
+            ),
+            vec![
+                json!({"event":"message","bot":"capri","id":"msg-1","text":"done"}),
+                json!({"event":"status","bot":"capri","text":"Usage: 3 input, 2 output tokens"}),
+                json!({"event":"turn.end","bot":"capri","outcome":"done"})
+            ]
+        );
+        assert_eq!(
+            translate_core_event(
+                "capri",
+                &json!({"type":"error","error":"provider failed"}),
+                &mut tool_names
+            ),
+            vec![
+                json!({"event":"message","bot":"capri","id":"error-1","text":"provider failed"}),
+                json!({"event":"turn.end","bot":"capri","outcome":"error","error":"provider failed"})
+            ]
+        );
+        assert_eq!(
+            translate_core_event(
+                "capri",
+                &json!({"type":"fallback","provider_name":"first","model":"m","error":"busy"}),
+                &mut tool_names
+            ),
+            vec![json!({
+                "event":"status","bot":"capri","fallback":true,
+                "text":"Switching from first to fallback model m: busy"
+            })]
+        );
+    }
+
+    #[test]
+    fn attachment_base64_is_validated_and_decoded() {
+        assert_eq!(decode_base64("aGVsbG8=").expect("valid base64"), b"hello");
+        assert!(decode_base64("aGVsbG8").is_err());
+        assert!(decode_base64("a=AA").is_err());
+    }
+
+    #[tokio::test]
+    async fn chat_stream_emits_turn_and_tool_events() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let project = directory.path().join("project");
+        tokio::fs::create_dir(&project).await.expect("project");
+        tokio::fs::write(project.join("README.md"), "Project overview")
+            .await
+            .expect("readme");
+        let (state, server) = mock_chat_state(
+            &directory.path().join("data"),
+            &project,
+            vec![
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tool\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"}}]}\n\ndata: [DONE]\n\n",
+            ],
+        )
+        .await;
+        let runtime = BridgeRuntime::default();
+        let (outgoing, mut output) = mpsc::unbounded_channel();
+        let (result, pending) = prepare_send(
+            &state,
+            &runtime,
+            &outgoing,
+            &json!({"bot":"bot","text":"Read the README"}),
+        )
+        .await
+        .expect("send");
+        assert!(result["input_id"].is_string());
+        let pending = pending.expect("pending turn");
+        run_turns(state.clone(), runtime, outgoing, pending).await;
+        let events = std::iter::from_fn(|| output.try_recv().ok())
+            .filter_map(|message| match message {
+                Message::Text(text) => serde_json::from_str::<Value>(&text).ok(),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let names = events
+            .iter()
+            .filter_map(|event| event["event"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "turn.start",
+                "bot.status",
+                "status",
+                "tool.start",
+                "tool.end",
+                "delta",
+                "message",
+                "status",
+                "turn.end",
+                "bot.status"
+            ]
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn thread_methods_create_list_open_and_remove_agent_threads() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let project = directory.path().join("project");
+        tokio::fs::create_dir(&project).await.expect("project");
+        let (state, server) =
+            mock_chat_state(&directory.path().join("data"), &project, Vec::new()).await;
+        let runtime = BridgeRuntime::default();
+        let created = thread_create(&state, &json!({"bot":"bot","title":"Research"}))
+            .await
+            .expect("thread create");
+        let id = created["thread"].as_str().expect("thread id");
+        assert_eq!(created["title"], "Research");
+        let listed = thread_list(&state, &runtime, &json!({"bot":"bot"}))
+            .await
+            .expect("thread list");
+        assert_eq!(listed["threads"].as_array().expect("threads").len(), 1);
+        let opened = thread_open(&state, &runtime, &json!({"bot":"bot","thread":id}))
+            .await
+            .expect("thread open");
+        assert_eq!(opened["thread"], id);
+        assert_eq!(opened["model"], "m");
+        thread_remove(&state, &runtime, &json!({"bot":"bot","thread":id}))
+            .await
+            .expect("thread remove");
+        assert_eq!(
+            thread_list(&state, &runtime, &json!({"bot":"bot"}))
+                .await
+                .expect("thread list")["threads"]
+                .as_array()
+                .expect("threads")
+                .len(),
+            0
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn steering_queues_and_starts_the_next_turn_after_end() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let project = directory.path().join("project");
+        tokio::fs::create_dir(&project).await.expect("project");
+        let (state, server) = mock_chat_state(
+            &directory.path().join("data"),
+            &project,
+            vec![
+                "data: {\"choices\":[{\"delta\":{\"content\":\"First answer.\"}}]}\n\ndata: [DONE]\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Second answer.\"}}]}\n\ndata: [DONE]\n\n",
+            ],
+        )
+        .await;
+        let runtime = BridgeRuntime::default();
+        let (outgoing, mut output) = mpsc::unbounded_channel();
+        let (_, pending) = prepare_send(
+            &state,
+            &runtime,
+            &outgoing,
+            &json!({"bot":"bot","text":"first"}),
+        )
+        .await
+        .expect("first turn");
+        assert_eq!(
+            steer(
+                &state,
+                &runtime,
+                &outgoing,
+                &json!({"bot":"bot","text":"second"})
+            )
+            .await
+            .expect("steer")["status"],
+            "queued"
+        );
+        run_turns(state, runtime, outgoing, pending.expect("pending turn")).await;
+        let events = std::iter::from_fn(|| output.try_recv().ok())
+            .filter_map(|message| match message {
+                Message::Text(text) => serde_json::from_str::<Value>(&text).ok(),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let names = events
+            .iter()
+            .filter_map(|event| event["event"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "message.queued",
+                "turn.start",
+                "bot.status",
+                "status",
+                "delta",
+                "message",
+                "status",
+                "turn.end",
+                "message.taken",
+                "turn.start",
+                "bot.status",
+                "status",
+                "delta",
+                "message",
+                "status",
+                "turn.end",
+                "bot.status"
+            ]
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn interrupted_tool_emits_tool_end_before_turn_end() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (state, server) = mock_chat_state(directory.path(), directory.path(), Vec::new()).await;
+        let (sender, receiver) = mpsc::unbounded_channel();
+        sender
+            .send("data: {\"type\":\"tool\",\"id\":\"read-1\",\"name\":\"read_file\"}\n\n".into())
+            .expect("tool event");
+        sender
+            .send("data: {\"type\":\"done\",\"message\":{\"id\":\"stopped\",\"content\":\"\",\"notes\":[\"Stopped.\"]}}\n\n".into())
+            .expect("interrupt event");
+        drop(sender);
+        let (outgoing, mut output) = mpsc::unbounded_channel();
+        run_turns(
+            state,
+            BridgeRuntime::default(),
+            outgoing,
+            PendingTurn {
+                bot: "bot".into(),
+                thread_id: "thread".into(),
+                receiver,
+            },
+        )
+        .await;
+        let events = std::iter::from_fn(|| output.try_recv().ok())
+            .filter_map(|message| match message {
+                Message::Text(text) => serde_json::from_str::<Value>(&text).ok(),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let tool_end = events
+            .iter()
+            .position(|event| event["event"] == "tool.end")
+            .expect("closed tool event");
+        let turn_end = events
+            .iter()
+            .position(|event| event["event"] == "turn.end")
+            .expect("turn end event");
+        assert!(tool_end < turn_end);
+        assert_eq!(events[tool_end]["tool_id"], "read-1");
+        assert_eq!(events[tool_end]["ok"], false);
+        assert_eq!(events[turn_end]["outcome"], "interrupted");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["event"] == "turn.end")
+                .count(),
+            1
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn app_and_automation_ids_are_separate_from_request_ids() {
+        assert_eq!(
+            app_id_param(&json!({"id":"r1","app_id":"memory"})).expect("app id"),
+            "memory"
+        );
+        assert_eq!(
+            automation_id_param(&json!({"id":"r2","automation_id":"morning"}))
+                .expect("automation id"),
+            "morning"
+        );
+    }
+}

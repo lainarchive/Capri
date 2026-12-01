@@ -48,13 +48,11 @@ import type {
   AccountCli,
   AccountGroup,
   Skill,
+  ChatMode,
   SlashCommand,
   Automation,
-  CatalogResult,
-  InspectResult,
   OpMap,
-  PluginRow,
-  AppRun,
+  PluginManagerEntry,
   ComputerDriverRun,
   ComputerStatus,
   ComputerToggle,
@@ -307,6 +305,16 @@ export type RoutineItem = {
   /** The first of those runs (`ts` is the latest). */
   since?: number;
 };
+export type AutomationNeed = {
+  id: string;
+  bot: string;
+  automation_id: string;
+  name: string;
+  summary: string;
+  error?: string;
+  thread: string;
+  ts: number;
+};
 /** A card for an automation the bot made from this chat (`routine.added`): what, when, where it delivers. */
 export type RoutineAddedItem = {
   kind: "routineAdded";
@@ -529,6 +537,8 @@ export interface Chat {
   reasoning: string;
   /** What the route sends for `reasoning` when Hermes says so (`reasoning_wire`); "" when it does not. */
   reasoningWire: string;
+  mode?: ChatMode;
+  todos?: PlanItem[];
   loaded: boolean;
   sessionId: string | null;
   turnSeq: number;
@@ -640,6 +650,7 @@ export interface AppState {
   routines: Record<string, Routine[]>;
   /** Every bot's automations (`automations.list`, read from each profile's cron/jobs.json); null until read. */
   automations: Automation[] | null;
+  automationNeeds: AutomationNeed[];
   /** Every local bot's messaging platforms (`bots.platforms`, OMH's read-only reader); null until read. */
   platforms: PlatformsRead | null;
   models: Record<string, ModelOptions>;
@@ -790,6 +801,7 @@ const emptyChat = (): Chat => ({
   provider: "",
   reasoning: "",
   reasoningWire: "",
+  mode: "build",
   loaded: false,
   sessionId: null,
   turnSeq: 0,
@@ -886,7 +898,8 @@ export function initialState(): AppState {
     unread: {},
     elsewhere: {},
     routines: {},
-    automations: null,
+  automations: null,
+  automationNeeds: [],
     platforms: null,
     models: {},
     replyTo: {},
@@ -1250,6 +1263,8 @@ function applyOpened(chat: Chat, opened: ChatOpenResult, now: number, bot: strin
     provider: res.provider,
     reasoning: res.reasoning,
     reasoningWire: res.reasoning_wire ?? "",
+    mode: res.mode ?? chat.mode ?? "build",
+    todos: res.todos ?? chat.todos ?? [],
     loaded: true,
     sessionId: res.session_id,
     stale: false,
@@ -1296,6 +1311,7 @@ export type Action =
   | { type: "bots"; bots: Bot[] }
   | { type: "select"; bot: string; keepView?: boolean }
   | { type: "chat.opened"; bot: string; res: ChatOpenResult; now: number; since?: number }
+  | { type: "chat.mode"; bot: string; mode: ChatMode }
   /** Automation answers that came in while omher was closed (or not attached): `count` more unread. */
   | { type: "watch.missed"; bot: string; count: number }
   | {
@@ -1502,7 +1518,10 @@ function reduceEvent(state: AppState, ev: BridgeEvent, now: number): AppState {
       );
     }
     case "plan":
-      return touchChat(state, bot, (c) => patchTurn(c, (t) => ({ ...t, plan: parsePlan(ev.items) })));
+      return touchChat(state, bot, (c) => {
+        const plan = parsePlan(ev.items);
+        return { ...patchTurn(c, (t) => ({ ...t, plan })), todos: plan };
+      });
     case "rewound":
       return touchChat(state, bot, (c) => rewind(c));
     case "tool.start":
@@ -1813,6 +1832,22 @@ function reduceEvent(state: AppState, ev: BridgeEvent, now: number): AppState {
       return bumpUnread(touchChat(state, bot, (c) => withItems(c, [...c.items, item])), bot);
     }
     case "routine.ran": {
+      if (ev.thread) {
+        const need: AutomationNeed = {
+          id: `${ev.routine_id}:${ev.ts}`,
+          bot,
+          automation_id: ev.routine_id,
+          name: ev.name,
+          summary: ev.summary ?? "",
+          ...(ev.error ? { error: ev.error } : {}),
+          thread: ev.thread,
+          ts: ev.ts,
+        };
+        return {
+          ...state,
+          automationNeeds: [need, ...state.automationNeeds.filter((item) => item.id !== need.id)].slice(0, 32),
+        };
+      }
       // a delivered bot-chat run: its answer comes as that chat's message, which is the line and the unread
       if (ev.delivered) return state;
       // a run that went fine says nothing in the chat (a 30-minute job would fill it); Automations shows its last run.
@@ -1964,6 +1999,10 @@ export function reduce(state: AppState, a: Action): AppState {
         : state;
     case "chat.opened":
       return touchChat(state, a.bot, (c) => ({ ...applyOpened(c, a.res, a.now, a.bot, a.since), openError: null }));
+    case "chat.mode":
+      return state.chats[a.bot]
+        ? touchChat(state, a.bot, (chat) => ({ ...chat, mode: a.mode }))
+        : state;
     case "local.user":
       return touchChat(state, a.bot, (c0) => {
         // the running turn's answer stays above this message (answerSlot) when it is held (it goes out after the
@@ -2546,19 +2585,24 @@ export interface Actions {
   /** The bot's own `cron.manage` through the bridge: pause, resume or remove one job, or add one. Rejects with
    *  the bridge's error (Hermes' own text when it refused). */
   automationDo(bot: string, job: string, action: "pause" | "resume" | "remove"): Promise<void>;
-  addAutomation(p: OpMap["automations.add"]["params"]): Promise<{ job: string; name: string }>;
-  /** Plugins: reads and the bot's own `plugins.manage` (the page keeps its own copy). */
-  pluginsList(bot: string): Promise<PluginRow[]>;
-  pluginsCatalog(bot: string, query?: string, category?: string): Promise<CatalogResult>;
-  pluginsInspect(bot: string, catalogName: string): Promise<InspectResult>;
-  pluginsInstall(bot: string, catalogName: string, sha: string): Promise<OpMap["plugins.install"]["result"]>;
-  pluginsToggle(bot: string, key: string, enable: boolean): Promise<OpMap["plugins.toggle"]["result"]>;
-  pluginsUpdate(bot: string, name: string): Promise<OpMap["plugins.update"]["result"]>;
-  pluginsRemove(bot: string, name: string): Promise<void>;
+  addAutomation(p: OpMap["automations.add"]["params"]): Promise<OpMap["automations.add"]["result"]>;
+  runAutomation(id: string): Promise<void>;
+  pluginsToggle(bot: string, id: string, enabled: boolean): Promise<OpMap["plugins.toggle"]["result"]>;
+  pluginManagerList(): Promise<PluginManagerEntry[]>;
+  pluginManagerInspect(id: string): Promise<PluginManagerEntry>;
+  pluginManagerInstall(path: string, replace: boolean): Promise<PluginManagerEntry>;
+  pluginManagerToggle(id: string, enabled: boolean): Promise<void>;
+  pluginManagerRemove(id: string): Promise<void>;
+  pluginManagerReload(): Promise<PluginManagerEntry[]>;
+  pluginManagerPanel(id: string, panel: string): Promise<string>;
   /** Apps (BOUNDARY rule 41): Hermes' MCP catalog and the bot's integration skills, read from files; a press runs one
    *  of `hermes -p <bot> mcp install|login|remove <name>`. */
-  appsList(bot: string): Promise<OpMap["apps.list"]["result"]>;
-  appsRun(verb: "install" | "login" | "remove", bot: string, name: string): Promise<AppRun>;
+  appsList(): Promise<OpMap["apps.list"]["result"]>;
+  appsPresets(): Promise<OpMap["apps.presets"]["result"]>;
+  appsInstall(p: OpMap["apps.install"]["params"]): Promise<OpMap["apps.install"]["result"]>;
+  appsToggle(id: string, enabled: boolean): Promise<void>;
+  appsRemove(id: string): Promise<void>;
+  appsTools(id: string): Promise<OpMap["apps.tools"]["result"]["tools"]>;
   /** Computer use (BOUNDARY rule 52): "This computer" through Hermes' own read-only status command, and each bot's
    *  switch from its gateway; a press runs one of Hermes' fixed computer-use commands. Only a bot name and on/off go out. */
   computerStatus(): Promise<ComputerStatus>;
@@ -2580,6 +2624,7 @@ export interface Actions {
   loadModels(bot?: string): Promise<void>;
   /** Change the main chat's model (the selected bot's, or `bot`'s). */
   setModel(change: { model?: string; provider?: string; reasoning?: string }, bot?: string): Promise<void>;
+  setChatMode(bot: string, mode: ChatMode): Promise<void>;
   /** Hermes' own readiness probe for a bot (`bots.ready`); never cached in the store (chat/connect/ready.ts keeps it). */
   botReady(bot: string, provider?: string): Promise<BotReady>;
   togglePanel(open?: boolean): void;
@@ -2642,7 +2687,8 @@ export interface Actions {
   /** Side panel reads (never cached in the store; the panel keeps its own copy). */
   panelTerminal(bot: string): Promise<{ runs: TerminalRun[] }>;
   panelWorktrees(bot: string): Promise<{ worktrees: Worktree[] }>;
-  panelDiff(bot: string, path: string): Promise<WorktreeDiff>;
+  panelDiff(bot: string, path?: string, session?: string, turn_id?: string): Promise<WorktreeDiff>;
+  undoTurn(bot: string, session?: string, turn_id?: string, force?: boolean): Promise<OpMap["chat.undo"]["result"]>;
   /** A file the bot sent (`MEDIA:` line); never cached in the store. */
   readMedia(bot: string, path: string, info?: boolean): Promise<MediaFile>;
   /** Runs tab reads (read-only: nothing here retries or cancels a run). */
@@ -2656,7 +2702,7 @@ export interface Actions {
   /** A SESSIONS chat's title from the agent's own session files (`cli.title`). */
   cliTitle(agent: "claude" | "codex", session: string, cwd?: string): Promise<{ title: string; model?: string; started?: number }>;
   /** Subscription usage meters (sidebar); the meter keeps its own copy. */
-  usage(): Promise<{ providers: UsageProvider[] }>;
+  usage(bot?: string, session?: string): Promise<OpMap["usage.read"]["result"]>;
   /** TERMINALS folder headers' git state (rule 62, folderGit.ts): the stamps of `folders`, then one folder's read. */
   gitStamps(folders: string[]): Promise<{ stamps: Record<string, string | null> }>;
   gitStatus(folder: string): Promise<{ state: FolderGitState | null; later?: boolean }>;
@@ -2711,15 +2757,6 @@ export interface Store {
   subscribe(fn: () => void): () => void;
   dispatch(a: Action): void;
   actions: Actions;
-}
-
-function lastUserReplied(state: AppState, bot: string): boolean {
-  const items = state.chats[bot]?.items ?? [];
-  for (let i = items.length - 1; i >= 0; i -= 1) {
-    const it = items[i];
-    if (it.kind === "user") return !!it.reply;
-  }
-  return false;
 }
 
 const errText = (e: unknown) =>
@@ -3217,7 +3254,7 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
     if (state.ui.roster && state.bots.some((b) => b.name === bot)) listBot(bot, true);
     dispatch({ type: "select", bot, keepView });
     markWatchSeen(bot);
-    const jobs: Promise<unknown>[] = [loadElsewhere(bot), loadRoutines(bot), loadModels(bot)];
+    const jobs: Promise<unknown>[] = [loadModels(bot)];
     if (!state.threads[bot]) jobs.push(loadThreads(bot));
     if (!state.chats[bot]?.loaded) jobs.push(loadChat(bot).catch(fail));
     await Promise.all(jobs);
@@ -3226,7 +3263,6 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
   const reloadBots = async () => {
     try {
       const before = new Set(state.bots.map((b) => b.name));
-      const was = new Map(state.bots.map((b) => [b.name, b.status]));
       const r = await bridge.request("bots.list", {});
       dispatch({ type: "bots", bots: r.bots });
       ensureRoster();
@@ -3237,10 +3273,6 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       if (next) void selectBot(next.name, state.ui.view !== "chat");
       // a reconnect whose bots.list failed left chats unread (stale): read them now, so their held rows go out
       const names = new Set(state.bots.map((b) => b.name));
-      // a computer attached since, or whose link just went down (rule 45): its bots' platforms now, not at the next
-      // minute's poll
-      if (state.bots.some((b) => b.host && (!before.has(b.name) || (b.status === "offline" && was.get(b.name) !== "offline"))))
-        void loadPlatforms();
       const stale = Object.entries(state.chats).filter(([n, c]) => c.stale && c.loaded && names.has(n)).map(([n]) => n);
       // and the bots whose threads it left unread (stale), thread.list first
       const staleThreads = new Set(
@@ -3274,10 +3306,6 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       ...loaded.map(readChat),
       ...threaded.map(rereadThreads),
       ...peekUnlisted(),
-      loadElsewhere(),
-      loadRoutines(),
-      loadAutomations(),
-      loadPlatforms(),
     ]);
   };
   /** `bot`'s threads whose chat was read (opened in this run). */
@@ -3437,23 +3465,19 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       });
       bridge.onAny((ev) => {
         dispatch({ type: "event", ev, now: now() });
+        if (ev.event === "tool.end" && ev.name === "plugin_manager" && ev.ok)
+          window.dispatchEvent(new Event("capri-plugins-change"));
         // a removed thread's late events (its turn's end) leave no blank chat behind
         if (ev.session && goneThreads.has(folderKey(ev.bot, ev.session))) dispatch({ type: "chat.forget", bot: folderKey(ev.bot, ev.session) });
         for (const l of [...bridgeListeners]) l(ev);
         opts.onEvent?.(ev.session ? { ...ev, bot: folderKey(ev.bot, ev.session) } : ev, state);
         for (const fn of [...eventFns]) fn(ev);
-        if (ev.event === "elsewhere.update") void loadElsewhere(ev.bot);
         if (ev.event === "turn.end") pruneHeld(ev.session ? folderKey(ev.bot, ev.session) : ev.bot);
         // the chat's turn spoke: a message held behind it waits the full quiet time again
         if (quietFor.has(ev.session ? folderKey(ev.bot, ev.session) : ev.bot)) watchTurn(ev.session ? folderKey(ev.bot, ev.session) : ev.bot);
-        // After a turn the person pointed at a thread, re-read the places so the bot's new reply shows there.
-        if (ev.event === "turn.end" && lastUserReplied(state, ev.bot)) void loadElsewhere(ev.bot);
-        if (ev.event === "routine.ran") void loadRoutines(ev.bot);
         if (ev.event === "message" && ev.watch && !ev.session && ev.bot === state.selectedBot) markWatchSeen(ev.bot);
-        if (ev.event === "routine.ran" || ev.event === "routines.update" || ev.event === "routine.added" || ev.event === "brief.ready")
-          void loadAutomations();
         if (ev.event === "bots.update") void reloadBots();
-        if (ev.event === "platforms.update") void loadPlatforms();
+        if (ev.event === "automations.update") void loadAutomations();
         const tev = threadEvent(ev);
         if (tev) {
           if (tev.event === "thread.removed") {
@@ -3520,8 +3544,6 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
             : back?.bot && listed.includes(back.bot)
               ? back.bot
               : listed[0];
-        void loadAutomations();
-        void loadPlatforms();
         // the panel and view come back as the bot is selected, before its chat and lists load: put back only once
         // those reads ended, a click on the panel in the meantime (the places chip, ⌘.) was undone by it
         const loading = first ? selectBot(first) : Promise.resolve();
@@ -3735,7 +3757,9 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       await actions.send(text);
     },
     async automationDo(bot, job, action) {
-      await bridge.request(`automations.${action}` as "automations.pause", { bot, job });
+      void bot;
+      const op = action === "pause" ? "automations.pause" : action === "resume" ? "automations.resume" : "automations.remove";
+      await bridge.request(op, { id: job });
       await loadAutomations();
     },
     async addAutomation(p) {
@@ -3743,23 +3767,49 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       await loadAutomations();
       return r;
     },
-    pluginsList: async (bot) => (await bridge.request("plugins.list", { bot })).plugins,
-    pluginsCatalog: (bot, query, category) =>
-      bridge.request("plugins.catalog", { bot, ...(query ? { query } : {}), ...(category ? { category } : {}) }),
-    pluginsInspect: (bot, catalogName) => bridge.request("plugins.inspect", { bot, catalog_name: catalogName }),
-    pluginsInstall: (bot, catalogName, sha) => bridge.request("plugins.install", { bot, catalog_name: catalogName, inspected_sha: sha }),
-    pluginsToggle: (bot, key, enable) => bridge.request("plugins.toggle", { bot, key, enable }),
-    pluginsUpdate: (bot, name) => bridge.request("plugins.update", { bot, name }),
-    async pluginsRemove(bot, name) {
-      await bridge.request("plugins.remove", { bot, name });
+    async runAutomation(id) {
+      await bridge.request("automations.run_now", { id });
+      await loadAutomations();
     },
-    appsList: (bot) => bridge.request("apps.list", { bot }),
-    appsRun: (verb, bot, name) =>
-      verb === "install"
-        ? bridge.request("apps.install", { bot, name })
-        : verb === "login"
-          ? bridge.request("apps.login", { bot, name })
-          : bridge.request("apps.remove", { bot, name }),
+    pluginsToggle: (bot, id, enabled) => bridge.request("plugins.toggle", { bot, id, enabled }),
+    async pluginManagerList() {
+      const result = await bridge.request("plugins.list", { bot: "" });
+      return result.plugins;
+    },
+    async pluginManagerInspect(id) {
+      const result = await bridge.request("plugins.inspect", { bot: "", id });
+      return result.plugin;
+    },
+    async pluginManagerInstall(path, replace) {
+      const result = await bridge.request("plugins.install", { bot: "", path, replace });
+      return result.plugin;
+    },
+    async pluginManagerToggle(id, enabled) {
+      await bridge.request("plugins.toggle", { bot: "", id, enabled });
+    },
+    async pluginManagerRemove(id) {
+      await bridge.request("plugins.remove", { bot: "", id });
+    },
+    async pluginManagerReload() {
+      const result = await bridge.request("plugins.reload", { bot: "" });
+      return result.plugins;
+    },
+    async pluginManagerPanel(id, panel) {
+      const result = await bridge.request("plugins.panel", { bot: "", id, panel });
+      return result.html;
+    },
+    appsList: () => bridge.request("apps.list", {}),
+    appsPresets: () => bridge.request("apps.presets", {}),
+    appsInstall: (p) => bridge.request("apps.install", p),
+    async appsToggle(id, enabled) {
+      await bridge.request("apps.toggle", { id, enabled });
+    },
+    async appsRemove(id) {
+      await bridge.request("apps.remove", { id });
+    },
+    async appsTools(id) {
+      return (await bridge.request("apps.tools", { id })).tools;
+    },
     computerStatus: () => bridge.request("computer.status", {}),
     computerBot: (bot) => bridge.request("computer.bot", { bot }),
     computerToggle: (bot, on) => bridge.request("computer.toggle", { bot, on }),
@@ -3784,6 +3834,14 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       try {
         const current = await bridge.request("chat.set_model", { bot, ...change });
         dispatch({ type: "model.set", bot, current });
+      } catch (e) {
+        fail(e);
+      }
+    },
+    async setChatMode(bot, mode) {
+      try {
+        await bridge.request("chat.command", { bot, text: `/${mode}` });
+        dispatch({ type: "chat.mode", bot, mode });
       } catch (e) {
         fail(e);
       }
@@ -3921,7 +3979,10 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
     avatarOf: (bot) => bridge.request("bots.avatar", { bot }),
     panelTerminal: (bot) => bridge.request("panel.terminal", { bot }),
     panelWorktrees: (bot) => bridge.request("panel.worktrees", { bot }),
-    panelDiff: (bot, path) => bridge.request("panel.diff", { bot, path }),
+    panelDiff: (bot, path, session, turn_id) =>
+      bridge.request("panel.diff", { bot, ...(path ? { path } : {}), ...(session ? { session } : {}), ...(turn_id ? { turn_id } : {}) }),
+    undoTurn: (bot, session, turn_id, force) =>
+      bridge.request("chat.undo", { bot, ...(session ? { session } : {}), ...(turn_id ? { turn_id } : {}), ...(force ? { force } : {}) }),
     readMedia: (bot, path, info) => bridge.request("media.read", info ? { bot, path, info } : { bot, path }),
     runsList: (bot) => bridge.request("runs.list", { bot }),
     runsGet: (bot, run) => bridge.request("runs.get", { bot, run }),
@@ -3929,7 +3990,7 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
     threadPrs: (bot, thread, fresh) => threadReq("thread.prs", { bot, thread, ...(fresh ? { fresh } : {}) }),
     runsCli: (params = {}) => bridge.request("runs.cli", params),
     cliTitle: (agent, session, cwd) => bridge.request("cli.title", { agent, session, ...(cwd ? { cwd } : {}) }),
-    usage: () => bridge.request("usage.read", {}),
+    usage: (bot, session) => bridge.request("usage.read", { ...(bot ? { bot } : {}), ...(session ? { session } : {}) }),
     gitStamps: (folders) => bridge.request("term.git_stamps", { folders }),
     gitStatus: (folder) => bridge.request("term.git_status", { folder }),
     accounts: () => bridge.request("accounts.list", {}),

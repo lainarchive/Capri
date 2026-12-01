@@ -1,34 +1,40 @@
 // A thread of a bot in the main column: the bot's own header, timeline and composer, fed by the thread's chat
 // (`fold:<bot>:<thread>`). Same Chat parts as the main chat; only where the words go differs.
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { selectAsks, useStore } from "../state/store";
 import type { Bot } from "../lib/protocol";
 import { Timeline } from "../chat/parts/Timeline";
 import { Composer } from "../chat/parts/Composer";
 import { LostTurnBlock } from "../chat/parts/LostTurnBlock";
 import { promptsOf } from "../chat/parts/promptHistory";
+import { ContextMeter } from "../chat/ContextMeter";
 import { Avatar } from "../ui";
 import { t } from "../i18n";
 import { threadKey } from "./types";
+import { parseCommands, type AgentCommand } from "../chat/parts/commands";
 import { rowStatus } from "./ThreadTree";
 import { StatusGlyph } from "./StatusGlyph";
-import { ThreadPrCard, useThreadPrs } from "./ThreadPrs";
-import { namedPrs, withState } from "./prs";
 
 export function ThreadChat({ bot, thread }: { bot: Bot; thread: string }) {
   const s = useStore();
   const key = threadKey(bot.name, thread);
   const chat = s.chats[key];
+  const [commands, setCommands] = useState<{ bot: string; rows: AgentCommand[] } | null>(null);
+  useEffect(() => {
+    let active = true;
+    void s.slashCommands(bot.name).then((rows) => {
+      if (active) setCommands({ bot: bot.name, rows: parseCommands(rows) });
+    });
+    return () => {
+      active = false;
+    };
+  }, [bot.name, s.slashCommands]);
   const row = (s.threads[bot.name] ?? []).find((r) => r.thread === thread);
   const title = row?.title || t("thread.untitled");
   const away = s.conn !== "open";
   // the thread's chat stands in for a bot in the timeline and composer (its key, the bot's own picture and model)
   const as: Bot = { ...bot, name: key, model: chat?.model || bot.model, running: !!chat?.turn };
-  // the pull requests its bot named (rule 40): read when the thread opens; a card under the answer that last named each
-  const prs = useThreadPrs();
-  useEffect(() => prs.read(bot.name, thread, "open"), [prs, bot.name, thread]);
-  const cards = withState(namedPrs(chat?.items ?? []), prs.get(bot.name, thread)?.prs);
-  const busy = prs.busy(bot.name, thread);
+  const botCommands = commands?.bot === bot.name ? commands.rows : undefined;
   return (
     <>
       <header className="head th-head" data-testid="thread-header">
@@ -43,18 +49,15 @@ export function ThreadChat({ bot, thread }: { bot: Bot; thread: string }) {
         <span className="head-title th-head-title" data-testid="thread-title" title={title}>
           {title}
         </span>
+        <div className="head-right">
+          <ContextMeter bot={bot} compact />
+        </div>
       </header>
       <div className="pane" data-pane={key} data-testid="thread-chat" data-thread={thread}>
         <Timeline
           bot={as}
           face={<Avatar bot={bot.name} size={28} />}
           connectionNotice={false}
-          speak={bot}
-          afterAnswer={(it) =>
-            cards
-              .filter((c) => c.at === it.id)
-              .map((c) => <ThreadPrCard key={c.url} pr={c} remote={false} busy={busy} onRefresh={() => prs.read(bot.name, thread, "refresh")} />)
-          }
           emptyHint={
             !chat?.turn && (
               <div className="th-empty" data-testid="thread-empty">
@@ -68,6 +71,7 @@ export function ThreadChat({ bot, thread }: { bot: Bot; thread: string }) {
           key={key}
           bot={as}
           voice={bot}
+          commands={botCommands}
           running={!!chat?.turn}
           asking={selectAsks(s).some((a) => a.bot === key)}
           history={promptsOf(chat?.items)}

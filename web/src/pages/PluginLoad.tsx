@@ -50,8 +50,7 @@ export function PluginLoad({ bot, plugin, load, compact = false, testId = "plug-
     setSt({ load: "loading" });
     try {
       const r = await s.reloadPlugins(bot.name, plugin);
-      if (r.load === "failed") setSt({ load: "failed", why: r.line ?? "" });
-      else setSt({ load: r.load });
+      setSt({ load: r.load ?? "live" });
     } catch (e) {
       setSt({ load: "failed", why: typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e) });
     }
