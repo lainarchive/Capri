@@ -29,6 +29,9 @@ which = "8"
 rmcp = { version = "3.12", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client"] }
 sse-stream = "0.2.4"
 
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
 [dev-dependencies]
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

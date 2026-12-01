@@ -12,7 +12,7 @@ use tokio::{io::AsyncReadExt, process::Command};
 use url::Url;
 
 use crate::store::Provider;
-use crate::{Error, Result};
+use crate::{Error, Result, command_path::resolve_executable};
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(windows)]
@@ -774,7 +774,7 @@ fn preset_by_id(id: &str) -> Option<&'static CliPreset> {
 }
 
 fn executable_on_path(executable: &str) -> bool {
-    which::which(executable).is_ok()
+    resolve_executable(executable).is_some()
 }
 
 async fn stream_cli_chat(
@@ -879,10 +879,7 @@ async fn run_cli_command(
     mut on_delta: impl FnMut(String),
     api_key: Option<&str>,
 ) -> Result<String> {
-    let executable = match which::which(executable) {
-        Ok(path) => path,
-        Err(_) => PathBuf::from(executable),
-    };
+    let executable = resolve_executable(executable).unwrap_or_else(|| PathBuf::from(executable));
     #[cfg(windows)]
     let prompt = if is_batch_executable(&executable) {
         // shortcut: flattening loses formatting; move batch presets to stdin per preset later.
@@ -903,6 +900,8 @@ async fn run_cli_command(
     if let Some(directory) = cwd.filter(|directory| directory.is_dir()) {
         command.current_dir(directory);
     }
+    #[cfg(windows)]
+    command.env("PATH", crate::command_path::child_search_path(None));
     let mut child = command
         .spawn()
         .map_err(|_| Error::Upstream("Could not start the configured CLI provider.".into()))?;

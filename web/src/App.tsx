@@ -50,6 +50,16 @@ export function App() {
   }, [loadSettings, loadThreads]);
 
   useEffect(() => {
+    if (settingsOpen) loadProviders();
+  }, [settingsOpen, loadProviders]);
+
+  useEffect(() => {
+    const onFocus = () => loadProviders();
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [loadProviders]);
+
+  useEffect(() => {
     if (thread || route.length) return;
     const first = providers.find((p) => (p.kind !== 'cli' || p.available) && p.models.length);
     if (first) setRoute([{ provider_id: first.id, model: first.models[0] }]);
