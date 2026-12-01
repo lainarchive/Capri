@@ -1043,6 +1043,7 @@ async fn dispatch(
         }
         "thread.list" => thread_list(state, runtime, request).await,
         "thread.create" => thread_create(state, request).await,
+        "thread.set_auto_approve" => thread_set_auto_approve(state, request).await,
         "thread.open" => thread_open(state, runtime, request).await,
         "thread.remove" => thread_remove(state, runtime, request).await,
         "chat.interrupt" => {
@@ -1481,6 +1482,7 @@ async fn thread_list(
                 "started_at":thread.created_at as f64 / 1000.0,
                 "running":active.contains(&thread.id),
                 "needs":false,
+                "auto_approve":thread.auto_approve,
                 "message_count":thread.messages.len(),
                 "preview":thread.messages.last().map(|message| message.content.chars().take(120).collect::<String>()).unwrap_or_default(),
                 "last":thread.updated_at as f64 / 1000.0
@@ -1547,6 +1549,7 @@ async fn thread_create(state: &AppState, request: &Value) -> Result<Value, Bridg
         "started_at":thread.created_at as f64 / 1000.0,
         "running":false,
         "needs":false,
+        "auto_approve":thread.auto_approve,
         "message_count":0,
         "preview":"",
         "last":thread.updated_at as f64 / 1000.0,
@@ -1561,6 +1564,33 @@ async fn thread_create(state: &AppState, request: &Value) -> Result<Value, Bridg
         .await
         .map_err(|error| ("internal", error.to_string()))?;
     Ok(row)
+}
+
+async fn thread_set_auto_approve(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let bot = bot_param(request)?;
+    let agent = find_agent(&state.store, bot).await?;
+    let id = request
+        .get("thread")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or(("bad_request", "A thread id is required.".into()))?;
+    let auto_approve = request
+        .get("auto_approve")
+        .and_then(Value::as_bool)
+        .ok_or(("bad_request", "An access choice is required.".into()))?;
+    let mut stored = state.store.state.lock().await;
+    let thread = stored
+        .threads
+        .iter_mut()
+        .find(|thread| thread.id == id && thread.agent_id.as_deref() == Some(agent.id.as_str()))
+        .ok_or(("not_found", "Thread not found.".into()))?;
+    thread.auto_approve = auto_approve;
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| ("internal", error.to_string()))?;
+    Ok(json!({"auto_approve":auto_approve}))
 }
 
 async fn thread_open(
@@ -1607,6 +1637,7 @@ async fn thread_open(
             crate::store::Mode::Plan => "plan",
             crate::store::Mode::Creator => "creator"
         },
+        "auto_approve":thread.auto_approve,
         "todos":thread.todos.iter().map(|todo| json!({
             "text":todo.text,
             "status":match todo.status {
@@ -2090,6 +2121,7 @@ async fn chat_open(state: &AppState, request: &Value) -> Result<Value, (&'static
     let result = json!({
         "session_id":session,"messages":messages,"running":false,
         "model":model,"provider":provider,"reasoning":"","reasoning_wire":"",
+        "auto_approve":thread.auto_approve,
         "mode":match thread.mode { Mode::Build => "build", Mode::Plan => "plan", Mode::Creator => "creator" },
         "todos":thread.todos.iter().map(|todo| json!({
             "text":todo.text,
@@ -2950,15 +2982,40 @@ mod tests {
             .expect("thread create");
         let id = created["thread"].as_str().expect("thread id");
         assert_eq!(created["title"], "Research");
+        assert_eq!(
+            thread_set_auto_approve(
+                &state,
+                &json!({"bot":"bot","thread":id,"auto_approve":true})
+            )
+            .await
+            .expect("thread access")["auto_approve"],
+            true
+        );
         let listed = thread_list(&state, &runtime, &json!({"bot":"bot"}))
             .await
             .expect("thread list");
         assert_eq!(listed["threads"].as_array().expect("threads").len(), 1);
+        assert_eq!(listed["threads"][0]["auto_approve"], true);
         let opened = thread_open(&state, &runtime, &json!({"bot":"bot","thread":id}))
             .await
             .expect("thread open");
         assert_eq!(opened["thread"], id);
         assert_eq!(opened["model"], "m");
+        assert_eq!(opened["auto_approve"], true);
+        let persisted = crate::store::Store::open(&directory.path().join("data"))
+            .await
+            .expect("reopen state");
+        assert!(
+            persisted
+                .state
+                .lock()
+                .await
+                .threads
+                .iter()
+                .find(|thread| thread.id == id)
+                .expect("persisted thread")
+                .auto_approve
+        );
         thread_remove(&state, &runtime, &json!({"bot":"bot","thread":id}))
             .await
             .expect("thread remove");

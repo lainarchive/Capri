@@ -10,16 +10,18 @@ import { useBotRuns, useRunsPoll, workingCount } from "../../runs/live";
 
 /** Set once the person picks a panel tab themselves; until then the button opens on Plans. */
 export const PICKED_KEY = "omher.panelPicked";
-export const tabPicked = () => {
+const CODEX_PICKED_KEY = "capri.codex.panelPicked";
+const pickedKey = (layout: "omher" | "codex") => layout === "codex" ? CODEX_PICKED_KEY : PICKED_KEY;
+export const tabPicked = (layout: "omher" | "codex" = "omher") => {
   try {
-    return typeof localStorage !== "undefined" && localStorage.getItem(PICKED_KEY) === "1";
+    return typeof localStorage !== "undefined" && localStorage.getItem(pickedKey(layout)) === "1";
   } catch {
     return false;
   }
 };
-export const markTabPicked = () => {
+export const markTabPicked = (layout: "omher" | "codex" = "omher") => {
   try {
-    if (typeof localStorage !== "undefined") localStorage.setItem(PICKED_KEY, "1");
+    if (typeof localStorage !== "undefined") localStorage.setItem(pickedKey(layout), "1");
   } catch {
     /* no storage: the button keeps opening on Plans */
   }
@@ -34,6 +36,7 @@ export function PanelButton({ bot }: { bot: Bot }) {
 export function PanelToggle({ working: n }: { working: number }) {
   const s = useStore();
   const open = s.ui.panelOpen;
+  const layout = s.ui.look?.layout ?? "omher";
   const key = isMac() ? "⌘." : "Ctrl+.";
   const label = n > 0 ? t(n === 1 ? "head.panelLive1" : "head.panelLive", { n, key }) : t("head.panel", { key });
   return (
@@ -45,7 +48,8 @@ export function PanelToggle({ working: n }: { working: number }) {
       data-working={n}
       onClick={() => {
         if (open) s.togglePanel(false);
-        else if (n > 0 || !tabPicked()) s.setPanelTab("runs");
+        else if (layout === "codex" && !tabPicked(layout)) s.setPanelTab("diff");
+        else if (n > 0 || !tabPicked(layout)) s.setPanelTab("runs");
         else s.togglePanel(true);
       }}
     >

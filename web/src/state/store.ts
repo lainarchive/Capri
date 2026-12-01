@@ -127,6 +127,8 @@ export interface Turn {
   plan?: PlanItem[];
   /** What the agent thought, when it sends the text (SESSIONS agents); at most THINKING_MAX characters. */
   thinking?: string;
+  thinkingStartedAt?: number;
+  thinkingDurationMs?: number;
   /** The words written between the last tool call and a `clarify` ask: the question's context, which the cut below
    *  would otherwise drop. Held until the ask arrives, then kept as its own row above the card. */
   askNote?: string;
@@ -175,6 +177,8 @@ export type MessageItem = {
   id: string;
   ts: number;
   text: string;
+  /** Assistant row's turn, for Codex's changed-files card. */
+  turnId?: string;
   /** assistant rows only: the answer to an automation's delivered result, drawn under a "Watch · <name>" line. */
   watch?: { name: string; ts: number };
   /** Finalized with only interim text; keep the note's passive rendering. */
@@ -535,6 +539,7 @@ export interface Chat {
   model: string;
   provider: string;
   reasoning: string;
+  auto_approve?: boolean;
   /** What the route sends for `reasoning` when Hermes says so (`reasoning_wire`); "" when it does not. */
   reasoningWire: string;
   mode?: ChatMode;
@@ -587,15 +592,20 @@ export type Palette = "omh" | "graphite" | "ocean" | "forest" | "sunset" | "rose
 export type BubbleStyle = "soft" | "solid" | "open";
 export const BUBBLE_STYLES: BubbleStyle[] = ["soft", "solid", "open"];
 export type TextSize = "small" | "medium" | "large";
+export type Layout = "omher" | "codex";
 export interface Look {
   palette: Palette;
   bubbles: BubbleStyle;
   text: TextSize;
+  layout: Layout;
 }
 export const PALETTES: Palette[] = ["omh", "graphite", "ocean", "forest", "sunset", "rose", "tahoe"];
 export interface Ui {
   panelOpen: boolean;
   panelTab: PanelTabId;
+  reviewClosed: string[];
+  reviewSeen: Record<string, string>;
+  reviewTurn: string | null;
   /** The run the Runs tab shows (a full id, or a dag run name from a chat line); null = the first in its list. */
   runId: string | null;
   /** The side panel is maximised in place: it takes every pixel right of the sidebar and the chat column folds to 0
@@ -807,7 +817,7 @@ const emptyChat = (): Chat => ({
   turnSeq: 0,
 });
 
-const DEFAULT_LOOK: Look = { palette: "tahoe", bubbles: "soft", text: "small" };
+const DEFAULT_LOOK: Look = { palette: "tahoe", bubbles: "soft", text: "small", layout: "omher" };
 
 function readStoreItem(key: string): string | null {
   try {
@@ -842,6 +852,7 @@ function readLook(): Look {
       palette: PALETTES.includes(v.palette as Palette) ? (v.palette as Palette) : DEFAULT_LOOK.palette,
       bubbles: BUBBLE_STYLES.includes(v.bubbles as BubbleStyle) ? (v.bubbles as BubbleStyle) : "soft",
       text: v.text === "medium" || v.text === "large" ? v.text : "small",
+      layout: v.layout === "codex" ? "codex" : DEFAULT_LOOK.layout,
     };
   } catch {
     return { ...DEFAULT_LOOK };
@@ -907,6 +918,9 @@ export function initialState(): AppState {
     ui: {
       panelOpen: false,
       panelTab: "details",
+      reviewClosed: [],
+      reviewSeen: {},
+      reviewTurn: null,
       runId: null,
       panelMax: false,
       draft: null,
@@ -1073,13 +1087,22 @@ function endTurn(chat: Chat, now: number, outcome: NonNullable<Turn["outcome"]>,
   if (!chat.turn) return chat;
   const stop = outcome === "interrupted";
   const patched = patchTurn(chat, (t) => ({
-    ...t,
+    ...finishThinking(t, now),
     endedAt: now,
     outcome,
     ...(error ? { error } : {}),
     steps: t.steps.map((s) => (s.endedAt ? s : { ...s, endedAt: now, ...(stop ? { ok: false, stopped: true } : {}) })),
   }));
   return { ...patched, lastTurn: patched.turn, turn: null };
+}
+
+function finishThinking(turn: Turn, now: number): Turn {
+  if (turn.thinkingStartedAt === undefined) return turn;
+  return {
+    ...turn,
+    thinkingStartedAt: undefined,
+    thinkingDurationMs: (turn.thinkingDurationMs ?? 0) + Math.max(0, now - turn.thinkingStartedAt),
+  };
 }
 
 /** The end of a step the person stopped, reported after its turn was over (Codex's command ran on): the stopped
@@ -1262,6 +1285,7 @@ function applyOpened(chat: Chat, opened: ChatOpenResult, now: number, bot: strin
     model: res.model,
     provider: res.provider,
     reasoning: res.reasoning,
+    auto_approve: res.auto_approve ?? chat.auto_approve ?? false,
     reasoningWire: res.reasoning_wire ?? "",
     mode: res.mode ?? chat.mode ?? "build",
     todos: res.todos ?? chat.todos ?? [],
@@ -1353,7 +1377,7 @@ export type Action =
   | { type: "models"; bot: string; options: ModelOptions }
   | { type: "model.set"; bot: string; current: ModelCurrent & { reasoning_levels?: string[] } }
   | { type: "ui.panel"; open?: boolean }
-  | { type: "ui.panelTab"; tab: PanelTabId }
+  | { type: "ui.panelTab"; tab: PanelTabId; turn?: string }
   | { type: "ui.run"; run: string | null }
   | { type: "ui.panelMax"; open: boolean; tab?: PanelTabId }
   | { type: "ui.draft"; bot: string; text: string }
@@ -1377,6 +1401,7 @@ export type Action =
   | { type: "turn.reasonMoved"; bot: string; error: string }
   /** A bot's threads as `thread.list` read them (rows the app already holds keep their live title and time). */
   | { type: "threads"; bot: string; threads: ThreadRow[] }
+  | { type: "thread.autoApprove"; bot: string; thread: string; autoApprove: boolean }
   /** One thread joined (made here, or the bot opened one) or changed (named, active). */
   | { type: "thread.upsert"; bot: string; row: ThreadRow }
   /** A thread was archived: its row, its chat and the asks in it go. */
@@ -1505,17 +1530,45 @@ function reduceEvent(state: AppState, ev: BridgeEvent, now: number): AppState {
         const text = typeof ev.text === "string" ? ev.text : "";
         const had = c.turn.thinking ?? "";
         const kept = text && had.length < THINKING_MAX ? (had + text).slice(0, THINKING_MAX) : had;
-        if (c.turn.status && kept === had) return c;
-        return patchTurn(c, (t) => ({ ...t, ...(t.status ? {} : { status: THINKING }), ...(kept ? { thinking: kept } : {}) }));
+        const startsThought = !!text && c.turn.thinkingStartedAt === undefined;
+        if (c.turn.status && kept === had && !startsThought) return c;
+        return patchTurn(c, (t) => ({
+          ...t,
+          ...(startsThought ? { thinkingStartedAt: now } : {}),
+          ...(t.status ? {} : { status: THINKING }),
+          ...(kept ? { thinking: kept } : {}),
+        }));
       });
     case "tool.diff": {
       const files = Array.isArray(ev.files) ? ev.files.filter((f) => f && typeof f.path === "string" && Array.isArray(f.lines)) : [];
       if (!files.length) return state;
       // the step's line says the same counts as its change (`calc.py +4`, `a.ts +3 -1, b.ts +1`)
       const detail = files.map((f) => `${f.path}${f.added ? ` +${f.added}` : ""}${f.removed ? ` -${f.removed}` : ""}`).join(", ");
-      return touchChat(state, bot, (c) =>
+      const next = touchChat(state, bot, (c) =>
         patchTurn(c, (t) => ({ ...t, steps: t.steps.map((s) => (s.id === ev.tool_id ? { ...s, diff: files, detail } : s)) })),
       );
+      const current = state.ui.thread && state.selectedBot ? threadKey(state.selectedBot, state.ui.thread) : state.selectedBot;
+      const turn = next.chats[bot]?.turn;
+      if (
+        state.ui.look.layout !== "codex" ||
+        state.ui.view !== "chat" ||
+        !current ||
+        current !== bot ||
+        !turn?.steps.some((step) => step.id === ev.tool_id && step.diff?.length) ||
+        state.ui.reviewClosed.includes(current) ||
+        state.ui.reviewSeen[current] === turn.id
+      )
+        return next;
+      return {
+        ...next,
+        ui: {
+          ...next.ui,
+          panelOpen: true,
+          panelTab: "diff",
+          reviewTurn: turn.id,
+          reviewSeen: { ...state.ui.reviewSeen, [current]: turn.id },
+        },
+      };
     }
     case "plan":
       return touchChat(state, bot, (c) => {
@@ -1550,7 +1603,7 @@ function reduceEvent(state: AppState, ev: BridgeEvent, now: number): AppState {
         const context = ask && !preface && c.turn?.lastProgress;
         const base = context ? withItems(c, c.items.map((i) => i.kind === "progress" && i.id === context ? { ...i, clarifyContext: true } : i)) : c;
         const stepped = patchTurn(base, (t) => ({
-          ...t,
+          ...finishThinking(t, now),
           status: activityText(ev.name, ev.detail, ev.action),
           ...(ask ? { askNote: preface || undefined } : {}),
           lastProgress: undefined,
@@ -1697,8 +1750,13 @@ function reduceEvent(state: AppState, ev: BridgeEvent, now: number): AppState {
         // a steer read before this answer, with no note since: the answer is the bot's first word on it
         const acked = read.steerAck ? ackSteer(read, text) : read;
         const withoutPreview = preview ? withItems(acked, acked.items.filter((i) => i !== preview)) : acked;
-        const cleared = patchTurn({ ...withoutPreview, steeredUnread: undefined, steerAck: null }, (t) => ({ ...t, streaming: "", cut: undefined, lastProgress: undefined }));
-        const msg: MessageItem = { kind: "assistant", id: ev.id, ts: now / 1000, text, ...(!hasFinal ? { previewOnly: true } : {}), ...(ev.watch ? { watch: ev.watch } : {}) };
+        const cleared = patchTurn({ ...withoutPreview, steeredUnread: undefined, steerAck: null }, (t) => ({
+          ...finishThinking(t, now),
+          streaming: "",
+          cut: undefined,
+          lastProgress: undefined,
+        }));
+        const msg: MessageItem = { kind: "assistant", id: ev.id, ts: now / 1000, text, ...(t ? { turnId: t.id } : {}), ...(!hasFinal ? { previewOnly: true } : {}), ...(ev.watch ? { watch: ev.watch } : {}) };
         const exists = cleared.items.some((i) => i.kind === "assistant" && i.id === ev.id);
         added = !exists;
         const slot = answerSlot(cleared);
@@ -1780,7 +1838,7 @@ function reduceEvent(state: AppState, ev: BridgeEvent, now: number): AppState {
         if (ev.outcome === "done" && c.turn && said) {
           const text = said;
           const slot = answerSlot(c);
-          base = withItems(c, [...c.items.slice(0, slot), { kind: "assistant", id: `${c.turn.id}-a`, ts: now / 1000, text }, ...c.items.slice(slot)]);
+          base = withItems(c, [...c.items.slice(0, slot), { kind: "assistant", id: `${c.turn.id}-a`, ts: now / 1000, text, turnId: c.turn.id }, ...c.items.slice(slot)]);
           base = patchTurn(base, (t) => ({ ...t, streaming: "", cut: undefined }));
         }
         // a steer read with no note before the end: what the turn said last is the bot's word on it
@@ -1952,6 +2010,19 @@ export function reduce(state: AppState, a: Action): AppState {
       });
       return { ...state, threads: { ...state.threads, [a.bot]: rows } };
     }
+    case "thread.autoApprove":
+      return {
+        ...state,
+        chats: state.chats[a.bot]?.sessionId === a.thread
+          ? { ...state.chats, [a.bot]: { ...state.chats[a.bot]!, auto_approve: a.autoApprove } }
+          : state.chats,
+        threads: {
+          ...state.threads,
+          [a.bot]: (state.threads[a.bot] ?? []).map((row) =>
+            row.thread === a.thread ? { ...row, auto_approve: a.autoApprove } : row,
+          ),
+        },
+      };
     case "thread.upsert": {
       const list = state.threads[a.bot] ?? [];
       const i = list.findIndex((r) => r.thread === a.row.thread);
@@ -2152,11 +2223,30 @@ export function reduce(state: AppState, a: Action): AppState {
     }
     case "ui.panel": {
       const open = a.open ?? !state.ui.panelOpen;
+      const key = state.ui.thread && state.selectedBot ? threadKey(state.selectedBot, state.ui.thread) : state.selectedBot;
+      const reviewClosed = key && state.ui.look.layout === "codex"
+        ? open
+          ? state.ui.reviewClosed.filter((thread) => thread !== key)
+          : [...new Set([...state.ui.reviewClosed, key])]
+        : state.ui.reviewClosed;
       // closing the panel also restores it: it opens again at its own width
-      return { ...state, ui: { ...state.ui, panelOpen: open, ...(open ? {} : { panelMax: false }) } };
+      return { ...state, ui: { ...state.ui, panelOpen: open, reviewClosed, ...(open ? {} : { panelMax: false }) } };
     }
     case "ui.panelTab":
-      return { ...state, ui: { ...state.ui, panelOpen: true, panelTab: a.tab } };
+      return {
+        ...state,
+        ui: {
+          ...state.ui,
+          panelOpen: true,
+          panelTab: a.tab,
+          ...(a.tab === "diff" ? { reviewTurn: a.turn ?? null } : {}),
+          ...(state.ui.thread && state.selectedBot
+            ? { reviewClosed: state.ui.reviewClosed.filter((thread) => thread !== threadKey(state.selectedBot!, state.ui.thread!)) }
+            : state.selectedBot
+              ? { reviewClosed: state.ui.reviewClosed.filter((thread) => thread !== state.selectedBot) }
+              : {}),
+        },
+      };
     case "ui.run":
       return { ...state, ui: { ...state.ui, panelOpen: true, panelTab: "runs", runId: a.run } };
     case "ui.panelMax":
@@ -2623,13 +2713,13 @@ export interface Actions {
   setLanguage(lang: Lang): void;
   loadModels(bot?: string): Promise<void>;
   /** Change the main chat's model (the selected bot's, or `bot`'s). */
-  setModel(change: { model?: string; provider?: string; reasoning?: string }, bot?: string): Promise<void>;
-  setChatMode(bot: string, mode: ChatMode): Promise<void>;
+  setModel(change: { model?: string; provider?: string; reasoning?: string }, bot?: string, session?: string): Promise<void>;
+  setChatMode(bot: string, mode: ChatMode, session?: string): Promise<void>;
   /** Hermes' own readiness probe for a bot (`bots.ready`); never cached in the store (chat/connect/ready.ts keeps it). */
   botReady(bot: string, provider?: string): Promise<BotReady>;
   togglePanel(open?: boolean): void;
   /** Open the side panel on one tab (Details, Terminal, Schedule, Worktrees, Diff). */
-  setPanelTab(tab: PanelTabId): void;
+  setPanelTab(tab: PanelTabId, turnId?: string): void;
   /** Open the Runs tab on one run (null: the first in the list). */
   openRun(run: string | null): void;
   /** Maximise the side panel in place (every pixel right of the sidebar) or restore it to its own width; `tab`
@@ -2726,8 +2816,9 @@ export interface Actions {
   reloadPlugins(bot: string, name?: string): Promise<OpMap["plugins.reload"]["result"]>;
   /** Re-read a bot's threads (`thread.list`). */
   loadThreads(bot: string): Promise<void>;
+  setThreadAutoApprove(bot: string, thread: string, autoApprove: boolean): Promise<void>;
   /** A new, empty thread under `bot`, opened in the main column (the composer takes focus). */
-  newThread(bot: string): Promise<string | null>;
+  newThread(bot: string, cwd?: string): Promise<string | null>;
   /** `./thread <text>`: a new thread under `bot`, opened, with `first` sent as its first message (it names the
    *  thread); an empty `first` is the same as newThread. Nothing goes to the bot's main chat. */
   newThreadWith(bot: string, first: string): Promise<string | null>;
@@ -3409,9 +3500,24 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       const res = await threadReq("thread.open", { bot, thread });
       if (!current()) return;
       dispatch({ type: "chat.opened", bot: key, res: { ...res, session_id: res.thread }, now: now(), since });
-      // the folder the open thread runs in (a restored row may have listed none): the terminal's next tab starts there
-      const row = (state.threads[bot] ?? []).find((r) => r.thread === thread);
-      if (row && res.cwd && res.cwd !== row.cwd) dispatch({ type: "thread.upsert", bot, row: { ...row, cwd: res.cwd } });
+      const old = (state.threads[bot] ?? []).find((r) => r.thread === thread);
+      dispatch({
+        type: "thread.upsert",
+        bot,
+        row: old
+          ? { ...old, cwd: res.cwd || old.cwd, running: res.running, ...(res.auto_approve === undefined ? {} : { auto_approve: res.auto_approve }) }
+          : {
+              thread,
+              title: res.title,
+              cwd: res.cwd,
+              started_at: now() / 1000,
+              running: res.running,
+              needs: false,
+              auto_approve: res.auto_approve ?? false,
+              message_count: res.messages.length,
+              last: now() / 1000,
+            },
+      });
     } catch (e) {
       if (current()) dispatch({ type: "chat.failed", bot: key, message: errText(e) });
     }
@@ -3421,10 +3527,10 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
   let threadSeq = 0;
   // One thread.create, its row and chat opened; null (and a line where the person acted) when it is refused. A
   // `title` (a task's) names the thread until Hermes gives it one.
-  const createThread = async (bot: string, title?: string): Promise<string | null> => {
+  const createThread = async (bot: string, title?: string, cwd?: string): Promise<string | null> => {
     try {
       const key = `t${Date.now().toString(36)}${(threadSeq += 1)}`;
-      const r = await threadReq("thread.create", title === undefined ? { bot, key } : { bot, key, title });
+      const r = await threadReq("thread.create", { bot, key, ...(title === undefined ? {} : { title }), ...(cwd ? { cwd } : {}) });
       const { model, provider, reasoning, ...row } = r;
       dispatch({ type: "thread.upsert", bot, row: { ...row, ...(title === undefined ? {} : { title: row.title || title }), last: now() / 1000 } });
       const ck = threadRoute(bot, row.thread);
@@ -3828,27 +3934,27 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       setLang(lang);
       dispatch({ type: "ui.lang", lang });
     },
-    async setModel(change, which) {
+    async setModel(change, which, session) {
       const bot = which ?? state.selectedBot;
       if (!bot) return;
       try {
-        const current = await bridge.request("chat.set_model", { bot, ...change });
-        dispatch({ type: "model.set", bot, current });
+        const current = await bridge.request("chat.set_model", { bot, ...change, ...(session ? { session } : {}) });
+        dispatch({ type: "model.set", bot: session ? threadKey(bot, session) : bot, current });
       } catch (e) {
         fail(e);
       }
     },
-    async setChatMode(bot, mode) {
+    async setChatMode(bot, mode, session) {
       try {
-        await bridge.request("chat.command", { bot, text: `/${mode}` });
-        dispatch({ type: "chat.mode", bot, mode });
+        await bridge.request("chat.command", { bot, text: `/${mode}`, ...(session ? { session } : {}) });
+        dispatch({ type: "chat.mode", bot: session ? threadKey(bot, session) : bot, mode });
       } catch (e) {
         fail(e);
       }
     },
     botReady: (bot, provider) => bridge.request("bots.ready", provider ? { bot, provider } : { bot }),
     togglePanel: (open) => dispatch({ type: "ui.panel", open }),
-    setPanelTab: (tab) => dispatch({ type: "ui.panelTab", tab }),
+    setPanelTab: (tab, turn) => dispatch({ type: "ui.panelTab", tab, turn }),
     openRun: (run) => dispatch({ type: "ui.run", run }),
     setPanelMax: (open, tab) => dispatch({ type: "ui.panelMax", open, tab }),
     async draftTo(bot, text) {
@@ -4019,12 +4125,17 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
     restartScope: (bot) => bridge.request("bots.restart_scope", { bot }),
     reloadPlugins: (bot, name) => bridge.request("plugins.reload", name ? { bot, name } : { bot }),
     loadThreads,
-    newThread(bot) {
+    async setThreadAutoApprove(bot, thread, auto_approve) {
+      const result = await threadReq("thread.set_auto_approve", { bot, thread, auto_approve });
+      dispatch({ type: "thread.autoApprove", bot, thread, autoApprove: result.auto_approve });
+    },
+    newThread(bot, cwd) {
       // one press = one thread: a second press while the create is out reuses it (a fresh key would make a second thread)
-      const out = newThreads.get(bot);
+      const key = `${bot}\n${cwd ?? ""}`;
+      const out = newThreads.get(key);
       if (out) return out;
-      const made = createThread(bot).finally(() => newThreads.delete(bot));
-      newThreads.set(bot, made);
+      const made = createThread(bot, undefined, cwd).finally(() => newThreads.delete(key));
+      newThreads.set(key, made);
       return made;
     },
     async newThreadWith(bot, first) {

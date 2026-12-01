@@ -6,7 +6,7 @@ const mocks = vi.hoisted(() => {
   const state = {
     ui: {
       theme: "dark",
-      look: "tahoe",
+      look: { palette: "tahoe", bubbles: "soft", text: "small", layout: "omher" },
       lang: "en",
       view: "chat",
       thread: null,
@@ -29,6 +29,7 @@ vi.mock("../state/store", () => ({
 vi.mock("../features", () => ({ slots: { detailsPanel: () => "BOT_DETAILS_SLOT" } }));
 vi.mock("../chat/Chat", () => ({ Chat: () => "CAPRI_CHAT" }));
 vi.mock("../sidebar/Sidebar", () => ({ Sidebar: () => "SIDEBAR" }));
+vi.mock("../sidebar/CodexSidebar", () => ({ CodexSidebar: () => "CODEX_SIDEBAR" }));
 vi.mock("./theme", () => ({ useLookAttributes: () => {}, useThemeAttribute: () => {} }));
 vi.mock("./shortcuts", () => ({ useShortcuts: () => {} }));
 vi.mock("./badge", () => ({ useAsksBadge: () => {} }));
@@ -50,6 +51,13 @@ describe("App chat route", () => {
 
   it("renders the selected bot chat in the main pane", () => {
     expect(renderToStaticMarkup(<App />)).toContain("CAPRI_CHAT");
+  });
+
+  it("selects the Codex sidebar only when that layout is enabled", () => {
+    mocks.state.ui.look.layout = "codex";
+    expect(renderToStaticMarkup(<App />)).toContain("CODEX_SIDEBAR");
+    mocks.state.ui.look.layout = "omher";
+    expect(renderToStaticMarkup(<App />)).toContain("SIDEBAR");
   });
 
   it("offers one New chat action when no bot is selected", () => {

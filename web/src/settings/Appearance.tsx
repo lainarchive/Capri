@@ -1,6 +1,6 @@
 // Settings > General > Appearance: theme, colour set, bubble style and text size, with a live preview.
 // The choices only change how Capri looks on this computer (saved in localStorage).
-import { useStore, PALETTES, BUBBLE_STYLES, type BubbleStyle, type Palette, type TextSize, type Theme } from "../state/store";
+import { useStore, PALETTES, BUBBLE_STYLES, type BubbleStyle, type Layout, type Palette, type TextSize, type Theme } from "../state/store";
 import { Seg } from "../chat/model/Seg";
 import { t, tx, type Key } from "../i18n";
 
@@ -23,6 +23,10 @@ const SIZES: { value: TextSize; label: Key }[] = [
   { value: "small", label: "look.small" },
   { value: "medium", label: "look.medium" },
   { value: "large", label: "look.large" },
+];
+const LAYOUTS: { value: Layout; label: Key }[] = [
+  { value: "omher", label: "look.omher" },
+  { value: "codex", label: "look.codex" },
 ];
 const opts = <V extends string>(list: { value: V; label: Key }[]) => list.map((o) => ({ value: o.value, label: t(o.label) }));
 
@@ -55,6 +59,22 @@ export function Appearance() {
           </div>
           <div className="st-v">
             <Seg small label={t("look.theme")} value={s.ui.theme} options={opts(THEMES)} onChange={(v) => s.setTheme(v as Theme)} testId="theme-seg" />
+          </div>
+        </div>
+        <div className="st-row">
+          <div className="st-k">
+            <b>{t("look.layout")}</b>
+            <span>{t("look.layoutHint")}</span>
+          </div>
+          <div className="st-v">
+            <Seg
+              small
+              label={t("look.layout")}
+              value={look.layout}
+              options={opts(LAYOUTS)}
+              onChange={(v) => s.setLook({ layout: v as Layout })}
+              testId="layout-seg"
+            />
           </div>
         </div>
         <div className="st-row ap-row-col">

@@ -16,6 +16,7 @@ import { composing as imeComposing } from "../../lib/ime";
 import { newer, older, onFirstLine, onLastLine, type Recall, type Step } from "./promptHistory";
 import { useVoiceMic } from "../voice/useVoiceMic";
 import { insertTranscript } from "../voice/voice";
+import { ThreadAccess } from "./ThreadAccess";
 
 const MAX_H = 200;
 
@@ -58,6 +59,11 @@ export function Composer({
   onNewThread,
   history,
   voice,
+  modelPicker,
+  threadAccess,
+  showModes = false,
+  modeBot,
+  modeSession,
 }: {
   bot: Bot;
   running: boolean;
@@ -94,6 +100,11 @@ export function Composer({
   history?: string[];
   /** The bot whose own Hermes turns the composer's recordings into text (a bot's main chat or one of its threads). */
   voice?: Bot;
+  modelPicker?: ReactNode;
+  threadAccess?: { bot: string; thread: string };
+  showModes?: boolean;
+  modeBot?: string;
+  modeSession?: string;
 }) {
   // unsent text survives switching chats and restarts (drafts.ts; the composer is keyed by its chat)
   const [text, setText] = useState(() => getDraft(bot.name));
@@ -109,7 +120,23 @@ export function Composer({
   const good = chips.filter((c) => !c.reason);
   const has = text.trim().length > 0 || good.length > 0;
   const store = useStore();
+  const codex = store.ui.look.layout === "codex";
   const chatMode = store.chats[bot.name]?.mode ?? "build";
+  const modeButtons = (className: string) => (
+    <div className={className} role="group" aria-label={t("cmp.chatMode")}>
+      {(["plan", "build", "creator"] as const).map((mode) => (
+        <button
+          key={mode}
+          type="button"
+          aria-pressed={chatMode === mode}
+          disabled={offline || running}
+          onClick={() => void store.setChatMode(modeBot ?? bot.name, mode, modeSession)}
+        >
+          {mode === "creator" ? t("cmp.creator") : mode === "build" ? t("cmp.build") : t("cmp.plan")}
+        </button>
+      ))}
+    </div>
+  );
   // where an ArrowUp/ArrowDown walk through `history` stands (promptHistory.ts)
   const recall = useRef<Recall>(null);
   // leaving this chat mid-walk keeps the text typed before the walk as the draft, not the prompt on show
@@ -472,21 +499,7 @@ export function Composer({
             </button>
           </span>
       )}
-      {skillsOn && (
-        <div className="cmp-mode" role="group" aria-label={t("cmp.chatMode")}>
-          {(["plan", "build", "creator"] as const).map((mode) => (
-            <button
-              key={mode}
-              type="button"
-              aria-pressed={chatMode === mode}
-              disabled={offline || running}
-              onClick={() => void store.setChatMode(bot.name, mode)}
-            >
-              {mode === "creator" ? t("cmp.creator") : mode === "build" ? t("cmp.build") : t("cmp.plan")}
-            </button>
-          ))}
-        </div>
-      )}
+      {skillsOn && !codex && modeButtons("cmp-mode")}
       <div className="composer-row">
           {onSendFiles && (
             <AttachButton
@@ -647,6 +660,13 @@ export function Composer({
           )}
         </div>
       </div>
+      {codex && (modelPicker || skillsOn || showModes || threadAccess) && (
+        <div className="codex-composer-chips" data-testid="codex-composer-chips">
+          {modelPicker}
+          {(skillsOn || showModes) && modeButtons("codex-mode")}
+          {threadAccess && <ThreadAccess bot={threadAccess.bot} thread={threadAccess.thread} />}
+        </div>
+      )}
       {heldNote && has && (
         <div className="cmp-held" role="note" data-testid="composer-held">
           {heldNote}

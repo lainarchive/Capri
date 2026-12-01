@@ -15,6 +15,7 @@ export interface ThreadRow {
   running: boolean;
   /** An approval or question of it waits (as the bridge saw it). */
   needs: boolean;
+  auto_approve?: boolean;
   message_count: number;
   preview?: string;
   /** seconds since epoch of the last thing that happened in it (set by the app as events arrive) */
@@ -35,12 +36,14 @@ export interface ThreadOpenResult {
   reasoning: string;
   todos?: import("../lib/protocol").PlanItem[];
   mode?: import("../lib/protocol").ChatMode;
+  auto_approve?: boolean;
 }
 
 export interface ThreadOps {
   "thread.create": { params: { bot: string; title?: string; cwd?: string; key?: string }; result: ThreadRow & { model: string; provider: string; reasoning: string } };
   "thread.list": { params: { bot: string }; result: { threads: ThreadRow[] } };
   "thread.open": { params: { bot: string; thread: string }; result: ThreadOpenResult };
+  "thread.set_auto_approve": { params: { bot: string; thread: string; auto_approve: boolean }; result: { auto_approve: boolean } };
   "thread.remove": { params: { bot: string; thread: string }; result: { thread: string; archived: boolean } };
   /** The PRs the bot named in its answers in this thread, newest first (at most three), with GitHub's word on each
    *  through the person's own `gh` (BOUNDARY rules 21 and 40). `fresh`: the person pressed Refresh. */

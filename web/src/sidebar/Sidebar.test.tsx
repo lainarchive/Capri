@@ -1,9 +1,11 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Sidebar } from "./Sidebar";
+import { CodexSidebar, filterCodexThreads } from "./CodexSidebar";
+import type { ThreadRow } from "../threads/types";
 
 const state = vi.hoisted(() => ({
-  ui: { view: "chat", pinned: [], thread: null, settingsPage: "general" },
+  ui: { view: "chat", pinned: [], thread: null, settingsPage: "general", look: { layout: "omher" } },
   bots: [{ name: "capri", display_name: "Capri", status: "online" }],
   selectedBot: "capri",
   threads: {},
@@ -44,7 +46,12 @@ vi.mock("../sessions/SessionBackgroundMenu", () => ({ SessionBackgroundMenu: () 
 vi.mock("../sessions/entry", () => ({ SESSIONS_ENTRY: false }));
 vi.mock("./Needs", () => ({ NeedsStrip: () => null }));
 vi.mock("./UpdateButton", () => ({ UpdateButton: () => null }));
-vi.mock("../threads/ThreadTree", () => ({ hiddenThreadUnread: () => 0, ThreadTree: () => null }));
+vi.mock("../threads/ThreadTree", () => ({
+  hiddenThreadUnread: () => 0,
+  ThreadTree: () => null,
+  rowStatus: (s: typeof state, bot: string, row: { thread: string; running: boolean; needs: boolean }) =>
+    row.running ? "running" : row.needs ? "needs_you" : s.chats[`fold:${bot}:${row.thread}`]?.lastTurn?.outcome === "error" ? "failed" : "idle",
+}));
 vi.mock("./Dock", () => ({ Dock: () => null }));
 vi.mock("./dockState", () => ({ useBotsAbove: () => [] }));
 vi.mock("./revealBot", () => ({ revealBotTop: () => {}, revealPending: () => false, wholeTopOf: () => 0 }));
@@ -56,6 +63,12 @@ vi.mock("./DiskChip", () => ({ DiskChip: () => null }));
 vi.mock("./CpuChip", () => ({ CpuChip: () => null }));
 
 describe("Sidebar bot list", () => {
+  beforeEach(() => {
+    state.ui.look.layout = "omher";
+    state.threads = {};
+    state.chats = {};
+  });
+
   it("shows the listed Capri bot instead of hiding the bot section", () => {
     const html = renderToStaticMarkup(<Sidebar />);
     const section = html.match(/<section[^>]*data-testid="side-bots"[^>]*>/)?.[0];
@@ -65,5 +78,46 @@ describe("Sidebar bot list", () => {
     expect(html).toContain('data-testid="nav-apps"');
     expect(html).toContain('data-testid="nav-automations"');
     expect(html).toContain('data-testid="nav-plugins"');
+  });
+
+  it("groups Codex threads by project and keeps folderless chats separate", () => {
+    state.ui.look.layout = "codex";
+    state.threads = {
+      capri: [
+        { thread: "project-thread", title: "Project task", cwd: "/home/you/code/relay", started_at: 10, last: 20, running: true, needs: false, message_count: 1 },
+        { thread: "approval-thread", title: "Waiting on approval", cwd: "/home/you/code/relay", started_at: 15, last: 18, running: false, needs: true, message_count: 1 },
+        { thread: "error-thread", title: "Failed task", cwd: "/home/you/code/relay", started_at: 8, last: 9, running: false, needs: false, message_count: 1 },
+        { thread: "loose-thread", title: "Loose chat", cwd: "", started_at: 5, last: 5, running: false, needs: false, message_count: 1 },
+      ],
+    } as never;
+    state.chats = { "fold:capri:error-thread": { lastTurn: { outcome: "error" } } } as never;
+
+    const html = renderToStaticMarkup(<CodexSidebar />);
+
+    expect(html).toContain('data-testid="codex-sidebar"');
+    expect(html).toContain('title="/home/you/code/relay"');
+    expect(html).toContain("relay");
+    expect(html).toContain("Chats");
+    expect(html).toContain("Loose chat");
+    expect(html.indexOf('data-testid="codex-thread-project-thread"')).toBeLessThan(
+      html.indexOf('data-testid="codex-thread-approval-thread"'),
+    );
+    expect(html.indexOf('data-testid="codex-thread-approval-thread"')).toBeLessThan(
+      html.indexOf('data-testid="codex-thread-error-thread"'),
+    );
+    expect(html).toContain('data-testid="codex-status-dot"');
+    expect(html).toContain('data-state="running"');
+    expect(html).toContain('data-state="needs-you"');
+    expect(html).toContain('data-state="error"');
+  });
+
+  it("filters Codex threads by title and keeps a matching child's parent", () => {
+    const rows = [
+      { thread: "parent", title: "Parent topic", cwd: "/project", started_at: 1, last: 2, running: false, needs: false, message_count: 1 },
+      { thread: "child", title: "Deploy report", cwd: "/project", started_at: 2, last: 3, running: false, needs: false, message_count: 1, parent_thread_id: "parent" },
+      { thread: "other", title: "Unrelated", cwd: "", started_at: 1, last: 1, running: false, needs: false, message_count: 1 },
+    ] as ThreadRow[];
+
+    expect(filterCodexThreads(rows, "deploy").map((row) => row.thread)).toEqual(["parent", "child"]);
   });
 });

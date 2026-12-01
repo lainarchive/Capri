@@ -8,6 +8,7 @@ import { MentionContext, type Mentions } from "../chat/parts/Mention";
 import { botResolver } from "../chat/parts/mentions";
 import { Chat } from "../chat/Chat";
 import { Sidebar } from "../sidebar/Sidebar";
+import { CodexSidebar } from "../sidebar/CodexSidebar";
 import { DetailsFallback } from "./DetailsFallback";
 import { PanelResizer } from "./PanelResizer";
 import { TermMenu } from "../sessions/term/TermMenu";
@@ -73,7 +74,7 @@ export function App() {
   return (
     <MentionContext.Provider value={mentions}>
     <div className={`window${panelOpen ? " panel-open" : ""}${panelMax ? " panel-max" : ""}`} data-testid="window" lang={s.ui.lang}>
-      <Sidebar />
+      {s.ui.look.layout === "codex" ? <CodexSidebar /> : <Sidebar />}
       <main className="main" inert={panelMax} aria-hidden={panelMax || undefined}>
         {s.ui.view === "settings" ? <SettingsView /> : s.ui.view === "plugins" ? <LocalPluginsPage /> : s.ui.view === "apps" ? <AppsPage /> : s.ui.view === "automations" ? <AutomationsPage /> : s.ui.view === "session" ? (
           <Suspense fallback={null}>

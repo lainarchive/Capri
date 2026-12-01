@@ -720,6 +720,7 @@ export interface ChatOpenResult {
   session_id: string;
   messages: Msg[];
   running: boolean;
+  auto_approve?: boolean;
   /** Turns of this chat Hermes lost in a restart: the chat is paused until they are discarded. */
   lost?: LostTurn[];
   model: string;

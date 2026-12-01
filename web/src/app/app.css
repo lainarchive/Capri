@@ -65,6 +65,119 @@ html[data-theme="dark"][data-palette="tahoe"] .details {
 .details {
   position: relative;
 }
+
+[data-layout="codex"] .window {
+  margin: 0 !important;
+  height: 100vh !important;
+  border-radius: 0 !important;
+  background: var(--bg) !important;
+  backdrop-filter: none !important;
+  box-shadow: none !important;
+}
+[data-layout="codex"] .side {
+  margin: 0 !important;
+  border-radius: 0 !important;
+  border-right: 1px solid var(--line-soft);
+  background: var(--side) !important;
+  backdrop-filter: none !important;
+  box-shadow: none !important;
+}
+[data-layout="codex"] .details {
+  border-left: 1px solid var(--line-soft) !important;
+  background: var(--side) !important;
+  backdrop-filter: none !important;
+}
+[data-layout="codex"] .thread {
+  --thread-w: 760px;
+}
+[data-layout="codex"] .cw {
+  width: min(760px, calc(100% - 48px));
+}
+[data-layout="codex"] .msg.u .b {
+  border-radius: 999px;
+}
+[data-layout="codex"] .msg.a .b {
+  max-width: 100%;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: 15px;
+  line-height: 1.6;
+}
+[data-layout="codex"] .row-assistant {
+  display: flex;
+  flex-direction: column;
+}
+[data-layout="codex"] .codex-changed-files {
+  width: min(760px, calc(100% - 38px));
+  margin: 10px 0 0 38px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--side);
+}
+[data-layout="codex"] .codex-changed-head,
+[data-layout="codex"] .codex-changed-counts,
+[data-layout="codex"] .codex-file summary {
+  display: flex;
+  align-items: center;
+}
+[data-layout="codex"] .codex-changed-head {
+  min-height: 38px;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 12px;
+}
+[data-layout="codex"] .codex-changed-counts {
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+[data-layout="codex"] .codex-changed-counts strong {
+  color: var(--body);
+  font-weight: 500;
+}
+[data-layout="codex"] .codex-added {
+  color: var(--ok);
+}
+[data-layout="codex"] .codex-removed {
+  color: var(--danger);
+}
+[data-layout="codex"] .codex-changed-head button {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+[data-layout="codex"] .codex-changed-head button:hover {
+  color: var(--ink);
+}
+[data-layout="codex"] .codex-file {
+  border-top: 1px solid var(--line-soft);
+}
+[data-layout="codex"] .codex-file summary {
+  min-height: 34px;
+  gap: 9px;
+  padding: 0 12px;
+  color: var(--body);
+  font-size: 12px;
+  cursor: pointer;
+  list-style-position: inside;
+}
+[data-layout="codex"] .codex-file summary:hover {
+  background: var(--hover);
+}
+[data-layout="codex"] .codex-file summary span:first-child {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+[data-layout="codex"] .codex-file .dv {
+  margin: 0 8px 8px;
+}
 .panel-resizer {
   /* inside the panel's edge: .details clips what sticks out */
   position: absolute;
@@ -329,3 +442,116 @@ html[data-theme="dark"][data-palette="tahoe"] .details {
 }
 .agent-start button:hover { filter: brightness(1.08); }
 .agent-start button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+[data-layout="codex"] .codex-composer-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  padding: 0 8px 8px;
+}
+[data-layout="codex"] .codex-composer-chips .mp {
+  min-height: 28px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--side);
+}
+[data-layout="codex"] .codex-mode {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--side);
+}
+[data-layout="codex"] .codex-mode button {
+  min-height: 22px;
+  padding: 1px 9px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+[data-layout="codex"] .codex-mode button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 14%, var(--side));
+  color: var(--ink);
+}
+[data-layout="codex"] .codex-mode button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+[data-layout="codex"] .codex-mode button:focus-visible,
+[data-layout="codex"] .codex-access button:focus-visible,
+[data-layout="codex"] .codex-changed-head button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+[data-layout="codex"] .codex-access-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  margin-left: auto;
+}
+[data-layout="codex"] .codex-access {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--side);
+  color: var(--muted);
+  font-size: 11px;
+}
+[data-layout="codex"] .codex-access > span {
+  padding: 0 6px;
+}
+[data-layout="codex"] .codex-access button {
+  min-height: 22px;
+  padding: 1px 8px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+}
+[data-layout="codex"] .codex-access button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 14%, var(--side));
+  color: var(--ink);
+}
+[data-layout="codex"] .codex-access button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+[data-layout="codex"] .codex-access-error {
+  max-width: 250px;
+  margin-top: 3px;
+  color: var(--danger);
+  font-size: 11px;
+}
+[data-layout="codex"] .codex-terminal-toggle {
+  display: inline-grid;
+  width: 28px;
+  height: 28px;
+  place-items: center;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+[data-layout="codex"] .codex-terminal-toggle:hover,
+[data-layout="codex"] .codex-terminal-toggle[aria-pressed="true"] {
+  border-color: var(--line);
+  background: var(--side);
+  color: var(--ink);
+}
+[data-layout="codex"] .codex-terminal-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

@@ -3,6 +3,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import type { Bot, Routine, TerminalRun, Worktree, WorktreeDiff } from "../lib/protocol";
 import { getStore, useStore } from "../state/store";
+import { changedFiles } from "../chat/changedFiles";
+import { DiffView } from "../chat/activity/Work";
 import { shortTime } from "../app/time";
 import { t, tx, type Key } from "../i18n";
 import { SourceIcon, Spinner } from "../ui";
@@ -517,6 +519,11 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
   const target = path ?? trees.data?.worktrees[0]?.path ?? null;
   const session = store.ui.thread;
   const chat = store.chats[session ? threadKey(bot.name, session) : bot.name];
+  const review = store.ui.reviewTurn
+    ? [chat?.turn, chat?.lastTurn, ...(chat?.items ?? []).flatMap((item) => item.kind === "activity" ? [item.turn] : [])]
+        .find((turn) => turn?.id === store.ui.reviewTurn)
+    : undefined;
+  const reviewFiles = review ? changedFiles(review) : [];
   const diff = useLoad(`d:${bot.name}:${target ?? ""}:${chat?.sessionId ?? ""}`, () =>
     act().panelDiff(bot.name, target ?? undefined, chat?.sessionId ?? undefined),
   );
@@ -564,7 +571,15 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
         <Loading error={diff.error} />
       ) : (
         <>
-          {d.turn_files && (
+          {reviewFiles.length > 0 ? (
+            <section className="pn-turn-diff" data-testid="turn-diff" data-turn={review?.id}>
+              <div className="pn-sec">
+                {t("pn.turnChanges")}
+                <span>{reviewFiles.length === 1 ? t("pn.file1") : t("pn.files", { n: reviewFiles.length })}</span>
+              </div>
+              <DiffView files={reviewFiles} />
+            </section>
+          ) : d.turn_files && (
             <section className="pn-turn-diff" data-testid="turn-diff">
               <div className="pn-sec">
                 {t("pn.turnChanges")}

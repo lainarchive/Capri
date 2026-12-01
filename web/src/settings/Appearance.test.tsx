@@ -1,0 +1,26 @@
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
+import { Appearance } from "./Appearance";
+
+const state = vi.hoisted(() => ({
+  ui: { theme: "dark", look: { palette: "tahoe", bubbles: "soft", text: "small", layout: "omher" } },
+  setLook: vi.fn(),
+  setTheme: vi.fn(),
+}));
+
+vi.mock("../state/store", () => ({
+  useStore: () => state,
+  PALETTES: ["omh", "graphite", "ocean", "forest", "sunset", "rose", "tahoe"],
+  BUBBLE_STYLES: ["soft", "solid", "open"],
+}));
+
+describe("Appearance layout", () => {
+  it("offers Omher and Codex layouts before colour", () => {
+    const html = renderToStaticMarkup(<Appearance />);
+
+    expect(html).toContain('aria-label="Layout"');
+    expect(html).toContain("Omher");
+    expect(html).toContain("Codex");
+    expect(html.indexOf("Layout")).toBeLessThan(html.indexOf("Colour"));
+  });
+});

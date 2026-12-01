@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
     threads: { capri: [{ thread: "thread-1", title: "Build thread" }] },
     chats: {},
     conn: "open",
+    ui: { look: { layout: "omher" } },
   },
 }));
 

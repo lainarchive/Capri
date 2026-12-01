@@ -14,6 +14,8 @@ import { threadKey } from "./types";
 import { parseCommands, type AgentCommand } from "../chat/parts/commands";
 import { rowStatus } from "./ThreadTree";
 import { StatusGlyph } from "./StatusGlyph";
+import { TerminalToggle } from "../chat/parts/TerminalToggle";
+import { slots } from "../features";
 
 export function ThreadChat({ bot, thread }: { bot: Bot; thread: string }) {
   const s = useStore();
@@ -35,6 +37,7 @@ export function ThreadChat({ bot, thread }: { bot: Bot; thread: string }) {
   // the thread's chat stands in for a bot in the timeline and composer (its key, the bot's own picture and model)
   const as: Bot = { ...bot, name: key, model: chat?.model || bot.model, running: !!chat?.turn };
   const botCommands = commands?.bot === bot.name ? commands.rows : undefined;
+  const Picker = slots.modelPicker;
   return (
     <>
       <header className="head th-head" data-testid="thread-header">
@@ -51,6 +54,7 @@ export function ThreadChat({ bot, thread }: { bot: Bot; thread: string }) {
         </span>
         <div className="head-right">
           <ContextMeter bot={bot} compact />
+          {s.ui.look.layout === "codex" && <TerminalToggle />}
         </div>
       </header>
       <div className="pane" data-pane={key} data-testid="thread-chat" data-thread={thread}>
@@ -71,6 +75,11 @@ export function ThreadChat({ bot, thread }: { bot: Bot; thread: string }) {
           key={key}
           bot={as}
           voice={bot}
+          modelPicker={Picker ? <Picker bot={bot} chat={chat} session={thread} /> : undefined}
+          threadAccess={{ bot: bot.name, thread }}
+          showModes
+          modeBot={bot.name}
+          modeSession={thread}
           commands={botCommands}
           running={!!chat?.turn}
           asking={selectAsks(s).some((a) => a.bot === key)}

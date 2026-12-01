@@ -319,6 +319,20 @@ describe("reducer: a full turn", () => {
   });
 });
 
+describe("thread Access", () => {
+  it("reads and changes auto-approve for the main chat thread", () => {
+    let state = reduce(initialState(), {
+      type: "chat.opened",
+      bot: "kami",
+      res: opened({ auto_approve: true }),
+      now: T0,
+    });
+    expect(state.chats.kami.auto_approve).toBe(true);
+    state = reduce(state, { type: "thread.autoApprove", bot: "kami", thread: "s1", autoApprove: false });
+    expect(state.chats.kami.auto_approve).toBe(false);
+  });
+});
+
 describe("reducer: approvals and clarifications", () => {
   const approval: BridgeEvent = {
     event: "approval.request",
@@ -336,6 +350,16 @@ describe("reducer: approvals and clarifications", () => {
     expect(s.chats.kami.turn!.status).toBe("Waiting for approval");
     s = reduce(s, { type: "approval.resolved", bot: "kami", request_id: "ap1", choice: "deny" });
     expect(s.chats.kami.items.find((i) => i.kind === "approval")).toMatchObject({ resolved: "deny" });
+  });
+
+  it("keeps a pending approval separate from the activity group that Codex folds", () => {
+    const s = run(initialState(), [
+      { event: "turn.start", bot: "kami" },
+      { event: "tool.start", bot: "kami", tool_id: "read", name: "read_file", detail: "README.md" },
+      { event: "tool.end", bot: "kami", tool_id: "read", name: "read_file", ok: true, ms: 1 },
+      approval,
+    ]);
+    expect(s.chats.kami.items.map((item) => item.kind)).toEqual(["activity", "approval"]);
   });
 
   it("clarify card records the answer", () => {
@@ -675,6 +699,8 @@ function fakeBridge() {
           return { providers: [], current: { model: "Opus 5.5", provider: "claude-proxy", reasoning: "high" }, reasoning_levels: ["low"] };
         case "chat.send":
           return { input_id: "i1" };
+        case "thread.set_auto_approve":
+          return { auto_approve: params.auto_approve };
         case "skills.list":
           if (params.bot === "friren") throw { code: "unknown_op", message: "no such op: skills.list" };
           return { skills: [{ name: "plan", description: "Plan it" }, { name: "review", description: "" }] };
@@ -740,6 +766,32 @@ describe("store", () => {
       events.removeEventListener("capri-plugins-change", onChange);
       vi.unstubAllGlobals();
     }
+  });
+
+  it("changes a thread's Access choice and refreshes its row", async () => {
+    const f = fakeBridge();
+    const store = createStore(f.bridge, { now: () => T0 });
+    store.dispatch({
+      type: "threads",
+      bot: "kami",
+      threads: [{
+        thread: "t1",
+        title: "Build",
+        cwd: "",
+        started_at: T0 / 1000,
+        running: false,
+        needs: false,
+        auto_approve: false,
+        message_count: 0,
+      }],
+    });
+    await store.actions.setThreadAutoApprove("kami", "t1", true);
+    expect(f.calls.find((call) => call.op === "thread.set_auto_approve")?.params).toEqual({
+      bot: "kami",
+      thread: "t1",
+      auto_approve: true,
+    });
+    expect(store.getState().threads.kami?.[0]?.auto_approve).toBe(true);
   });
 
   it("a bot outside the list that bots.list reads offline (not attached yet) is still asked for its waiting prompts", async () => {
@@ -1358,5 +1410,36 @@ describe("chatTarget: where a chat key's words go", () => {
     expect(chatTarget("fold:kami:a:b", ["kami"])).toEqual({ bot: "kami", session: "a:b" });
     expect(chatTarget("fold:kami:t1")).toEqual({ bot: "kami", session: "t1" });
     expect(chatTarget(folderKey("p1:kami", "t1"), ["p1:kami"])).toEqual({ bot: "p1:kami", session: "t1" });
+  });
+});
+
+describe("Codex review pane", () => {
+  const codexState = () => {
+    const state = initialState();
+    return {
+      ...state,
+      selectedBot: "kami",
+      ui: { ...state.ui, view: "chat" as const, thread: null, look: { ...state.ui.look, layout: "codex" as const } },
+    };
+  };
+  const diff = [
+    { event: "turn.start", bot: "kami" },
+    { event: "tool.start", bot: "kami", tool_id: "write-1", name: "write_file", detail: "notes.txt" },
+    { event: "tool.diff", bot: "kami", tool_id: "write-1", files: [{ path: "notes.txt", kind: "add", lines: ["+hello"], added: 1, removed: 0 }] },
+  ] as BridgeEvent[];
+
+  it("opens the diff tab on the first diff only in Codex layout", () => {
+    const codex = run(codexState(), diff);
+    expect(codex.ui).toMatchObject({ panelOpen: true, panelTab: "diff" });
+
+    const omher = run({ ...codexState(), ui: { ...codexState().ui, look: { ...initialState().ui.look, layout: "omher" } } }, diff);
+    expect(omher.ui.panelOpen).toBe(false);
+  });
+
+  it("does not reopen Review after the person closes it in that thread", () => {
+    let state = reduce(codexState(), { type: "ui.panel", open: true });
+    state = reduce(state, { type: "ui.panel", open: false });
+    state = run(state, diff);
+    expect(state.ui.panelOpen).toBe(false);
   });
 });
