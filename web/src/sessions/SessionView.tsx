@@ -17,6 +17,8 @@ import { LostTurnBlock } from "../chat/parts/LostTurnBlock";
 import { Composer } from "../chat/parts/Composer";
 import { CheckIcon } from "../chat/model/CheckIcon";
 import { Seg } from "../chat/model/Seg";
+import "../chat/chat.css";
+import "../chat/cards/cards.css";
 import "../chat/model/model.css";
 import { ArrowUp, ChatIcon, ChevronDown, CloseIcon, ModelIcon, Popover, SearchIcon, TerminalIcon } from "../ui";
 import { composing } from "../lib/ime";
