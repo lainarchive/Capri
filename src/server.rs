@@ -148,6 +148,10 @@ mod tests {
         body::Body,
         http::{Request, StatusCode, header},
     };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
     use tower::ServiceExt;
 
     use super::*;
@@ -237,6 +241,72 @@ mod tests {
             .await
             .expect("response");
         assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    async fn websocket_status(address: std::net::SocketAddr, origin: Option<&str>) -> StatusCode {
+        let mut stream = TcpStream::connect(address).await.expect("connect");
+        let origin = origin.map(|origin| format!("Origin: {origin}\r\n")).unwrap_or_default();
+        let request = format!(
+            "GET /bridge HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Connection: Upgrade\r\n\
+             Upgrade: websocket\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             {origin}\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.expect("request");
+        let mut response = Vec::new();
+        let mut bytes = [0; 1024];
+        loop {
+            let count = stream.read(&mut bytes).await.expect("response");
+            if count == 0 {
+                break;
+            }
+            response.extend_from_slice(&bytes[..count]);
+            if response.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let status = std::str::from_utf8(&response)
+            .expect("HTTP response")
+            .split_whitespace()
+            .nth(1)
+            .expect("status")
+            .parse::<u16>()
+            .expect("status code");
+        let _ = stream.shutdown().await;
+        StatusCode::from_u16(status).expect("HTTP status")
+    }
+
+    #[tokio::test]
+    async fn bridge_upgrades_only_for_local_origins() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = Store::open(&directory.path().join("data"))
+            .await
+            .expect("store");
+        let app = api::router_with_state(api::AppState::test(store), Vec::new())
+            .expect("router");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("server");
+        });
+
+        assert_eq!(
+            websocket_status(address, Some("https://evil.example")).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            websocket_status(address, Some("http://127.0.0.1:5207")).await,
+            StatusCode::SWITCHING_PROTOCOLS
+        );
+        assert_eq!(
+            websocket_status(address, Some("tauri://localhost")).await,
+            StatusCode::SWITCHING_PROTOCOLS
+        );
+        assert_eq!(websocket_status(address, None).await, StatusCode::SWITCHING_PROTOCOLS);
+        server.abort();
     }
 
     #[tokio::test]

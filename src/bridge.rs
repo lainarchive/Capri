@@ -9,7 +9,8 @@ use axum::{
         State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    response::Response,
+    http::{HeaderMap, StatusCode, header::ORIGIN},
+    response::{IntoResponse, Response},
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -56,8 +57,38 @@ struct PendingTurn {
     receiver: tokio::sync::mpsc::UnboundedReceiver<String>,
 }
 
-pub(crate) async fn upgrade(State(state): State<AppState>, upgrade: WebSocketUpgrade) -> Response {
+pub(crate) async fn upgrade(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    if headers.get_all(ORIGIN).iter().any(|origin| {
+        origin
+            .to_str()
+            .ok()
+            .is_none_or(|origin| !origin_is_local(origin))
+    }) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     upgrade.on_upgrade(move |socket| run(state, socket))
+}
+
+fn origin_is_local(origin: &str) -> bool {
+    let Ok(origin) = url::Url::parse(origin) else {
+        return false;
+    };
+    match origin.host() {
+        Some(url::Host::Ipv4(host)) => host == std::net::Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(host)) => host == std::net::Ipv6Addr::LOCALHOST,
+        Some(url::Host::Domain(host)) if host.eq_ignore_ascii_case("localhost") => true,
+        Some(url::Host::Domain(host))
+            if matches!(origin.scheme(), "http" | "https")
+                && host.eq_ignore_ascii_case("tauri.localhost") =>
+        {
+            true
+        }
+        _ => false,
+    }
 }
 
 async fn run(state: AppState, socket: WebSocket) {
