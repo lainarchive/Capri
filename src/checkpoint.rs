@@ -322,25 +322,36 @@ fn diff_file(entry: &CheckpointEntry, before: &[u8], after: &[u8]) -> serde_json
         (true, false) => "delete",
         _ => "update",
     };
-    let (lines, added, removed, more) = match (std::str::from_utf8(before), std::str::from_utf8(after)) {
-        (Ok(before), Ok(after)) => {
-            let diff = TextDiff::from_lines(before, after)
-                .unified_diff()
-                .context_radius(3)
-                .to_string();
-            let all = diff.lines().skip(2).map(str::to_owned).collect::<Vec<_>>();
-            let added = all.iter().filter(|line| line.starts_with('+')).count();
-            let removed = all.iter().filter(|line| line.starts_with('-')).count();
-            let more = all.len().saturating_sub(DIFF_LINES_MAX);
-            (all.into_iter().take(DIFF_LINES_MAX).collect::<Vec<_>>(), added, removed, more)
-        }
-        _ => (
-            vec!["Binary file changed; contents are not shown.".into()],
-            0,
-            0,
-            0,
-        ),
-    };
+    let (lines, added, removed, more) =
+        match (std::str::from_utf8(before), std::str::from_utf8(after)) {
+            (Ok(before), Ok(after)) => {
+                let diff = TextDiff::from_lines(before, after)
+                    .unified_diff()
+                    .context_radius(3)
+                    .to_string();
+                let mut all = diff.lines().map(str::to_owned).collect::<Vec<_>>();
+                if all.first().is_some_and(|line| line.starts_with("--- "))
+                    && all.get(1).is_some_and(|line| line.starts_with("+++ "))
+                {
+                    all.drain(..2);
+                }
+                let added = all.iter().filter(|line| line.starts_with('+')).count();
+                let removed = all.iter().filter(|line| line.starts_with('-')).count();
+                let more = all.len().saturating_sub(DIFF_LINES_MAX);
+                (
+                    all.into_iter().take(DIFF_LINES_MAX).collect::<Vec<_>>(),
+                    added,
+                    removed,
+                    more,
+                )
+            }
+            _ => (
+                vec!["Binary file changed; contents are not shown.".into()],
+                0,
+                0,
+                0,
+            ),
+        };
     let mut value = serde_json::json!({
         "path":entry.path,
         "kind":kind,
@@ -359,6 +370,23 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn new_file_diff_includes_added_content() {
+        let entry = CheckpointEntry {
+            path: "phase6-scratch.txt".into(),
+            sha256_before: None,
+            sha256_after: Some("after".into()),
+        };
+        let diff = diff_file(&entry, b"", b"edited contents");
+
+        assert!(diff["lines"].as_array().is_some_and(|lines| {
+            lines
+                .iter()
+                .any(|line| line.as_str() == Some("+edited contents"))
+        }));
+        assert_eq!(diff["added"], 1);
+    }
 
     #[tokio::test]
     async fn undo_restores_existing_and_deletes_new_files() {

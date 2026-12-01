@@ -7,6 +7,7 @@ import { Timeline } from "../chat/parts/Timeline";
 import { Composer } from "../chat/parts/Composer";
 import { LostTurnBlock } from "../chat/parts/LostTurnBlock";
 import { promptsOf } from "../chat/parts/promptHistory";
+import { ContextMeter } from "../chat/ContextMeter";
 import { Avatar } from "../ui";
 import { t } from "../i18n";
 import { threadKey } from "./types";
@@ -48,6 +49,9 @@ export function ThreadChat({ bot, thread }: { bot: Bot; thread: string }) {
         <span className="head-title th-head-title" data-testid="thread-title" title={title}>
           {title}
         </span>
+        <div className="head-right">
+          <ContextMeter bot={bot} compact />
+        </div>
       </header>
       <div className="pane" data-pane={key} data-testid="thread-chat" data-thread={thread}>
         <Timeline

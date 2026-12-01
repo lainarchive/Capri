@@ -26,6 +26,7 @@ vi.mock("../state/store", () => ({
   getStore: () => mocks.store,
   useStore: () => mocks.state,
 }));
+vi.mock("../features", () => ({ slots: { detailsPanel: () => "BOT_DETAILS_SLOT" } }));
 vi.mock("../chat/Chat", () => ({ Chat: () => "CAPRI_CHAT" }));
 vi.mock("../sidebar/Sidebar", () => ({ Sidebar: () => "SIDEBAR" }));
 vi.mock("./theme", () => ({ useLookAttributes: () => {}, useThemeAttribute: () => {} }));
@@ -63,7 +64,7 @@ describe("App chat route", () => {
     mocks.state.ui.panelOpen = true;
     const markup = renderToStaticMarkup(<App />);
     expect(markup).toContain('aria-hidden="false"');
-    expect(markup).toContain("BOT_DETAILS");
+    expect(markup).toContain("BOT_DETAILS_SLOT");
   });
 
   it("opens the global local-plugin manager from its route", () => {

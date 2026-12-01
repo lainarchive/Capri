@@ -3,6 +3,7 @@ import "../theme/tokens.css";
 import "../theme/base.css";
 import "./app.css";
 import { getStore, useStore } from "../state/store";
+import { slots } from "../features";
 import { MentionContext, type Mentions } from "../chat/parts/Mention";
 import { botResolver } from "../chat/parts/mentions";
 import { Chat } from "../chat/Chat";
@@ -41,6 +42,7 @@ export function App() {
   }, []);
 
   const bot = s.bots.find((b) => b.name === s.selectedBot) ?? null;
+  const DetailsPanel = slots.detailsPanel;
   // a new question of this bot turns an open panel to Needs you (a closed one stays closed)
   // the terminal panel's next tab starts in the open thread's folder (the bot's main chat: home)
   const threadCwd = s.ui.view === "chat" && bot && s.ui.thread ? ((s.threads[bot.name] ?? []).find((r) => r.thread === s.ui.thread)?.cwd ?? null) : null;
@@ -106,7 +108,7 @@ export function App() {
               <SessionPanel onClose={close} />
             </Suspense>
           )
-        ) : bot && <DetailsFallback bot={bot} onClose={close} />}
+        ) : bot && (DetailsPanel ? <DetailsPanel bot={bot} open={panelOpen} onClose={close} /> : <DetailsFallback bot={bot} onClose={close} />)}
       </aside>
     </div>
     </MentionContext.Provider>

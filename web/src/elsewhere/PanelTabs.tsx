@@ -306,6 +306,10 @@ function Loading({ error, empty }: { error: string | null; empty?: string }) {
   );
 }
 
+export function shouldWaitForWorktrees(data: { worktrees: Worktree[] } | null, session?: string | null): boolean {
+  return !data && !session;
+}
+
 function Refresh({ onClick }: { onClick: () => void }) {
   return (
     <button type="button" className="pn-ref" onClick={onClick} title={t("pn.refresh")} aria-label={t("pn.refresh")}>
@@ -539,12 +543,12 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
       }
     }
   };
-  if (!trees.data) return <Loading error={trees.error} />;
+  if (shouldWaitForWorktrees(trees.data, chat?.sessionId)) return <Loading error={trees.error} />;
   if (!target && !chat?.sessionId) return <div className="pn-empty">{t("pn.noTrees", { bot: bot.display_name })}</div>;
   const d = diff.data;
   return (
     <div className="pn-body" data-testid="panel-diff">
-      {target && trees.data.worktrees.length > 0 && (
+      {target && trees.data && trees.data.worktrees.length > 0 && (
         <div className="pn-pick">
           <select value={target} onChange={(e) => onPick(e.target.value)} aria-label={t("pn.worktree")} data-testid="panel-diff-pick">
             {trees.data.worktrees.map((w) => (
