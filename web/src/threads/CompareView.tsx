@@ -1,15 +1,33 @@
+import { useEffect } from "react";
 import type { Bot } from "../lib/protocol";
 import { ContextMeter } from "../chat/ContextMeter";
 import { ThreadChat } from "./ThreadChat";
-import { useStore } from "../state/store";
+import { getStore, useStore, type Store } from "../state/store";
 import { threadKey, type ThreadRow } from "./types";
 import { compareRouteLabel } from "./compareLabels";
 import { t } from "../i18n";
 import "./compareView.css";
 
+export function ensureCompareThreads(store: Store, bot: string, threads: string[]): Promise<void> {
+  const pending = threads.filter((thread) => {
+    const chat = store.getState().chats[threadKey(bot, thread)];
+    return !chat?.loaded || !!chat.openError;
+  });
+  return Promise.all(pending.map((thread) => store.actions.ensureThreadLoaded(bot, thread))).then(() => {});
+}
+
+function ComparePairLoader({ bot, pairKey }: { bot: string; pairKey: string }) {
+  useEffect(() => {
+    const threads = pairKey ? pairKey.split("\u0000") : [];
+    void ensureCompareThreads(getStore(), bot, threads);
+  }, [bot, pairKey]);
+  return null;
+}
+
 export function CompareView({ bot, rows }: { bot: Bot; rows: ThreadRow[] }) {
   const s = useStore();
   const pair = rows.slice(0, 2);
+  const pairKey = pair.map((row) => row.thread).join("\u0000");
   const providers = s.models[bot.name]?.providers ?? [];
   const running = pair.some((row) => !!s.chats[threadKey(bot.name, row.thread)]?.turn || row.running);
   return (
@@ -40,6 +58,7 @@ export function CompareView({ bot, rows }: { bot: Bot; rows: ThreadRow[] }) {
           </section>
         );
       })}
+      <ComparePairLoader bot={bot.name} pairKey={pairKey} />
     </div>
   );
 }

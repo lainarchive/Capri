@@ -2973,6 +2973,8 @@ export interface Actions {
   newThreadWith(bot: string, first: string): Promise<string | null>;
   /** Show thread `thread` of `bot` (reads its messages the first time); null = the bot's main chat. */
   openThread(bot: string, thread: string | null): Promise<void>;
+  /** Read a thread without selecting it in the main view. */
+  ensureThreadLoaded(bot: string, thread: string): Promise<void>;
   /** Send in a thread; the first message names it. */
   threadSend(bot: string, thread: string, text: string): Promise<void>;
   /** Send in a thread with files (paste, +, drop): each is attached in that thread (`chat.attach` with its session),
@@ -4325,6 +4327,10 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       if (!thread) return selectBot(bot);
       dispatch({ type: "ui.thread", bot, thread });
       // a thread whose open failed (an automatic open refused by the 48-open cap, a gateway timeout) opens again
+      const c = state.chats[threadKey(bot, thread)];
+      if (!c?.loaded || c.openError) await openOnce(bot, thread);
+    },
+    async ensureThreadLoaded(bot, thread) {
       const c = state.chats[threadKey(bot, thread)];
       if (!c?.loaded || c.openError) await openOnce(bot, thread);
     },

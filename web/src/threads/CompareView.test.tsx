@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { CompareView } from "./CompareView";
-import type { ReactElement } from "react";
+import { Children, type ReactElement } from "react";
 import type { Bot } from "../lib/protocol";
 import type { ThreadRow } from "./types";
 
@@ -30,7 +30,7 @@ describe("CompareView", () => {
     expect(html.match(/data-testid="compare-column"/g)).toHaveLength(2);
     expect(html.match(/data-testid="compare-cost"/g)).toHaveLength(2);
     expect(html).toContain("p1 · m1");
-    const columns = tree.props.children;
+    const columns = Children.toArray(tree.props.children) as ReactElement[];
     const secondColumn = columns[1] as ReactElement<{ children: ReactElement[] }>;
     const header = secondColumn.props.children[0] as ReactElement<{ children: ReactElement[] }>;
     const keep = header.props.children[3] as ReactElement<{ onClick: () => void }>;
