@@ -8,7 +8,11 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -16,13 +20,20 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
+        shell: bash
       - run: cargo test
+        shell: bash
       - uses: actions/setup-node@v4
+        if: matrix.os == 'ubuntu-latest'
         with:
           node-version: 20
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci
+        if: matrix.os == 'ubuntu-latest'
         working-directory: web
+        shell: bash
       - run: npm run build
+        if: matrix.os == 'ubuntu-latest'
         working-directory: web
+        shell: bash
