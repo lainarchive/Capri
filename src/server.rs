@@ -69,8 +69,12 @@ async fn token_bootstrap(
     if request.method() != Method::GET || request.uri().path() != "/" || !supplied_token {
         return next.run(request).await;
     }
+    let cookie_name = format!(
+        "relay_token_{}",
+        access_token.chars().take(8).collect::<String>()
+    );
     let Ok(cookie) = HeaderValue::from_str(&format!(
-        "relay_token={access_token}; HttpOnly; SameSite=Strict; Path=/"
+        "{cookie_name}={access_token}; HttpOnly; SameSite=Strict; Path=/"
     )) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -100,7 +104,7 @@ async fn token_guard(
             cookies
                 .split(';')
                 .filter_map(|cookie| cookie.trim().split_once('='))
-                .any(|(name, value)| name == "relay_token" && value == access_token)
+                .any(|(name, value)| name.starts_with("relay_token") && value == access_token)
         });
     if authorized {
         next.run(request).await
@@ -176,7 +180,15 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(
-            api_health(app, Some("relay_token=secret")).await,
+            api_health(
+                app.clone(),
+                Some("relay_token_other12=other12; relay_token_secret=secret")
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            api_health(app, Some("relay_token_secret=secret")).await,
             StatusCode::OK
         );
     }
@@ -200,7 +212,7 @@ mod tests {
                 .headers()
                 .get(header::SET_COOKIE)
                 .and_then(|value| value.to_str().ok()),
-            Some("relay_token=secret; HttpOnly; SameSite=Strict; Path=/")
+            Some("relay_token_secret=secret; HttpOnly; SameSite=Strict; Path=/")
         );
         assert_eq!(
             response
