@@ -1,0 +1,623 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { Bot, Skill } from "../../lib/protocol";
+import { useStore, type OutFile, type ReplyChip } from "../../state/store";
+import type { PluginRow } from "../../lib/protocol";
+import { ArrowUp, CloseIcon, SourceIcon, StopIcon } from "../../ui";
+import { AttachButton, Chips, chipsFor, filesFromTransfer, pluginName, useDropZone, type Chip } from "./Attach";
+import "./attach.css";
+import { CommandPicker, SkillPicker, mirrorText } from "./Skills";
+import { SIGIL, findTokens, fragmentAt, leadRow, matchSkills } from "./skillTokens";
+import { THREAD_CMD, threadCommand, threadFragment } from "./threadCommand";
+import { ThreadPicker } from "./ThreadPicker";
+import { commandQuery, matchCommands, parseCommands, pickText, type AgentCommand } from "./commands";
+import { getDraft, setDraft } from "../../app/drafts";
+import { t, tx } from "../../i18n";
+import { composing as imeComposing } from "../../lib/ime";
+import { newer, older, onFirstLine, onLastLine, type Recall, type Step } from "./promptHistory";
+import { useVoiceMic } from "../voice/useVoiceMic";
+import { insertTranscript } from "../voice/voice";
+
+const MAX_H = 200;
+
+/** The app's drafts (`ui.draft`) already put into a composer. A draft names one chat key (`draft.bot`: a bot's main
+ *  chat, a thread's `fold:<bot>:<thread>`, a session's key) and each composer takes only its own key; one composer per
+ *  key is mounted at a time (the main column shows the main chat or one thread, never both), so a module-wide set
+ *  marks the draft taken by the one composer it was for. */
+const appliedDrafts = new WeakSet<object>();
+
+/** Autosizing textarea with a + at its left edge for files (menu, drop on the chat, paste). Enter sends,
+ * Shift+Enter breaks the line, Stop interrupts. Files go first (`chat.attach`), then
+ * the text; if one fails nothing is sent and the chips stay. A "Reply there" chip sits above the text: the
+ * next message points the bot at that thread (omher posts nothing). With `skills`, `$` at the start or after a
+ * space opens the bot's skills, anywhere in the message, and only while one matches; a `$name` token is drawn as a
+ * gray pill by a mirror layer under the textarea (same font, padding and wrapping, scrolled with it), and goes out
+ * hoisted to the front as `/name` (store `send`). `/name` and `./name` go out as typed, except `./thread` at the start
+ * when `onNewThread` is given: `./` opens a one-row picker for it, and a send makes a new thread of this bot with the
+ * rest of the message as its first message (threadCommand.ts); the token never reaches the bot.
+ * ArrowUp on the first line and ArrowDown on the last walk the person's earlier prompts of this chat (promptHistory.ts).
+ * With `voice` (a bot's main chat or thread) a microphone records in this window and the bot's own Hermes puts what was
+ * said in the draft at the caret, unsent (BOUNDARY rule 54); Enter stops a recording, Escape cancels it. */
+export function Composer({
+  bot,
+  running,
+  asking = false,
+  offline,
+  onSend,
+  onSendFiles,
+  onStop,
+  reply,
+  onClearReply,
+  offlineText,
+  skills: skillsOn = false,
+  plugins: pluginsOn = false,
+  commands,
+  tools,
+  action,
+  foot,
+  heldNote,
+  onNewThread,
+  history,
+  voice,
+}: {
+  bot: Bot;
+  running: boolean;
+  /** An approval or question card of this bot is waiting above: the placeholder points at it. */
+  asking?: boolean;
+  offline: boolean;
+  onSend: (text: string) => void;
+  /** Files with the text (a bot's main chat, a SESSIONS chat agent). Without it there is no +, drop or file paste. */
+  onSendFiles?: (text: string, files: OutFile[]) => Promise<void>;
+  onStop: () => void;
+  reply?: ReplyChip | null;
+  onClearReply?: () => void;
+  /** Placeholder while `offline` (default: "<bot> is offline"). */
+  offlineText?: string;
+  /** Offer the bot's skills on `$` (a bot's main chat). */
+  skills?: boolean;
+  /** List the bot's plugins in the + menu (a bot's main chat). */
+  plugins?: boolean;
+  /** An agent's own commands and skills, listed when the box starts with `/` (or `$`); none = no menu. */
+  commands?: AgentCommand[];
+  /** Controls in the row before Send (a New session chat's agent picker). */
+  tools?: ReactNode;
+  /** Stands in for Send (a terminal agent's Start). */
+  action?: ReactNode;
+  /** A quiet line under the box (a session's folder and account). */
+  foot?: ReactNode;
+  /** A quiet line shown while the box holds unsent text or files that the draft will not send (a New session that
+   *  opens as a terminal). */
+  heldNote?: string;
+  /** `./thread [text]`: a new thread of this bot, `text` its first message (absent: `./thread` goes out as typed). */
+  /** Resolves null when the thread was not made: the typed text comes back. */
+  onNewThread?: (first: string) => void | Promise<unknown>;
+  /** The person's earlier prompts of this chat, oldest first (promptHistory.ts): ArrowUp/ArrowDown recall them. */
+  history?: string[];
+  /** The bot whose own Hermes turns the composer's recordings into text (a bot's main chat or one of its threads). */
+  voice?: Bot;
+}) {
+  // unsent text survives switching chats and restarts (drafts.ts; the composer is keyed by its chat)
+  const [text, setText] = useState(() => getDraft(bot.name));
+  useEffect(() => setDraft(bot.name, text), [bot.name, text]);
+  const [chips, setChips] = useState<Chip[]>([]);
+  const [sending, setSending] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const ref = useRef<HTMLTextAreaElement>(null);
+  const wrap = useRef<HTMLDivElement>(null);
+  const mirror = useRef<HTMLDivElement>(null);
+  const anchor = useRef<HTMLSpanElement>(null);
+  const pop = useRef<HTMLDivElement>(null);
+  const good = chips.filter((c) => !c.reason);
+  const has = text.trim().length > 0 || good.length > 0;
+  const store = useStore();
+  // where an ArrowUp/ArrowDown walk through `history` stands (promptHistory.ts)
+  const recall = useRef<Recall>(null);
+  // leaving this chat mid-walk keeps the text typed before the walk as the draft, not the prompt on show
+  useEffect(() => () => void (recall.current && setDraft(bot.name, recall.current.draft)), [bot.name]);
+  /** Every text change but a recall (typing, a pick, a plugin, Edit / Ask in chat, a send) goes through here: the
+   *  text is the person's own again, so the walk ends and a later ArrowUp keeps this text as the draft. */
+  const edit = (next: string) => {
+    recall.current = null;
+    setText(next);
+  };
+
+  const listPlugins = store.pluginsList;
+  const readPlugins = useCallback(() => listPlugins(bot.name), [listPlugins, bot.name]);
+  /** A plugin picked in the + menu: its name goes at the start of the message, so the bot knows which to use. */
+  const addPlugin = (p: PluginRow) => {
+    const lead = t("att.usePlugin", { plugin: pluginName(p) });
+    const next = text.startsWith(lead) ? text : lead + text;
+    placeCaret.current = next.length;
+    edit(next);
+    ref.current?.focus();
+  };
+
+  // skills: read once, the first time the text has a `$` where a token can start, or is a single `/word` (the
+  // hint below says which of the two a skill takes). The store keeps the list per bot.
+  const [skills, setSkills] = useState<Skill[] | null>(null);
+  const [caret, setCaret] = useState<number | null>(null);
+  const [focused, setFocused] = useState(false);
+  const [dismissed, setDismissed] = useState<string | null>(null);
+  const [active, setActive] = useState<number | null>(null);
+  const placeCaret = useRef<number | null>(null);
+  const wantSkills = skillsOn && (/(^|\s)\$/.test(text) || /^\/[\w-]*$/.test(text));
+  const loadSkills = store.skills;
+  useEffect(() => {
+    if (!wantSkills || skills) return;
+    let live = true;
+    void loadSkills(bot.name).then((list) => live && setSkills(list));
+    return () => {
+      live = false;
+    };
+  }, [wantSkills, skills, loadSkills, bot.name]);
+  const names = useMemo(() => (skills ?? []).map((s) => s.name), [skills]);
+  const threadCmd = onNewThread ? threadCommand(text) : null;
+  const tokens = useMemo(() => {
+    const found = findTokens(text, names);
+    return threadCmd ? [{ name: "thread", start: threadCmd.start, end: threadCmd.end }, ...found.filter((k) => k.start >= threadCmd.end)] : found;
+  }, [text, names, threadCmd?.start, threadCmd?.end]); // eslint-disable-line react-hooks/exhaustive-deps
+  // `./` at the start: the built-in ./thread row (no skill list needed; skills are `$name`)
+  const tFrag = onNewThread ? threadFragment(text) : null;
+  const [tDismissed, setTDismissed] = useState<string | null>(null);
+  const threadPicking = tFrag !== null && focused && tDismissed !== text;
+  const tPop = useRef<HTMLDivElement>(null);
+  const pickThread = () => {
+    const next = `${THREAD_CMD} `;
+    placeCaret.current = next.length;
+    edit(next);
+    ref.current?.focus();
+  };
+  const frag = skills && caret !== null ? fragmentAt(text, caret) : null;
+  const fragKey = frag ? `${frag.start}:${frag.query}` : null;
+  const items = useMemo(() => (frag && skills ? matchSkills(skills, frag.query) : []), [skills, fragKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  // a row is chosen from the start only when what is typed begins a skill's name. A name that merely contains it
+  // (`$5` in `p5js`), or matches only in other letter case (`$HOME`), is listed with no row chosen: Enter sends.
+  const at = active === null ? leadRow(items, frag?.query ?? "") : Math.min(active, items.length - 1);
+  useEffect(() => setActive(null), [fragKey]);
+
+  // a bot chat has no agent command list of its own: ask the bridge for what Hermes answers here, the first time
+  // the box starts with `/` (a SESSIONS chat passes its own list instead, and keeps it)
+  const [slash, setSlash] = useState<AgentCommand[] | null>(null);
+  const wantSlashes = !commands && skillsOn && /^\/[\w:-]*$/.test(text);
+  const loadSlashes = store.slashCommands;
+  useEffect(() => {
+    if (!wantSlashes || slash) return;
+    let live = true;
+    void loadSlashes(bot.name).then((rows) => live && setSlash(parseCommands(rows)));
+    return () => {
+      live = false;
+    };
+  }, [wantSlashes, slash, loadSlashes, bot.name]);
+  const menu = commands ?? (slash?.length ? slash : undefined);
+
+  // an agent's own commands: `/` or `$` at the start of the box opens them; typing narrows the list
+  const cq = menu?.length ? commandQuery(text) : null;
+  const cqKey = cq ? `${cq.prefix}${cq.query}` : null;
+  const cmd = useMemo(() => (cq && menu ? matchCommands(menu, cq.prefix, cq.query) : null), [menu, cqKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [cmdActive, setCmdActive] = useState(0);
+  const [cmdDismissed, setCmdDismissed] = useState<string | null>(null);
+  const cmdOpen = !!cmd && cmd.total > 0 && focused && cqKey !== cmdDismissed;
+  // no popup when no skill matches (`$20`, `$HOME` send on the first Enter); the agent's own menu wins
+  const picking = !!frag && focused && fragKey !== dismissed && items.length > 0 && !cmdOpen;
+  const cmdAt = cmd ? Math.min(cmdActive, Math.max(cmd.shown.length - 1, 0)) : 0;
+  useEffect(() => setCmdActive(0), [cqKey]);
+  const cmdPop = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (cmdOpen) cmdPop.current?.querySelector(".sk-row.on")?.scrollIntoView({ block: "nearest" });
+  }, [cmdOpen, cmdAt]);
+  const pickCommand = (c: AgentCommand) => {
+    const next = pickText(c);
+    placeCaret.current = next.length;
+    edit(next);
+    setCmdDismissed(`${c.prefix}${c.name} `);
+  };
+
+  /** A recalled prompt (or the draft back) fills the box, caret at the end; a picker its text would open stays shut,
+   *  so the next arrow keeps walking. */
+  const showRecalled = (el: HTMLTextAreaElement, step: Step) => {
+    recall.current = step.recall;
+    const next = step.text;
+    const f = fragmentAt(next, next.length);
+    setDismissed(f ? `${f.start}:${f.query}` : null);
+    const q = commandQuery(next);
+    setCmdDismissed(q ? `${q.prefix}${q.query}` : null);
+    setTDismissed(next);
+    setCaret(next.length);
+    if (next === text) el.setSelectionRange(next.length, next.length);
+    else {
+      placeCaret.current = next.length; // the layout effect puts it there once the text renders
+      setText(next);
+    }
+  };
+
+  /** The mirror follows the textarea's box and scroll (its width leaves out a scrollbar). */
+  const syncMirror = useCallback(() => {
+    const el = ref.current;
+    const m = mirror.current;
+    if (!el || !m) return;
+    m.style.width = `${el.clientWidth}px`;
+    m.style.height = `${el.clientHeight}px`;
+    m.scrollTop = el.scrollTop;
+  }, []);
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, MAX_H)}px`;
+    el.style.overflowY = el.scrollHeight > MAX_H ? "auto" : "hidden";
+    if (placeCaret.current !== null) {
+      el.setSelectionRange(placeCaret.current, placeCaret.current);
+      placeCaret.current = null;
+    }
+    syncMirror();
+  }, [text, tokens, syncMirror]);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(syncMirror);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [syncMirror]);
+
+  // the picker starts at the `/` being typed, kept inside the composer's width
+  useLayoutEffect(() => {
+    const p = pop.current;
+    const a = anchor.current;
+    const w = wrap.current;
+    if (!picking || !p || !a || !w) return;
+    const x = a.getBoundingClientRect().left - w.getBoundingClientRect().left - 11;
+    p.style.left = `${Math.max(0, Math.min(x, w.clientWidth - p.offsetWidth))}px`;
+  });
+  useEffect(() => {
+    if (picking) pop.current?.querySelector(".sk-row.on")?.scrollIntoView({ block: "nearest" });
+  }, [picking, at]);
+
+  const trackCaret = (el: HTMLTextAreaElement) => setCaret(el.selectionStart === el.selectionEnd ? el.selectionStart : null);
+
+  /** Put `$name ` where the `$` fragment is (the rest of its word included) and the caret after it. */
+  const pick = (s: Skill) => {
+    if (!frag || caret === null) return;
+    let end = caret;
+    while (end < text.length && !/\s/.test(text[end])) end += 1;
+    const put = `${SIGIL}${s.name} `;
+    const next = text.slice(0, frag.start) + put + text.slice(end).replace(/^ /, "");
+    placeCaret.current = frag.start + put.length;
+    setCaret(frag.start + put.length);
+    edit(next);
+  };
+
+  useLayoutEffect(() => {
+    ref.current?.focus();
+  }, [bot.name, reply?.session_id]);
+
+  // "Ask in chat" from the Runs drawer: the text lands here for the person to edit and send. Each one lands once: a
+  // composer mounted again later (back from Settings) does not put an old one back over what the person typed since.
+  const draft = store.ui.draft;
+  useLayoutEffect(() => {
+    if (!draft || draft.bot !== bot.name || appliedDrafts.has(draft)) return;
+    appliedDrafts.add(draft);
+    edit(draft.text);
+    // text the app put here (Edit's old message too) does not open the command menu; typing in it does
+    const q = commandQuery(draft.text);
+    setCmdDismissed(q ? `${q.prefix}${q.query}` : null);
+    requestAnimationFrame(() => {
+      const el = ref.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(draft.text.length, draft.text.length);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft?.n]);
+
+  const add = useCallback((files: File[]) => {
+    setErr(null);
+    setChips((cur) => {
+      const valid = cur.filter((c) => !c.reason);
+      const imgs = valid.filter((c) => c.attach === "image").length;
+      return [...cur, ...chipsFor(files, valid.length, imgs)];
+    });
+    ref.current?.focus();
+  }, []);
+
+  const remove = (id: string) =>
+    setChips((cur) => {
+      const gone = cur.find((c) => c.id === id);
+      if (gone?.url) URL.revokeObjectURL(gone.url);
+      return cur.filter((c) => c.id !== id);
+    });
+
+  // Unsent chips let go of their local copies when the composer goes; sent ones live on in the bubble.
+  const latest = useRef(chips);
+  latest.current = chips;
+  useEffect(() => () => latest.current.forEach((c) => c.url && URL.revokeObjectURL(c.url)), []);
+
+  const overlay = useDropZone(wrap, !offline && !!onSendFiles, add);
+
+  /** A transcript joins the draft as typed text would: at the caret (over a selection), through the textarea's own
+   *  insert so undo takes it back and the change goes through onChange like a keystroke. */
+  const insertWords = (words: string) => {
+    const el = ref.current;
+    const cur = el?.value ?? text;
+    const start = el ? el.selectionStart : cur.length;
+    const end = el ? el.selectionEnd : cur.length;
+    const put = insertTranscript(cur, start, end, words);
+    if (el && !el.disabled) {
+      el.focus();
+      el.setSelectionRange(start, end);
+      if (document.execCommand?.("insertText", false, put.insert) && el.value === put.text) return;
+    }
+    placeCaret.current = put.caret;
+    edit(put.text);
+  };
+  const mic = useVoiceMic({ bot: voice, offline, insert: insertWords, focusBox: () => ref.current?.focus() });
+
+  const send = async () => {
+    if (!has || offline || sending) return;
+    if (threadCmd && onNewThread) {
+      if (good.length) return setErr(t("thread.cmdFiles"));
+      const typed = text;
+      edit("");
+      void Promise.resolve(onNewThread(threadCmd.first)).then((made) => {
+        if (made === null) setText((cur) => (cur ? cur : typed)); // refused: the task is not lost (unless new text is already typed)
+      });
+      return;
+    }
+    if (!good.length || !onSendFiles) {
+      onSend(text);
+      edit("");
+      return;
+    }
+    setSending(true);
+    setErr(null);
+    try {
+      await onSendFiles(text, good);
+      edit("");
+      setChips((cur) => cur.filter((c) => c.reason)); // red chips stay: they were never sent
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  // one line above the box while it holds a single `/word` or `$word`. "sigil": a bot chat's `/` is a command, a
+  // skill is `$name`. "none": there is no list to pick from (a bot without skills, a bridge without skills.list),
+  // so the whole name goes at the start with a slash. A chat with its agent's own menu shows that instead; a bot
+  // chat's `/` menu (Hermes' commands) shows instead only while it is open, so `/pl` with no command left still
+  // says skills take `$`.
+  const lead = commands || cmdOpen ? undefined : /^([/$])[\w-]*$/.exec(text)?.[1];
+  const hint: "sigil" | "none" | null = !lead
+    ? null
+    : !skillsOn
+      ? lead === "/" ? "none" : null
+      : !skills
+        ? null // the list is being read
+        : !skills.length
+          ? "none"
+          : lead === "/" ? "sigil" : null;
+  const showStop = running && !has;
+
+  return (
+    <div
+      className="cw"
+      ref={wrap}
+      onKeyDown={(e) => {
+        // Escape cancels a recording (or its transcription) here, before it could stop the bot's running answer; an open
+        // picker took it first
+        if (e.key === "Escape" && mic.busy && !e.defaultPrevented && !imeComposing(e)) {
+          e.preventDefault();
+          mic.cancel();
+        }
+      }}
+    >
+      {overlay}
+      {threadPicking && <ThreadPicker bot={bot.display_name} active onPick={pickThread} popRef={tPop} />}
+      {picking && <SkillPicker items={items} active={at} onPick={pick} onHover={setActive} popRef={pop} />}
+      {cmdOpen && cmd && <CommandPicker items={cmd.shown} more={cmd.total - cmd.shown.length} active={cmdAt} onPick={pickCommand} onHover={setCmdActive} popRef={cmdPop} />}
+      {hint && (
+        <div className="hint" role="note" data-testid="skill-hint" data-kind={hint}>
+          <span className="hint-k">{hint === "sigil" ? "$skill" : "/skill"}</span>{" "}
+          {hint === "sigil"
+            ? tx("cmp.skillSigil", { example: <code>$plan</code>, bot: bot.display_name })
+            : tx("cmp.skillHint", { example: <code>/plan</code>, bot: bot.display_name })}
+        </div>
+      )}
+      <div className={`composer${has ? " has" : ""}`} data-testid="composer-box">
+        {mic.line}
+        <Chips chips={chips} onRemove={remove} />
+        {err && (
+          <div className="att-err" role="alert" data-testid="attach-error">
+            {err}
+          </div>
+        )}
+        {reply && (
+          <span className="reply-chip" data-testid="reply-chip" data-session={reply.session_id}>
+            <SourceIcon source={reply.source} size={12} />
+            <span className="rc-t">
+              {reply.place} <span className="rc-k">· {reply.kind}</span>
+            </span>
+            <button
+              type="button"
+              className="rc-x"
+              aria-label={t("cmp.removeReply")}
+              title={t("cmp.remove")}
+              onClick={() => {
+                onClearReply?.();
+                ref.current?.focus();
+              }}
+              data-testid="reply-chip-remove"
+            >
+              <CloseIcon />
+            </button>
+          </span>
+        )}
+        <div className="composer-row">
+          {onSendFiles && (
+            <AttachButton
+              disabled={offline || sending}
+              onFiles={add}
+              plugins={pluginsOn ? readPlugins : undefined}
+              onPlugin={addPlugin}
+              onManage={() => store.openPlugins(bot.name)}
+            />
+          )}
+          <div className="cm-field">
+            <div className="cm-mirror" ref={mirror} aria-hidden="true" data-testid="composer-mirror">
+              {tokens.length || picking ? mirrorText(text, tokens, picking && frag ? frag.start : null, anchor) : null}
+            </div>
+            <textarea
+              ref={ref}
+              rows={1}
+              value={text}
+              disabled={offline}
+              placeholder={
+                offline
+                  ? (offlineText ?? t("cmp.offline", { bot: bot.display_name }))
+                  : reply
+                    ? t("cmp.replyThere", { bot: bot.display_name })
+                    : asking
+                      ? t("cmp.asking")
+                      : t("cmp.message", { bot: bot.display_name })
+              }
+              aria-label={t("cmp.message", { bot: bot.display_name })}
+              data-testid="composer"
+              onChange={(e) => {
+                edit(e.target.value);
+                trackCaret(e.target);
+              }}
+              onSelect={(e) => trackCaret(e.currentTarget)}
+              onScroll={syncMirror}
+              onFocus={() => setFocused(true)}
+              onBlur={() => setFocused(false)}
+              onPaste={(e) => {
+                const files = filesFromTransfer(e.clipboardData);
+                if (!files.length || !onSendFiles) return;
+                e.preventDefault();
+                add(files);
+              }}
+              onKeyDown={(e) => {
+                const composing = imeComposing(e);
+                if (threadPicking && !composing) {
+                  // Enter or Tab puts `./thread ` in; Enter on a finished `./thread` sends (a new empty thread)
+                  if ((e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && tFrag !== "thread")) && !e.shiftKey) {
+                    e.preventDefault();
+                    pickThread();
+                    return;
+                  }
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setTDismissed(text);
+                    return;
+                  }
+                }
+                if (cmdOpen && cmd && !composing) {
+                  const n = cmd.shown.length;
+                  if ((e.key === "ArrowDown" || e.key === "ArrowUp") && n) {
+                    e.preventDefault();
+                    setCmdActive((cmdAt + (e.key === "ArrowDown" ? 1 : n - 1)) % n);
+                    return;
+                  }
+                  if (e.key === "Tab" && n) {
+                    e.preventDefault();
+                    pickCommand(cmd.shown[cmdAt]);
+                    return;
+                  }
+                  // Enter takes the highlighted command unless the text already names it exactly, or (a bot chat, whose
+                  // menu lists Hermes' commands only) names one of the bot's skills the Hermes way: then it is sent
+                  const named = text === `${cmd.shown[cmdAt].prefix}${cmd.shown[cmdAt].name}` || (!commands && names.includes(text.slice(1)));
+                  if (e.key === "Enter" && !e.shiftKey && n && !named) {
+                    e.preventDefault();
+                    pickCommand(cmd.shown[cmdAt]);
+                    return;
+                  }
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setCmdDismissed(cqKey);
+                    return;
+                  }
+                }
+                if (picking && !composing) {
+                  const n = items.length;
+                  if ((e.key === "ArrowDown" || e.key === "ArrowUp") && n) {
+                    e.preventDefault();
+                    setActive(e.key === "ArrowDown" ? (at + 1) % n : at <= 0 ? n - 1 : at - 1);
+                    return;
+                  }
+                  // with no row chosen Enter is not for the list (it sends); Tab still completes to the first row
+                  const row = at >= 0 ? at : e.key === "Tab" ? 0 : -1;
+                  if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey && row >= 0 && items[row]) {
+                    e.preventDefault();
+                    pick(items[row]);
+                    return;
+                  }
+                  if (e.key === "Escape") {
+                    e.preventDefault(); // the picker takes Esc, not the running answer
+                    setDismissed(fragKey);
+                    return;
+                  }
+                }
+                // shell-like history: an arrow with no line left to move to recalls the person's earlier prompts;
+                // Alt+arrow recalls from any line, so a multi-line draft need not be walked to its edge first
+                const plain = !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey;
+                const alt = e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey;
+                if ((e.key === "ArrowUp" || e.key === "ArrowDown") && (plain || alt) && history?.length && !composing && !threadPicking && !cmdOpen && !picking) {
+                  const el = e.currentTarget;
+                  const step =
+                    e.key === "ArrowUp"
+                      ? alt || onFirstLine(text, el.selectionStart) ? older(history, recall.current, text) : null
+                      : alt || onLastLine(text, el.selectionEnd) ? newer(history, recall.current) : null;
+                  if (step) {
+                    e.preventDefault();
+                    showRecalled(el, step);
+                    return;
+                  }
+                }
+                if (e.key === "Enter" && !e.shiftKey && !composing && mic.recording) {
+                  // Enter ends the recording; the transcript lands in the draft and nothing is sent
+                  e.preventDefault();
+                  mic.stop();
+                  return;
+                }
+                if (e.key === "Enter" && !e.shiftKey && !composing) {
+                  e.preventDefault();
+                  void send();
+                } else if (e.key === "Backspace" && !text && reply) {
+                  e.preventDefault();
+                  onClearReply?.();
+                }
+              }}
+            />
+          </div>
+          {mic.button}
+          {tools}
+          {action ? (
+            action
+          ) : showStop ? (
+            <button type="button" className="send stop" aria-label={t("cmp.stop")} title={t("cmp.stop")} onClick={onStop} data-testid="stop">
+              <StopIcon />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="send"
+              aria-label={t("cmp.send")}
+              title={t("cmp.send")}
+              disabled={!has || offline || sending}
+              onClick={() => void send()}
+              data-testid="send"
+            >
+              <ArrowUp />
+            </button>
+          )}
+        </div>
+      </div>
+      {heldNote && has && (
+        <div className="cmp-held" role="note" data-testid="composer-held">
+          {heldNote}
+        </div>
+      )}
+      {foot}
+    </div>
+  );
+}

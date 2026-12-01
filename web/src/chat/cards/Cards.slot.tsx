@@ -1,0 +1,579 @@
+// Approval and clarify cards (timeline slot "cards"). While open: a small card with buttons. Once answered
+// (or once its turn is over, or the gateway gave up on it) it collapses to one gray line.
+//
+// Keys, only while the card has focus (never global): on an approval 1 / 2 / 3 = Deny / Allow once / Allow for
+// session; on a question the digit of a numbered choice picks it ("Other…" is the last number, never while typing
+// in a field or composing) and Enter picks the focused choice or sends the text. The sidebar's Needs-you strip and ⌘J
+// scroll a card into view and focus it.
+import "./cards.css";
+import { useEffect, useImperativeHandle, useRef, useState, type KeyboardEvent, type Ref, type RefObject } from "react";
+import type { SlotProps } from "../../features";
+import type { ApprovalChoice, AskSubagent, ClarifyAnswers, ClarifyQuestion } from "../../lib/protocol";
+import { approvalTitle, askOpen, useStore, type ApprovalItem, type AskExpiry, type ClarifyItem } from "../../state/store";
+import { answerOf, EMPTY, pickOf, pickText, type Pick } from "./answers";
+import { respond } from "./respond";
+import { choiceIndexForKey, parseChoice } from "./choices";
+import { riskOf } from "./risk";
+import { t, type Key } from "../../i18n";
+import { Markdown } from "../parts/Markdown";
+import { koText } from "../parts/textLang";
+import { composing, holdImeEnter } from "../../lib/ime";
+
+export const slot = "cards";
+
+const ALLOW_LABEL: Record<ApprovalChoice, Key> = {
+  once: "card.allowedOnce",
+  session: "card.allowedSession",
+  always: "card.allowedAlways",
+  deny: "card.denied",
+};
+
+const EXPIRED_LABEL: Record<AskExpiry, Key> = {
+  timeout: "card.timedOut",
+  resolved: "card.answeredElsewhere",
+  cancelled: "card.notAnswered",
+};
+
+/** Buttons in display order; only those the request offers are shown. All carry the same weight: the card
+ *  never nudges toward allowing (a `rm -rf` must not have a bright "Allow" next to a faint "Deny"). Deny comes
+ *  first so the left-most, first-tabbed answer is the safe one. `key` is its number while the card has focus. */
+const BUTTONS: { choice: ApprovalChoice; label: Key; key: string }[] = [
+  { choice: "deny", label: "card.deny", key: "1" },
+  { choice: "once", label: "card.allowOnce", key: "2" },
+  { choice: "session", label: "card.allowSession", key: "3" },
+];
+
+/** Cards already scrolled to for a given focus request, so a re-mount does not steal focus again. */
+const handled = new Set<number>();
+
+/** Scrolls the card into view and focuses it when the Needs-you strip or ⌘J asked for it. */
+function useFocusRequest(bot: string, id: string, ref: RefObject<HTMLElement | null>, open: boolean) {
+  const req = useStore().ui.focusAsk;
+  useEffect(() => {
+    if (!open || !req || req.bot !== bot || req.id !== id || handled.has(req.seq)) return;
+    const el = ref.current;
+    if (!el) return;
+    handled.add(req.seq);
+    el.scrollIntoView({ block: "center" });
+    el.focus({ preventScroll: true });
+  }, [req, bot, id, open, ref]);
+}
+
+function Line({ icon, text, detail, testid }: { icon: string; text: string; detail?: string; testid: string }) {
+  return (
+    <div className="line card-line" data-testid={testid}>
+      <span className="line-ic">{icon}</span>
+      <span className="line-t">
+        {text}
+        {detail && <span className="card-line-d"> · {detail}</span>}
+      </span>
+    </div>
+  );
+}
+
+function useOpen(bot: string, item: ApprovalItem | ClarifyItem): boolean {
+  const items = useStore().chats[bot]?.items ?? [];
+  return askOpen(items, item);
+}
+
+function Approval({ bot, item }: { bot: string; item: ApprovalItem }) {
+  const s = useStore();
+  const open = useOpen(bot, item);
+  const [busy, setBusy] = useState<ApprovalChoice | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const ref = useRef<HTMLDivElement>(null);
+  useFocusRequest(bot, item.id, ref, open);
+
+  if (item.resolved) {
+    const denied = item.resolved === "deny";
+    return <Line icon={denied ? "✕" : "✓"} text={t(ALLOW_LABEL[item.resolved])} detail={item.command || item.title} testid="card-line" />;
+  }
+  if (item.expired && !busy) return <Line icon="–" text={t(EXPIRED_LABEL[item.expired])} detail={item.command || item.title} testid="card-line" />;
+  if (!open && !busy) return <Line icon="–" text={t("card.notAnswered")} detail={item.command || item.title} testid="card-line" />;
+
+  const pick = async (choice: ApprovalChoice) => {
+    if (busy) return;
+    setBusy(choice);
+    setErr(null);
+    const e = await respond(bot, item.id, () => s.respondApproval(item.request_id, choice, bot));
+    setErr(e);
+    setBusy(null);
+  };
+  const shown = BUTTONS.filter((b) => item.choices.includes(b.choice));
+  const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+    const b = shown.find((x) => x.key === e.key);
+    if (!b) return;
+    e.preventDefault();
+    void pick(b.choice);
+  };
+
+  const risks = riskOf(item.command || "");
+  // plan mode's end asks one thing in plain words: start on the plan below
+  // Hermes' own words in English: in another language the card says "Approval needed" (they stay in the tooltip)
+  const title = item.plan ? t("card.startPlan") : approvalTitle(item.title);
+  return (
+    <div
+      ref={ref}
+      tabIndex={-1}
+      className={`card${risks.length ? " risky" : ""}`}
+      data-testid="card-approval"
+      role="group"
+      aria-label={title}
+      aria-keyshortcuts={shown.map((b) => b.key).join(" ")}
+      onKeyDown={onKey}
+    >
+      <AskedBy who={item.subagent} />
+      <div className="card-title" lang={koText(title)} title={item.title && item.title !== title ? item.title : undefined}>
+        {title}
+      </div>
+      {risks.length > 0 && (
+        <div className="card-risk" data-testid="card-risk" role="note">
+          <span className="card-risk-ic" aria-hidden="true">!</span>
+          {risks.join(" · ")}
+        </div>
+      )}
+      {item.command && <pre className="card-cmd">{item.command}</pre>}
+      {/* plan mode's plan: the agent's markdown as an answer reads, whole, scrolling inside the card */}
+      {item.plan && (
+        <div className="card-plan md" data-testid="card-plan">
+          <Markdown text={item.plan} />
+        </div>
+      )}
+      {item.cwd && (
+        <div className="card-cwd" title={item.cwd} data-testid="card-cwd">
+          {t("card.inCwd", { cwd: item.cwd })}
+        </div>
+      )}
+      <div className="card-acts">
+        {shown.map((b) => (
+          <button key={b.choice} type="button" className={`card-btn soft ${b.choice}`} data-choice={b.choice} disabled={!!busy} onClick={() => void pick(b.choice)}>
+            {t(b.label)}
+          </button>
+        ))}
+        <span className="card-keys" aria-hidden="true">
+          {shown.map((b) => b.key).join(" · ")}
+        </span>
+        {err && <span className="card-err">{t("card.notSent", { error: err })}</span>}
+      </div>
+    </div>
+  );
+}
+
+
+/** What a card needs from its question: the digit-key handler, for a card whose own frame has the focus. */
+export interface QuestionKeys {
+  key: (e: KeyboardEvent<HTMLElement>) => void;
+}
+
+/** One question's choices as numbered rows, one per line (gray when selected), plus a free-text "Other" as the
+ *  last number, or just the text field. A row shows the choice without a trailing "(Recommended)" / "(권장)" (a
+ *  badge instead) and splits a " — " into a title and a dimmer description; the answer is still the choice as
+ *  given. The "Other…" row looks like its siblings and, once clicked, opens a text field as wide as the rows;
+ *  emptied and left, it folds back into the row. `onPickOne` answers a single-select question at once. */
+export function QuestionInput({
+  q,
+  pick,
+  disabled,
+  onChange,
+  index,
+  onPickOne,
+  onSubmitOther,
+  flat,
+  keys,
+  recommend = -1,
+}: {
+  q: ClarifyQuestion;
+  pick: Pick;
+  disabled: boolean;
+  onChange: (p: Pick) => void;
+  index: number;
+  onPickOne?: (c: string) => void;
+  onSubmitOther?: () => void;
+  flat?: boolean;
+  keys?: Ref<QuestionKeys>;
+  /** The choice to mark Recommended even without Hermes' "(Recommended)" (the Needs-you panel: its first). */
+  recommend?: number;
+}) {
+  const choices = q.choices?.filter((c) => c.trim()) ?? [];
+  const multi = !!q.multi_select && choices.length > 0;
+  const [otherOpen, setOtherOpen] = useState(false);
+  const otherRef = useRef<HTMLInputElement>(null);
+  const toggle = (c: string) => {
+    if (onPickOne && !multi) return onPickOne(c);
+    const on = pick.chosen.includes(c);
+    if (multi) onChange({ ...pick, chosen: on ? pick.chosen.filter((x) => x !== c) : [...pick.chosen, c] });
+    else onChange({ chosen: on ? [] : [c], other: "" });
+  };
+  const openOther = () => {
+    setOtherOpen(true);
+    otherRef.current?.focus();
+  };
+  const onKey = (e: KeyboardEvent<HTMLElement>) => {
+    if (disabled) return;
+    const i = choiceIndexForKey(e, choices.length + 1);
+    if (i < 0) return;
+    e.preventDefault();
+    if (i === choices.length) openOther();
+    else toggle(choices[i]);
+  };
+  useImperativeHandle(keys, () => ({ key: onKey }));
+  if (!choices.length) {
+    return (
+      <input
+        className="card-in iv-in"
+        value={pick.other}
+        disabled={disabled}
+        placeholder={t("card.answerOpt")}
+        aria-label={t("card.answerN", { n: index + 1 })}
+        onChange={(e) => onChange({ chosen: [], other: e.target.value })}
+      />
+    );
+  }
+  const showOther = otherOpen || !!pick.other;
+  return (
+    <div className={`iv-chips${flat ? " flat" : ""}`} role={multi || onPickOne ? "group" : "radiogroup"} aria-label={q.question} onKeyDown={flat ? undefined : onKey}>
+      {/* the Other row stays in the list (pressed while its field is open); the field takes the next line */}
+      {choices.map((c, i) => {
+        const on = pick.chosen.includes(c);
+        const parsed = parseChoice(c);
+        const { title, desc } = parsed;
+        const recommended = parsed.recommended || i === recommend;
+        return (
+          <button
+            key={c}
+            type="button"
+            className={`iv-chip${on ? " on" : ""}`}
+            role={onPickOne && !multi ? undefined : multi ? "checkbox" : "radio"}
+            aria-checked={onPickOne && !multi ? undefined : on}
+            aria-keyshortcuts={i < 9 ? String(i + 1) : undefined}
+            disabled={disabled}
+            onClick={(e) => {
+              e.currentTarget.focus(); // WebKit (macOS) does not focus a button on click; the digit keys need it
+              toggle(c);
+            }}
+          >
+            <span className="iv-num" aria-hidden="true">{i + 1}</span>
+            {multi && <span className="iv-box" aria-hidden="true">{on ? "✓" : ""}</span>}
+            <span className="iv-body">
+              <span className="iv-title">
+                {title}
+                {recommended && " "}
+                {recommended && <span className="iv-badge">{t("card.recommended")}</span>}
+              </span>
+              {desc && <span className="iv-desc">{desc}</span>}
+            </span>
+          </button>
+        );
+      })}
+      <button
+        type="button"
+        className={`iv-chip iv-more${showOther ? " open" : ""}${pick.other.trim() ? " on" : ""}`}
+        aria-expanded={showOther}
+        aria-keyshortcuts={choices.length < 9 ? String(choices.length + 1) : undefined}
+        disabled={disabled}
+        onClick={(e) => {
+          e.currentTarget.focus();
+          setOtherOpen(true);
+        }}
+      >
+        <span className="iv-num" aria-hidden="true">{choices.length + 1}</span>
+        {multi && <span className="iv-box" aria-hidden="true">{pick.other.trim() ? "✓" : ""}</span>}
+        <span className="iv-body">
+          <span className="iv-title">{t("card.other")}</span>
+        </span>
+      </button>
+      {showOther && (
+        <input
+          ref={otherRef}
+          className="card-in iv-in iv-other"
+          value={pick.other}
+          disabled={disabled}
+          autoFocus={otherOpen && !pick.other}
+          placeholder={multi ? t("card.otherMulti") : t("card.otherOne")}
+          aria-label={t("card.otherN", { n: index + 1 })}
+          onChange={(e) => onChange({ chosen: multi ? pick.chosen : [], other: e.target.value })}
+          onBlur={() => {
+            if (!pick.other.trim()) setOtherOpen(false);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && !pick.other) {
+              e.stopPropagation();
+              setOtherOpen(false);
+            }
+            if (e.key === "Enter" && onSubmitOther && !composing(e)) {
+              e.preventDefault();
+              onSubmitOther();
+            }
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+/** Several questions at once (Hermes' clarify with 2-5 questions): numbered, all answered with one Submit.
+ *  Questions left blank go back as skipped. */
+function Interview({ bot, item, cardRef }: { bot: string; item: ClarifyItem; cardRef: RefObject<HTMLFormElement | null> }) {
+  const s = useStore();
+  const qs = item.questions ?? [];
+  // the picks live on the ask in the store: the Needs-you panel shows the same ones
+  const draft = item.draft ?? { picks: {}, done: [] };
+  const picks = draft.picks;
+  const [mine, setBusy] = useState(false);
+  const busy = mine || !!item.sending;
+  const [err, setErr] = useState<string | null>(null);
+  const answers = (): ClarifyAnswers =>
+    Object.fromEntries(qs.map((q) => [q.qid, answerOf(picks[q.qid] ?? EMPTY, !!q.multi_select && !!q.choices?.length)]));
+  const given = Object.values(answers()).filter((v) => v !== null).length;
+
+  const submit = async () => {
+    if (busy) return;
+    setBusy(true);
+    setErr(null);
+    const a = answers();
+    const e = await respond(bot, item.id, () => s.respondClarify(item.request_id, a, bot));
+    setErr(e);
+    setBusy(false);
+  };
+
+  return (
+    <form
+      ref={cardRef}
+      tabIndex={-1}
+      className="card iv"
+      onKeyDown={holdImeEnter}
+      data-testid="card-interview"
+      role="group"
+      aria-label={t("card.questions", { n: qs.length })}
+      onSubmit={(e) => {
+        e.preventDefault();
+        void submit();
+      }}
+    >
+      <AskedBy who={item.subagent} />
+      <div className="card-title">{t("card.questions", { n: qs.length })}</div>
+      <ol className="iv-list">
+        {qs.map((q, i) => (
+          <li key={q.qid} className="iv-q" data-testid="iv-question">
+            <div className="iv-text">
+              <span className="iv-n">{i + 1}</span>
+              {q.question}
+              {q.choices?.length ? <span className="iv-hint"> · {q.multi_select ? t("card.pickAny") : t("card.pickOne")}</span> : null}
+            </div>
+            <QuestionInput
+              q={q}
+              index={i}
+              pick={picks[q.qid] ?? EMPTY}
+              disabled={busy}
+              onChange={(p) => s.draftClarify(item.request_id, { ...draft, picks: { ...picks, [q.qid]: p } }, bot)}
+            />
+          </li>
+        ))}
+      </ol>
+      <div className="card-acts">
+        <button type="submit" className="card-btn primary" disabled={busy}>
+          {t("card.submit")}
+        </button>
+        <span className="iv-count" data-testid="iv-count">
+          {t("card.answered", { given, n: qs.length })}
+          {given < qs.length ? t("card.skipped", { n: qs.length - given }) : ""}
+        </span>
+        {err && <span className="card-err">{t("card.notSent", { error: err })}</span>}
+      </div>
+    </form>
+  );
+}
+
+/** "Subagent · Write c.txt via echo asks": over a card raised inside a subagent, so the person knows who asks. */
+function AskedBy({ who }: { who?: AskSubagent }) {
+  if (!who) return null;
+  return (
+    <div className="card-who" data-testid="card-subagent" title={who.name}>
+      {t("card.subagentAsks", { name: who.name || t("sub.untitled", { n: 1 }) })}
+    </div>
+  );
+}
+
+function Clarify({ bot, item }: { bot: string; item: ClarifyItem }) {
+  const s = useStore();
+  const open = useOpen(bot, item);
+  const [mine, setBusy] = useState(false);
+  // an answer on its way from here or from the Needs-you panel: one send, both places wait for it
+  const busy = mine || !!item.sending;
+  const [err, setErr] = useState<string | null>(null);
+  const [text, setText] = useState("");
+  // the pick lives on the ask in the store: the Needs-you panel shows the same one
+  const draft = item.draft ?? { picks: {}, done: [] };
+  const pick = draft.picks.q ?? EMPTY;
+  const setPick = (p: Pick) => s.draftClarify(item.request_id, { ...draft, picks: { ...draft.picks, q: p } }, bot);
+  const keys = useRef<QuestionKeys>(null);
+  const ref = useRef<HTMLDivElement>(null);
+  const formRef = useRef<HTMLFormElement>(null);
+  const interview = (item.questions?.length ?? 0) > 1;
+  useFocusRequest(bot, item.id, interview ? formRef : ref, open);
+
+  const detail = interview ? t("card.questions", { n: item.questions!.length }) : item.question;
+  if (item.answer !== undefined) return <Folded bot={bot} item={item} />;
+  if (item.expired && !busy) return <Line icon="–" text={t(EXPIRED_LABEL[item.expired])} detail={detail} testid="card-line" />;
+  if (!open && !busy) return <Line icon="–" text={t("card.notAnswered")} detail={detail} testid="card-line" />;
+  if (interview) return <Interview bot={bot} item={item} cardRef={formRef} />;
+
+  const answer = async (a: string) => {
+    if (!a.trim() || busy) return;
+    setBusy(true);
+    setErr(null);
+    const e = await respond(bot, item.id, () => s.respondClarify(item.request_id, a.trim(), bot));
+    setErr(e);
+    setBusy(false);
+  };
+  const choices = item.choices?.filter((c) => c.trim()) ?? [];
+  const multi = !!item.multi && choices.length > 0;
+  const q: ClarifyQuestion = { qid: "q", question: item.question, choices, multi_select: multi };
+  const given = answerOf(pick, multi);
+
+  return (
+    <div
+      ref={ref}
+      tabIndex={-1}
+      className="card"
+      data-testid="card-clarify"
+      role="group"
+      aria-label={t("card.question")}
+      onKeyDown={choices.length ? (e) => keys.current?.key(e) : undefined}
+    >
+      <AskedBy who={item.subagent} />
+      <div className="card-title" lang={koText(item.question)}>
+        {item.question}
+      </div>
+      {choices.length > 0 && (
+        <QuestionInput
+          q={q}
+          index={0}
+          pick={pick}
+          disabled={busy}
+          onChange={setPick}
+          onPickOne={(c) => void answer(c)}
+          onSubmitOther={() => void answer(multi ? given ?? "" : pick.other)}
+          flat
+          keys={keys}
+        />
+      )}
+      <div className="card-acts">
+        {choices.length > 0 ? (
+          (multi || pick.other.trim()) && (
+            <button type="button" className="card-btn soft" disabled={busy || given === null} onClick={() => void answer(given ?? "")}>
+              {t("card.answer")}
+            </button>
+          )
+        ) : (
+          <form
+            className="card-ask"
+            onKeyDown={holdImeEnter}
+            onSubmit={(e) => {
+              e.preventDefault();
+              void answer(text);
+            }}
+          >
+            <input
+              className="card-in"
+              value={text}
+              disabled={busy}
+              placeholder={t("card.yourAnswer")}
+              aria-label={t("card.yourAnswer")}
+              onChange={(e) => setText(e.target.value)}
+            />
+            <button type="submit" className="card-btn soft" disabled={busy || !text.trim()}>
+              {t("card.answer")}
+            </button>
+          </form>
+        )}
+        {err && <span className="card-err">{t("card.notSent", { error: err })}</span>}
+      </div>
+    </div>
+  );
+}
+
+/** One folded row per question: what was asked and what went back ("no answer" for a skipped one). */
+export function foldedRows(item: ClarifyItem): { qid: string; question: string; answer: string | null }[] {
+  const qs = item.questions ?? [];
+  if (qs.length > 1 && item.answers) {
+    return qs.map((q) => {
+      const choices = q.choices?.filter((c) => c.trim()) ?? [];
+      return { qid: q.qid, question: q.question, answer: pickText(pickOf(item.answers![q.qid], choices, !!q.multi_select && choices.length > 0)) };
+    });
+  }
+  const choices = item.choices?.filter((c) => c.trim()) ?? [];
+  const answer = item.answer ?? null;
+  const question = qs.length > 1 ? t("card.questions", { n: qs.length }) : item.question;
+  return [{ qid: "q", question, answer: pickText(pickOf(answer, choices, !!item.multi && choices.length > 0)) ?? answer }];
+}
+
+/** An answered question in the timeline: one muted line per question, "question → answer"; a click opens the
+ *  card as it was answered (read-only) under it. The Needs-you panel's folded copy scrolls to it (focusAsk). */
+function Folded({ bot, item }: { bot: string; item: ClarifyItem }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLButtonElement>(null);
+  useFocusRequest(bot, item.id, ref, true);
+  const rows = foldedRows(item);
+  return (
+    <div className="card-fold-w">
+      <button
+        ref={ref}
+        type="button"
+        className="line card-line card-fold"
+        data-testid="card-line"
+        aria-expanded={open}
+        title={open ? t("card.foldHide") : t("card.foldShow")}
+        onClick={() => setOpen(!open)}
+      >
+        {rows.map((r) => (
+          <span key={r.qid} className="card-qa" data-testid="card-qa">
+            <span className="line-ic">{r.answer === null ? "–" : "✓"}</span>
+            <span className="card-qa-q" lang={koText(r.question)}>
+              {r.question}
+            </span>
+            <span className="card-qa-to" aria-hidden="true">
+              →
+            </span>
+            <span className={`card-qa-a${r.answer === null ? " none" : ""}`}>{r.answer ?? t("card.noAnswer")}</span>
+          </span>
+        ))}
+      </button>
+      {open && <Answered item={item} />}
+    </div>
+  );
+}
+
+/** The full card of an answered question, read-only: each question with what was picked. */
+function Answered({ item }: { item: ClarifyItem }) {
+  const qs: ClarifyQuestion[] =
+    item.questions && item.questions.length > 1
+      ? item.questions
+      : [{ qid: "q", question: item.question, choices: item.choices, multi_select: !!item.multi }];
+  const picked = (q: ClarifyQuestion): Pick => {
+    const choices = q.choices?.filter((c) => c.trim()) ?? [];
+    const multi = !!q.multi_select && choices.length > 0;
+    return pickOf(qs.length > 1 ? item.answers?.[q.qid] : item.answer, choices, multi);
+  };
+  return (
+    <div className="card iv card-answered" data-testid="card-answered" role="group" aria-label={t("card.question")}>
+      <AskedBy who={item.subagent} />
+      <ol className="iv-list">
+        {qs.map((q, i) => (
+          <li key={q.qid} className="iv-q">
+            <div className="iv-text">
+              {qs.length > 1 && <span className="iv-n">{i + 1}</span>}
+              {q.question}
+            </div>
+            <QuestionInput q={q} index={i} pick={picked(q)} disabled onChange={() => undefined} />
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+export default function Cards({ bot, item }: SlotProps["cards"]) {
+  return item.kind === "approval" ? <Approval bot={bot} item={item} /> : <Clarify bot={bot} item={item} />;
+}

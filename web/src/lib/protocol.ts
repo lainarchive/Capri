@@ -1,0 +1,1288 @@
+// UI <-> bridge protocol v1. Mirrors the protocol table in the omher briefs (01-protocol.md).
+// The UI only ever talks to the bridge (real: Python, mock: e2e/mock-bridge.mjs).
+
+import type { AgentRunSummary, CliAgent, CliAgentStatus, NodePr, RunDetail } from "./runs";
+import type { KanbanBoardRead } from "./kanbanBoard";
+
+export type BotStatus = "online" | "offline" | "starting";
+
+export interface Bot {
+  name: string;
+  display_name: string;
+  is_default: boolean;
+  model: string;
+  provider: string;
+  description: string;
+  status: BotStatus;
+  running: boolean;
+  /** Changes whenever the bot's own picture changes; null = no picture, the built-in face is used. */
+  avatar_rev?: number | null;
+  /** A bot on another computer, reached over SSH (its name is `<peer>:<profile>`); absent for this computer's bots. */
+  host?: BotHost;
+}
+
+/** Where a bot on another computer lives: the peer omher's shell links over `ssh`. */
+export interface BotHost {
+  kind: "ssh";
+  peer: string;
+  label: string;
+  host: string;
+}
+
+/** What a forwarded peer has, for the confirm card (`peers.probe`: its hello and bots.list only). */
+export interface PeerProbe {
+  version: string;
+  hermes: { home: string; version: string };
+  bots: { name: string; display_name: string; model: string; provider: string; status: BotStatus }[];
+}
+
+/** When a plugin change takes effect for the bot, from Hermes' own answer. live: its next conversation. reload: the
+ *  bot's gateway did not reload; one press asks it again (`plugins.reload`). restart: only a restart of
+ *  `restart_bot` (the host gateway, unless the bot runs its own) loads it. */
+export interface PluginLoad {
+  load?: "live" | "reload" | "restart";
+  restart_bot?: string;
+}
+
+/** One live unit Hermes named when it refused: what it is, its name when Hermes gave one, how long it has run, and
+ *  whose it is (a chat by its session key, a scheduled job by the bot that holds it; null when Hermes did not say). */
+export type WorkUnit = { kind: "chat" | "cron" | "task" | "run" | "work"; name: string | null; secs: number | null; bot: string | null };
+export type RestartResult =
+  | { outcome: "ok"; bots?: string[] }
+  | { outcome: "refused"; work: WorkUnit[] }
+  | { outcome: "failed"; line: string };
+/** The gateway process that serves a bot (named by the profile that owns it) and every bot on it, it included. */
+export type RestartScope = { gateway: string; bots: { name: string; display_name: string }[] };
+
+/** What a bot has done, for its page: sessions per place (slack, discord, cron…), skills, routines. */
+export interface BotInfo {
+  places: Record<string, number>;
+  first_active: number | null;
+  last_active: number | null;
+  skills: number;
+  routines: number;
+  /** Its role line, `profile.yaml` `description` (an older bridge sends none). */
+  description?: string;
+  /** Every session in its `state.db`, local ones included (Delete bot says what goes; an older bridge sends none). */
+  sessions?: number;
+}
+
+/** Delete bot (BOUNDARY rule 76): Hermes' own `hermes -p default profile delete -y <name>`; `line` is Hermes' words. */
+export interface BotDelete {
+  outcome: "ok" | "failed";
+  bot?: string;
+  reason?: "no_hermes" | "stopped" | "hermes" | "exit";
+  code?: number | null;
+  line?: string;
+}
+
+/** How the bridge found one file of the bot's profile for its page: read (`ok`), absent, larger than it reads
+ *  (`too_big`: sized only), not a regular file or a failed read (`unreadable`), or a link (the file or a folder on
+ *  its path), which it never follows wherever it leads (`link`). */
+export type PageFileState = "ok" | "missing" | "too_big" | "unreadable" | "link";
+
+/** The profile's `SOUL.md` (the bot's persona), read-only. `text` is "" unless `state` is `ok`; `lossy`: some bytes
+ *  were not UTF-8 and show as U+FFFD. */
+export interface BotSoul {
+  file: string;
+  state: PageFileState;
+  size: number | null;
+  text: string;
+  lossy: boolean;
+}
+
+/** One of Hermes' built-in memory targets (`memories/MEMORY.md`, `memories/USER.md`), read-only: its entries split
+ *  on Hermes' delimiter, the characters Hermes counts against `limit`, and whether config.yaml switches it on. */
+export interface MemoryTarget {
+  target: "memory" | "user";
+  file: string;
+  state: PageFileState;
+  size: number | null;
+  lossy: boolean;
+  entries: string[];
+  chars: number;
+  limit: number;
+  enabled: boolean;
+}
+
+/** `bots.page`: what the bot page shows of who the bot is. */
+export interface BotPage {
+  soul: BotSoul;
+  memory: MemoryTarget[];
+}
+
+/** A messaging platform's state as OMH reads it from Hermes' gateway records and logs (`bots.platforms`, BOUNDARY
+ *  rule 43). Only `failed`, `disconnected` and `reconnecting` say "known not to be connected now"; `unknown` is never
+ *  shown as connected or as not connected. */
+export type PlatformStatus =
+  | "connected"
+  | "degraded"
+  | "connecting"
+  | "disabled"
+  | "failed"
+  | "disconnected"
+  | "reconnecting"
+  | "unknown";
+
+/** One platform of one bot. Times are UTC ISO strings ("" when not known); `reason` and `guidance` are Hermes' own
+ *  words, bounded, with credentials, ids, emails, a URL's query and control characters taken out; `restart` is
+ *  Hermes' `hermes -p <profile> gateway restart` for the gateway that serves the bot, to copy (omher never runs it).
+ *  The fix is worded by the page from `reason_kind`. */
+export interface PlatformState {
+  platform: string;
+  status: PlatformStatus;
+  /** A person must act: Hermes will not retry it, or flags it as needing attention. */
+  attention: boolean;
+  since: string;
+  logged: string;
+  reason_kind: string;
+  /** For `unknown`: earlier_run, not_served, ambiguous or unknown_state. */
+  unknown_why: string;
+  reason: string;
+  guidance: string;
+  restart: string;
+  /** A privileged-intents refusal: the intents Hermes' own record says it requests ([] when it does not say). */
+  intents: string[];
+}
+
+export interface BotPlatforms {
+  /** The gateway logs its lines can be in (its own and the root's): an empty list is believable only when `read` or
+   *  `missing`. */
+  log: "read" | "missing" | "unreadable" | "unrecognized" | "unknown";
+  platforms: PlatformState[];
+}
+
+/** One attached computer's bots (BOUNDARY rule 45), as its own bridge read them with its own oh-my-hermes, keyed by
+ *  the bare name. `available` is false when it could not say: `offline` (the link is down) or `unread` (an error, an
+ *  older bridge, no oh-my-hermes there, an answer that did not check out). */
+export interface PeerPlatformsRead {
+  available: boolean;
+  why: "" | "offline" | "unread";
+  bots: Record<string, BotPlatforms>;
+}
+
+/** `bots.platforms`: every bot on this computer, and under `peers` (by peer id) every attached computer's. `available`
+ *  is false when oh-my-hermes is not here or its answer could not be read: then nothing is known, and nothing is
+ *  shown as connected. */
+export interface PlatformsRead {
+  available: boolean;
+  bots: Record<string, BotPlatforms>;
+  /** Absent from a bridge older than rule 45: then a peer's bot reads as cannot tell. */
+  peers?: Record<string, PeerPlatformsRead>;
+}
+
+/** One of a bot's skills (a `SKILL.md` under `<profile>/skills`), for the composer's `./` picker. */
+/** `{slack: {C0000000001: "#docs-harness"}, discord: {1100…: "#cron"}}`: names for link chips. */
+export interface LinkPlaces {
+  slack: Record<string, string>;
+  discord: Record<string, string>;
+}
+
+export interface Skill {
+  name: string;
+  /** One line, clipped to about 120 characters; "" when the skill has none. */
+  description: string;
+}
+
+/** One slash command a bot answers, from Hermes' own registry (`commands.list`): the composer's `/` menu. */
+export interface SlashCommand {
+  name: string;
+  description: string;
+  /** The arguments it takes (`<file>`, `[on|off]`), "" for none. */
+  hint?: string;
+  /** "command" or "skill"; omher lists commands only, the skills come from `skills.list`. */
+  kind?: string;
+  /** The sigil the person types before the name. */
+  prefix?: string;
+}
+
+/** One row of a bot's main chat. `ts` is seconds since epoch (float). */
+export interface Msg {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  ts: number;
+  /** user rows sent with "Reply there": the thread the person pointed the bot at. */
+  reply_to?: ReplyRef | null;
+  /** assistant rows: the answer to an automation's delivered result (its inbound row is not sent). */
+  watch?: WatchTag;
+  /** user rows: steered into a running turn (Hermes' mid-turn steer), shown with its "Sent to …" line. */
+  steered?: boolean;
+  /** steered rows: when the turn read it (the bot's next row's time, unix s), when there is such a row. */
+  steer_read?: number;
+  /** steered rows: the first line the bot wrote after it in that turn (its note or its answer). */
+  steer_reply?: string;
+  /** user rows: still in Hermes' queue, not started and not in the transcript yet (behind a turn it lost). Its id is
+   *  `q-<admission id>`; once it runs, the transcript has it under its own row id. */
+  queued?: boolean;
+  /** A row that is no message of the person's or answer of the bot (BOUNDARY rule 59): a bot's `message_agent` call
+   *  (`bot_ask`), its delivery's wake (`bot_reply`), a teammate's message to this bot (`bot_in`) or another background
+   *  process that finished (`process_done`). Its `text` is empty; the field of the same name holds what it shows. */
+  kind?: "bot_ask" | "bot_reply" | "bot_in" | "process_done";
+  /** `status`: Hermes' word on the call (`failed`, `ambiguous`, `partial`, `queued`…) until `final`, then the
+   *  delivery's outcome ("" when it came back in a shape the bridge does not read); `reason` Hermes' short code for a
+   *  refusal, or once `final` for a delivery that got no answer; `wake` false when no completion can wake the sender. */
+  bot_ask?: BotAsk & { delivery_id?: string; status?: string; reason?: string; wake?: boolean; reply?: string; final?: boolean };
+  bot_reply?: { delivery_id: string; status: string; target?: string; target_bot?: string };
+  bot_in?: BotIncoming;
+  process_done?: ProcessDone;
+}
+
+/** A bot's `message_agent` call (rule 59): whom it is to as the bot wrote it, the bot of this computer that is when it
+ *  is one (its profile name, as the bridge knows it), the message, and what reply it expects. */
+export interface BotAsk {
+  target: string;
+  target_bot?: string;
+  message: string;
+  expects_reply: boolean;
+  expecting?: string;
+}
+
+/** A teammate's message to this bot (rule 59): who sent it as Hermes names it, that bot's profile when it is one of
+ *  this computer's, the delivery it is and the reply it asks for. */
+export interface BotIncoming {
+  delivery_id: string;
+  from_name: string;
+  from_handle: string;
+  from_bot?: string;
+  text: string;
+  expects_reply: boolean;
+  expecting?: string;
+  /** Hermes' one retry of a delivery whose first turn failed (`bot:<id>:retry`). */
+  retry?: boolean;
+}
+
+/** Background processes the bot ran finished (rule 59). One: how it ended ("" when that is not known), its exit code
+ *  and whether a subagent started it. Several (Hermes' batch): `count` of them, `failed` how many did not succeed, and
+ *  `state` "" when how some ended is not known. `id` (live) is the line's id as the chat read back has it. */
+export interface ProcessDone {
+  state: "ok" | "failed" | "stopped" | "lost" | "";
+  exit?: number;
+  subagent?: boolean;
+  count?: number;
+  failed?: number;
+}
+
+/** A turn Hermes lost when its gateway stopped mid-turn (a crash or a kill): `id` is its admission, `text` what the
+ *  person had sent. Hermes holds every later message of that chat until the person discards it (`chat.discard`). */
+export interface LostTurn {
+  id: string;
+  text: string;
+}
+
+/** The automation whose delivered result a Bot Chat answer replies to: its name and when it came in (unix s). */
+export interface WatchTag {
+  name: string;
+  ts: number;
+}
+
+/** A thread the bot was pointed at (`target` is Hermes' `platform:chat_id[:thread_id]`). */
+export interface ReplyRef {
+  target: string;
+  label: string;
+}
+
+/** A session of the bot that lives somewhere else (Slack, Discord, cron…). Read-only in omher. */
+export interface Away {
+  id: string;
+  source: string;
+  label: string;
+  title: string;
+  started_at: number;
+  last_active: number;
+  message_count: number;
+  running: boolean;
+  /** Opens the thread in its own app (slack:// or https://discord.com/channels/…), when known. */
+  url?: string | null;
+  /** Short place name, e.g. "#product-opengateway". */
+  place?: string | null;
+  /** The bot's last answer in that thread, as one short plain-text paragraph. */
+  last_reply?: string | null;
+  last_reply_at?: number | null;
+  /** Hermes' send target for that thread (`slack:C…:1731…`); null when there is no thread to reply in. */
+  reply_target?: string | null;
+}
+
+export interface Routine {
+  id: string;
+  name: string;
+  schedule: string;
+  next_run_at: number | string | null;
+  last_run_at: number | string | null;
+  last_status: string | null;
+  enabled: boolean;
+}
+
+export type ApprovalChoice = "once" | "session" | "always" | "deny";
+
+/** One cron job of a bot for the Automations page (`automations.list`), read from its `cron/jobs.json`. */
+export interface Automation extends Routine {
+  bot: string;
+  paused: boolean;
+  /** What the job asks the bot to do (its prompt, up to 2000 characters). */
+  prompt: string;
+  /** A script job's file name (Hermes runs the script itself, with no prompt and no model); null otherwise. */
+  script: string | null;
+  /** Hermes' deliver target: `bot-chat[:<profile>]`, `origin`, `local`, or a `platform:place` target. */
+  deliver: string;
+  /** Where `origin` lands, when the job was made from a messenger: the platform and place name. */
+  origin: { platform: string; place: string } | null;
+  created_at: number | string | null;
+  last_error: string | null;
+  repeat: { times: number | null; completed: number };
+}
+
+/** A curated plugin catalog entry (the bot profile's `cache/plugin-catalog.json`, read-only). */
+export interface CatalogEntry {
+  name: string;
+  title: string;
+  description: string;
+  tier: string;
+  category: string;
+  version: string;
+  repo: string;
+  maintainer: string;
+  platforms: string[];
+  tools: string[];
+  hooks: string[];
+  requires_env: string[];
+}
+
+/** One installed plugin of a bot (`plugins.manage list` through the bot's gateway). */
+export interface PluginRow {
+  name: string;
+  key: string;
+  /** The catalog's display title, when the plugin came from the catalog ("" otherwise). */
+  title: string;
+  version: string;
+  description: string;
+  /** "bundled" ships with Hermes; "user" is installed in the profile. */
+  source: string;
+  enabled: boolean;
+  tier: string;
+  category: string;
+  catalog_name: string | null;
+  tools: number;
+  hooks: number;
+  /** Tools the plugin registered in the running gateway (an older bridge leaves it out). */
+  live_tools?: number;
+  update_available: boolean;
+  /** Secret settings the plugin needs that are not set yet (env names); it stays off until they are. */
+  needs_env: string[];
+}
+
+/** One entry of Hermes' MCP catalog for one bot (`apps.list`, BOUNDARY rule 41). `state` comes from the bot's
+ *  `mcp_servers` and whether Hermes keeps a sign-in for it; `unknown` when the bot's config could not be read. */
+export type AppState = "available" | "installed" | "disabled" | "needs_signin" | "unknown";
+export interface AppRow {
+  name: string;
+  description: string;
+  /** The catalog's auth type: an `oauth` entry signs in through Hermes' own browser flow. */
+  auth: "oauth" | "api_key" | "none";
+  /** Values Hermes asks for when it installs this entry (env names); it asks in a terminal, never through omher. */
+  asks: string[];
+  /** One of them can only be typed in a terminal (Hermes never takes a non-secret value from `.env`, and with no stdin
+   *  its prompt answers nothing): Connect from omher always fails, so the card shows the command instead. */
+  terminal: boolean;
+  /** The bot's own config sets this server's sign-in to a device code (`oauth.flow: device`): Hermes shows the code
+   *  only in a terminal, so the page offers no Sign in and shows the command instead. */
+  device: boolean;
+  state: AppState;
+}
+/** One of Hermes' integration skills for one bot: the bot has it (installed or turned off) or Hermes ships it. */
+export interface AppSkill {
+  name: string;
+  description: string;
+  state: "installed" | "disabled" | "available";
+}
+/** What one `hermes -p <bot> mcp install|login|remove <name>` came to, read back from the bot's files; a run that did
+ *  not work carries Hermes' own words (`line`). */
+/** One Hermes multiplex route that sends a shared app's chats to a bot (Hermes' gateway/profile_routing.py): its place
+ *  in the stored list (`index`), the platform, the profile whose app receives them (`owner`, `default` when the route
+ *  names none) and the place, each id as Hermes matches it, null when the route leaves it out; `also` names the other
+ *  bots the same place routes to; `owned` marks a route omher made (`omher-<bot>-<platform>-<chat>`), the only kind it
+ *  offers to remove. */
+export interface BotRoute {
+  index: number;
+  name: string;
+  platform: string;
+  profile: string;
+  owner: string;
+  guild: string | null;
+  chat: string | null;
+  thread: string | null;
+  user: string | null;
+  enabled: boolean;
+  also: string[];
+  owned: boolean;
+}
+
+/** Another bot's enabled Slack or Discord route, ids only: the page names a channel's current bot before a Replace. */
+export interface TakenRoute {
+  index: number;
+  profile: string;
+  platform: string;
+  owner: string;
+  guild: string | null;
+  chat: string | null;
+  thread: string | null;
+  user: string | null;
+}
+
+/** `bots.routes`: `ok`, `off` when the live host gateway runs standalone (`why`: Hermes' reason), `unreadable` when its
+ *  config does not parse. `editable` is false (with `blocked` saying why) when omher will not rewrite the stored list;
+ *  `base` is the digest of the list as read, which a change sends back so the bridge can refuse one made meanwhile. */
+export interface BotRoutes {
+  state: "ok" | "off" | "unreadable";
+  why: string;
+  routes: BotRoute[];
+  taken: TakenRoute[];
+  editable: boolean;
+  blocked: "" | "unreadable" | "top_level" | "not_list" | "values";
+  base: string | null;
+}
+
+/** `bots.routes_set`: Saved (read back equal; `note`: what Hermes said a running gateway did, if anything) or not, with
+ *  Hermes' own words; either way the routes as read after. */
+export type BotRoutesSet = BotRoutes & ({ outcome: "ok"; note: string } | { outcome: "failed"; line: string });
+
+export interface BotRoutesSetParams {
+  bot: string;
+  action: "add" | "remove" | "replace";
+  base: string;
+  platform?: "slack" | "discord";
+  owner?: string;
+  guild?: string | null;
+  chat?: string;
+  index?: number;
+}
+
+/** One of OMH's bot templates as Add bot's gallery shows it (`bots.templates`, from `omh profile bot-templates`). */
+export interface BotTemplate {
+  id: string;
+  title: string;
+  summary: string;
+  skills: string[];
+  /** The jobs applying it creates, each paused: its job name and a short title. */
+  schedules: { name: string; title: string }[];
+  webhooks: string[];
+  apps: { name: string; need: "required" | "optional" }[];
+}
+
+/** `bots.templates`: `missing` when no `omh` is on this computer, `unavailable` when it gave no catalog (one from
+ *  before bot templates, an error, a timeout). */
+export interface BotTemplates {
+  omh: "ok" | "missing" | "unavailable";
+  templates: BotTemplate[];
+}
+
+/** `bots.create`: `ok` once Hermes said it finished and the new profile folder is there; `unconfirmed` when it was
+ *  stopped or left something without saying so (the line names what may exist; nothing is listed, applied or sent);
+ *  otherwise Hermes' own words. */
+export interface BotCreate {
+  outcome: "ok" | "unconfirmed" | "failed";
+  bot?: string;
+  /** Logs and old callers only: the page words each outcome itself from `reason` and the parts below. */
+  line?: string;
+  /** `failed`: `no_hermes` (not installed), `hermes` (Hermes' own words in `line`), `exit` (stopped with `code`).
+   *  `unconfirmed`: `left` (the folders in `leftovers`) or `running` (the gateway may still be making it). */
+  reason?: "no_hermes" | "hermes" | "exit" | "left" | "running";
+  code?: number | null;
+  leftovers?: string[];
+  /** `unconfirmed`: Hermes' own words, if it said any. */
+  said?: string;
+  /** `ok` only: Hermes' own `⚠` lines of the create, and whether one says skills, keys or model were not set up
+   *  (the page then holds the template back). */
+  notes?: string[];
+  incomplete?: boolean;
+}
+
+export interface AppRun {
+  outcome: "ok" | "failed";
+  state: AppState;
+  line?: string;
+}
+
+/** One of a bot's backup models (`fallback_providers` in its config.yaml, BOUNDARY rule 71): its provider and model only.
+ *  `custom`: the entry holds more than that (an endpoint, a key name), which omher never sees and never rewrites. */
+export interface BackupModelEntry {
+  provider: string;
+  model: string;
+  custom?: true;
+}
+/** A bot's backup models in Hermes' order. `editable` false: the list was written in Hermes' config (a custom entry,
+ *  the legacy `fallback_model` key), so omher shows it and changes nothing. `ids`: each provider of the list and the
+ *  bot's own, as `fallback.set` compares it (Hermes' `normalize_provider`: `openai` is `openrouter`). */
+export interface BackupChain {
+  chain: BackupModelEntry[];
+  editable: boolean;
+  ids?: Record<string, string>;
+}
+/** `fallback.set`: `ok`, or `failed` with Hermes' own words; either way the chain as read back from the file. */
+export type BackupSet = BackupChain & { outcome: "ok" | "failed"; line?: string };
+
+/** One check of the computer-use driver (Hermes' `cua-driver doctor`): its label, state and Hermes' own message. */
+export interface ComputerCheck {
+  label: string;
+  status: string;
+  message: string;
+}
+
+/** "This computer" on Settings › Computer (`computer.status`, BOUNDARY rule 52): Hermes' own
+ *  `computer-use permissions status --json`, kept field by field, or `read: false` with what Hermes said.
+ *  `pinned`: `HERMES_TUI_TOOLSETS` names the toolsets, so the bots' switches change nothing. */
+export type ComputerStatus =
+  | { read: false; pinned: boolean; line: string }
+  | {
+      read: true;
+      pinned: boolean;
+      platform: string;
+      platform_supported: boolean;
+      installed: boolean;
+      version: string | null;
+      /** null: not known (no driver, or the probe failed). */
+      ready: boolean | null;
+      /** macOS only: Hermes can ask for Accessibility and Screen Recording. */
+      can_grant: boolean;
+      checks: ComputerCheck[];
+      error: string | null;
+      accessibility: boolean | null;
+      screen_recording: boolean | null;
+    };
+
+/** A bot's `computer_use` switch read from its gateway: `unknown` when it is offline or did not say. */
+export type ComputerSwitch = "on" | "off" | "unknown";
+
+export interface ComputerToggle {
+  outcome: "ok" | "failed";
+  state: ComputerSwitch;
+  /** The reason the readback gave with `state` (`disabled`, `unread`…), as `computer.bot` gives it. */
+  why?: "" | "offline" | "unread" | "disabled";
+  line?: string;
+}
+
+export interface ComputerDriverRun {
+  outcome: "ok" | "failed";
+  line?: string;
+  /** "This computer" read again after the run (null when Hermes is not on this computer). */
+  status: ComputerStatus | null;
+  /** Hermes' install exited 0 but omher could not read the state back: installed by Hermes' word, not confirmed. */
+  unconfirmed?: boolean;
+}
+
+/** Where a bot's speech goes, as its `config.yaml` names it (`voice.info`, BOUNDARY rule 54). `auto`: Hermes picks its
+ *  local model when installed, else a cloud provider whose key is set; `edge`: Hermes' default TTS, Microsoft's online
+ *  service; `off`: STT is turned off; `other`: a name omher does not know. */
+export type VoiceWhere = "local" | "online" | "auto" | "edge" | "off" | "other";
+
+export interface VoiceInfo {
+  /** This Hermes can take a voice request (ticket minting and the audio routes); `line` says why not. */
+  supported: boolean;
+  line: string;
+  stt: { enabled: boolean; provider: string; where: VoiceWhere };
+  tts: { provider: string; where: VoiceWhere };
+  /** Characters of one answer that one read-aloud covers at most. */
+  text_max: number;
+}
+
+/** One spoken part of an answer: its audio (absent when `empty`: Hermes found nothing to read in it), which part of
+ *  how many, and whether the answer was cut at `text_max`. */
+export interface VoiceSpeech {
+  part: number;
+  parts: number;
+  cut: boolean;
+  text_max: number;
+  empty: boolean;
+  mime?: string;
+  data_base64?: string;
+  provider?: string;
+}
+
+export interface CatalogResult {
+  total: number;
+  matched: number;
+  entries: CatalogEntry[];
+  categories: Record<string, number>;
+  generated_at: string | null;
+}
+
+export interface InspectResult {
+  entry: CatalogEntry;
+  sha: string;
+  agent: boolean;
+  desktop: boolean;
+  warnings: string[];
+}
+
+/** One question of a clarify ask. Hermes' clarify tool asks 1-5 at once ("interview"); `qid` is its id. */
+export interface ClarifyQuestion {
+  qid: string;
+  question: string;
+  choices?: string[];
+  /** More than one choice may be picked; the answer is then a JSON array of labels. */
+  multi_select?: boolean;
+}
+
+/** Per-question answers of an interview: the text (or JSON array for multi-select), null = skipped. */
+export type ClarifyAnswers = Record<string, string | null>;
+
+export interface ModelProvider {
+  slug: string;
+  name: string;
+  models: string[];
+  /** The provider as a bot's backup chain compares it (Hermes' `normalize_provider`, BOUNDARY rule 71). */
+  id?: string;
+}
+
+export interface ModelCurrent {
+  model: string;
+  provider: string;
+  reasoning: string;
+  /** The level the route actually sends (Hermes' `reasoning_effort_wire`; it clamps `ultra` to `max` on most routes):
+   *  the pick itself when sent verbatim, "" or absent when Hermes does not say. */
+  reasoning_wire?: string;
+}
+
+/** `bots.ready`: Hermes' own readiness probe for a bot (`setup.runtime_check`). `unknown`: the gateway could not say
+ *  (an older Hermes, or still checking), which the chat treats as ready. */
+export interface BotReady {
+  ok: boolean;
+  provider: string;
+  model: string;
+  error: string;
+  unknown?: boolean;
+}
+
+export interface ModelOptions {
+  providers: ModelProvider[];
+  current: ModelCurrent;
+  /** "none" plus the levels the bot's route really sends (Hermes' `route_supported_efforts`), in Hermes' order. */
+  reasoning_levels: string[];
+}
+
+// ---- requests -------------------------------------------------------------------------------
+
+export interface HelloResult {
+  bridge: "real" | "mock";
+  version: string;
+  hermes: { home: string; version?: string };
+}
+
+export interface ChatOpenResult {
+  session_id: string;
+  messages: Msg[];
+  running: boolean;
+  /** Turns of this chat Hermes lost in a restart: the chat is paused until they are discarded. */
+  lost?: LostTurn[];
+  model: string;
+  provider: string;
+  reasoning: string;
+  /** As ModelCurrent's: what the route sends for `reasoning`. */
+  reasoning_wire?: string;
+}
+
+/** A Hermes chat the bridge created in a picked folder (SESSIONS > oh-my-hermes). */
+export interface FolderOpenResult {
+  session: string;
+  /** Hermes' stored id of that session: what `folder.resume` takes after a restart (an older bridge sends none). */
+  stored?: string;
+  /** False when omher's folder chat record could not be written: `folder.resume` will refuse it after a restart,
+   *  so the row is not attached again by itself (an older bridge sends none). */
+  recorded?: boolean;
+  cwd: string;
+  model: string;
+  provider: string;
+  reasoning: string;
+}
+
+/** A folder chat `folder.open` made before a restart, attached again (`folder.resume`): its messages come back. */
+export interface FolderResumeResult extends FolderOpenResult {
+  stored: string;
+  messages: Msg[];
+  running: boolean;
+  /** Turns of this folder chat Hermes lost in a restart (as `chat.open`'s). */
+  lost?: LostTurn[];
+}
+
+/** op name -> { params, result }. `bot` is always the profile name. `session` (optional) names a folder chat
+ *  the bridge created with `folder.open`; without it an op acts on the bot's main chat. `id` is the frame's
+ *  own request id, so no op takes a param named `id` (accounts use `account`). */
+export interface OpMap {
+  hello: { params: Record<string, never>; result: HelloResult };
+  "bots.list": { params: Record<string, never>; result: { bots: Bot[] } };
+  "chat.open": { params: { bot: string; existing_only?: boolean }; result: ChatOpenResult };
+  /** `reply_to` = an elsewhere session id: the bridge adds that thread as context for the bot.
+   *  omher posts nothing. */
+  /** `queued`: a held message (steer queue); a still-busy Hermes runs it after its current work, never steers it. */
+  /** `paused`: Hermes keeps the message in its queue behind a turn it lost, and runs it once that turn is discarded. */
+  "chat.send": { params: { bot: string; text: string; session?: string; reply_to?: string; queued?: boolean; attachment_ids?: string[] }; result: { input_id: string; paused?: boolean } };
+  "chat.interrupt": { params: { bot: string; session?: string }; result: Record<string, never> };
+  /** Acknowledge the chat's lost turns (Hermes' `prompt.resolve_unknown`): never re-run, and what waits behind runs. */
+  "chat.discard": { params: { bot: string; session?: string }; result: { discarded: number } };
+  /** Steer the main chat's running turn (Hermes' `session.steer`): `queued` = taken, `rejected` = not (no turn runs,
+   *  or Hermes refused). The bridge never sends a refused steer another way. */
+  /** queued = taken; rejected = no agent saw it (safe to send normally); uncertain = may already be with the agent */
+  "chat.steer": { params: { bot: string; text: string; session?: string }; result: { status: "queued" | "rejected" | "uncertain" } };
+  /** `/usage` or `/status` typed while the chat's turn runs: Hermes' `slash.exec` runs it at once, beside the turn; its
+   *  answer comes as `command.output` (rule 48). */
+  "chat.command": { params: { bot: string; text: string; session?: string }; result: Record<string, never> };
+  "approval.respond": {
+    params: { bot: string; request_id: string; choice: ApprovalChoice; session?: string };
+    result: Record<string, never>;
+  };
+  /** One answer (`answer`) for a single question, or every answer of an interview at once (`answers`). */
+  "clarify.respond": {
+    params: { bot: string; request_id: string; answer?: string; answers?: ClarifyAnswers; session?: string };
+    result: Record<string, never>;
+  };
+  "folder.open": { params: { bot: string; cwd: string }; result: FolderOpenResult };
+  "folder.close": { params: { bot: string; session: string }; result: Record<string, never> };
+  /** Only a session the bridge made for that folder (its saved title `omher · <folder name>`); any other: not_found. */
+  "folder.resume": { params: { bot: string; cwd: string; stored: string }; result: FolderResumeResult };
+  "elsewhere.list": { params: { bot: string }; result: { sessions: Away[] } };
+  "routines.list": { params: { bot: string }; result: { routines: Routine[] } };
+  /** Tasks › Linear: whether the bot's config has a Linear MCP server (read from its config.yaml; rule 33). */
+  "tasks.linear": { params: { bot: string }; result: { configured: boolean; server: string } };
+  /** Every bot's cron jobs, each tagged with its bot (read from files; no gateway). */
+  "automations.list": { params: Record<string, never>; result: { automations: Automation[] } };
+  /** These four go through the bot's own `cron.manage` (add, pause, resume, remove) and nothing else. `deliver` is
+   *  the bot's own chat (`bot-chat:<bot>`) or left out (where the job was made). */
+  "automations.add": {
+    params: { bot: string; name: string; schedule: string; prompt: string; deliver?: string };
+    result: { job: string; name: string };
+  };
+  "automations.pause": { params: { bot: string; job: string }; result: { job: string } };
+  "automations.resume": { params: { bot: string; job: string }; result: { job: string } };
+  "automations.remove": { params: { bot: string; job: string }; result: { job: string } };
+  /** The bot's installed plugins, through its own `plugins.manage list`. */
+  "plugins.list": { params: { bot: string }; result: { plugins: PluginRow[] } };
+  /** The curated catalog from the profile's cache file (read-only), official tier first. */
+  "plugins.catalog": {
+    params: { bot: string; query?: string; category?: string; limit?: number };
+    result: CatalogResult;
+  };
+  /** Hermes reads the catalog entry at its pin (installs nothing); `sha` goes back with `plugins.install`. Only a
+   *  name the catalog cache lists is accepted: no Git URL, no `owner/repo`. */
+  "plugins.inspect": { params: { bot: string; catalog_name: string }; result: InspectResult };
+  "plugins.install": {
+    params: { bot: string; catalog_name: string; inspected_sha: string };
+    result: { name: string; enabled: boolean; restart_required: boolean; warnings: string[]; missing_env: string[] } & PluginLoad;
+  };
+  "plugins.toggle": { params: { bot: string; key: string; enable: boolean }; result: { name: string; restart_required: boolean } & PluginLoad };
+  "plugins.update": {
+    params: { bot: string; name: string };
+    result: { name: string; unchanged: boolean; restart_required: boolean } & PluginLoad;
+  };
+  /** Hermes' own `reload-plugins` on the bot's gateway: restarts nothing, interrupts nothing. */
+  "plugins.reload": { params: { bot: string; name?: string }; result: { load: "live" | "restart" | "failed"; line?: string; missing?: string[]; restart_bot?: string } };
+  /** Hermes' own `hermes -p <gateway> gateway restart` of the process that serves `bot` (`--yes` only with
+   *  `interrupt`, right after a refusal); ok names every bot that went down with it. */
+  "bots.restart": { params: { bot: string; interrupt?: boolean }; result: RestartResult };
+  /** Which gateway process serves `bot` and every bot that restarts with it. */
+  "bots.restart_scope": { params: { bot: string }; result: RestartScope };
+  /** A forwarded peer's hello and bots.list, for the confirm card; attaches nothing. */
+  "peers.probe": { params: { url: string; label?: string }; result: PeerProbe };
+  /** The shell's link to a peer is up: its bots join bots.list as `<peer>:<name>`. */
+  "peers.attach": { params: { peer: string; label: string; host: string; url: string }; result: { peer: string; bots: Bot[] } };
+  "peers.detach": { params: { peer: string }; result: Record<string, never> };
+  "plugins.remove": { params: { bot: string; name: string }; result: { name: string } };
+  /** Hermes' MCP catalog with each entry's state for `bot`, and its integration skills (files only). */
+  "apps.list": { params: { bot: string }; result: { catalog: boolean; apps: AppRow[]; skills: AppSkill[] } };
+  /** `hermes -p <bot> mcp install <name>`, `mcp login <name>` (Hermes' own browser sign-in) and `mcp remove <name>`:
+   *  a name from the catalog just read, one run at a time per bot. */
+  "apps.install": { params: { bot: string; name: string }; result: AppRun };
+  "apps.login": { params: { bot: string; name: string }; result: AppRun };
+  "apps.remove": { params: { bot: string; name: string }; result: AppRun };
+  /** Computer use (BOUNDARY rule 52): the driver and OS permissions, read through Hermes' own
+   *  `hermes -p default computer-use permissions status --json`. */
+  "computer.status": { params: Record<string, never>; result: ComputerStatus };
+  /** A bot's `computer_use` switch as a new session gets it: its gateway's `profiles.describe` (a gateway omher is
+   *  attached to only), off with why `disabled` when the profile's `agent.disabled_toolsets` names it. */
+  "computer.bot": {
+    params: { bot: string };
+    /** `code_focus`: the profile's `agent.coding_context` is `focus`, so its chats in a code folder use Hermes'
+     *  coding tool set, which leaves computer use out. */
+    result: { state: ComputerSwitch; why: "" | "offline" | "unread" | "disabled"; code_focus: boolean };
+  };
+  /** `hermes -p <bot> tools enable|disable computer_use`, then the switch read back. Only the bot and on/off go out. */
+  "computer.toggle": { params: { bot: string; on: boolean }; result: ComputerToggle };
+  /** `hermes -p default computer-use install`, then "This computer" read again. */
+  "computer.install": { params: Record<string, never>; result: ComputerDriverRun };
+  /** macOS: `hermes -p default computer-use permissions grant` (macOS' own dialog), then "This computer" read again. */
+  "computer.grant": { params: Record<string, never>; result: ComputerDriverRun };
+  /** Voice (BOUNDARY rule 54): whether this Hermes takes voice, and what the bot's `config.yaml` names for speech. */
+  "voice.info": { params: { bot: string }; result: VoiceInfo };
+  /** A recording to the bot's own Hermes (`POST /api/audio/transcribe` on its gateway's loopback listener). Only the
+   *  bot, the bytes and their type go out; the bridge picks the address, the path and the ticket. */
+  "voice.transcribe": { params: { bot: string; data_base64: string; mime: string }; result: { transcript: string; provider: string } };
+  /** Part `part` of an answer's text, read by the bot's own Hermes (`POST /api/audio/speak`); the bridge splits the
+   *  text, so the page sends the same text with each part number. */
+  "voice.speak": { params: { bot: string; text: string; part: number }; result: VoiceSpeech };
+  /** A bot's backup models (BOUNDARY rule 71), read from its config.yaml: provider and model of each, nothing else. */
+  "fallback.get": { params: { bot: string }; result: BackupChain };
+  /** `hermes -p <bot> config set fallback_providers <list>` with the whole new list (empty clears it), then read back.
+   *  `base`: the list the page read and built `chain` from; when the bot's config holds another one now (changed
+   *  elsewhere) the bridge refuses with `changed` and runs nothing. */
+  "fallback.set": { params: { bot: string; chain: { provider: string; model: string }[]; base: { provider: string; model: string }[] }; result: BackupSet };
+  "models.options": { params: { bot: string }; result: ModelOptions };
+  /** Can the bot answer (read-only)? With `provider` (openai-codex, anthropic or nous) the strict check for it. */
+  "bots.ready": { params: { bot: string; provider?: string }; result: BotReady };
+  "chat.set_model": {
+    params: { bot: string; model?: string; provider?: string; reasoning?: string; session?: string };
+    /** `reasoning_levels`: the levels the route the chat now runs on sends (absent from an older bridge). */
+    result: ModelCurrent & { reasoning_levels?: string[] };
+  };
+  /** Display name only; "" goes back to the profile's own name. The profile id never changes. */
+  "bots.rename": { params: { bot: string; name: string }; result: { display_name: string } };
+  "bots.avatar": { params: { bot: string }; result: { rev: number | null; data: string | null } };
+  "bots.set_avatar": {
+    params: { bot: string; data?: string; clear?: boolean };
+    result: { avatar_rev: number | null };
+  };
+  "bots.info": { params: { bot: string }; result: BotInfo };
+  /** The bot page's persona and memory files, read-only (BOUNDARY rule 42); a bot on another computer is read there. */
+  "bots.page": { params: { bot: string }; result: BotPage };
+  /** Every local bot's messaging platforms through OMH's read-only `omh hermes platforms` (BOUNDARY rule 43), and each
+   *  attached computer's as its own bridge read them (rule 45); `fresh` asks this computer again unless the last
+   *  answer is under two seconds old, and never reaches a peer. */
+  "bots.platforms": { params: { fresh?: boolean }; result: PlatformsRead };
+  /** OMH's bot templates for Add bot's gallery: rule 43's `omh` runner, its `bot_templates` read (BOUNDARY rule 44). */
+  "bots.templates": { params: Record<string, never>; result: BotTemplates };
+  /** Add bot › Create: Hermes' own `hermes -p default profile create <name> --no-alias [--isolated-auth]
+   *  [--description <role>]` on this computer (BOUNDARY rule 44). */
+  "bots.create": { params: { name: string; description?: string; isolated_auth?: boolean }; result: BotCreate };
+  /** Delete bot: Hermes' own `hermes -p default profile delete -y <name>` on this computer, only with `confirm` the
+   *  name the person typed (BOUNDARY rule 76). */
+  "bots.delete": { params: { bot: string; confirm: string }; result: BotDelete };
+  /** The Hermes Kanban board, every task: OMH's read-only `omh hermes kanban` through rule 43's runner (BOUNDARY
+   *  rule 77). Takes nothing from the page. */
+  "bots.kanban_board": { params: Record<string, never>; result: KanbanBoardRead };
+  /** Where to reply: the host gateway's Slack and Discord routes (`gateway.profile_routes`) that send to this bot,
+   *  read-only (BOUNDARY rule 75). */
+  "bots.routes": { params: { bot: string }; result: BotRoutes };
+  /** Where to reply › Assign, Remove, Replace one route (rule 78): compare before write through Hermes' `config get`,
+   *  one entry changed, `config set`, read back. */
+  "bots.routes_set": { params: BotRoutesSetParams; result: BotRoutesSet };
+  /** The bot's skills from its profile folder (read-only), sorted by name. */
+  "skills.list": { params: { bot: string }; result: { skills: Skill[] } };
+  /** The slash commands Hermes answers for this bot, from Hermes' own registry (read-only). */
+  "commands.list": { params: { bot: string }; result: { commands: SlashCommand[] } };
+  /** Channel names the bot already knows from its own Slack / Discord sessions, by channel id (read-only). */
+  "links.places": { params: { bot: string }; result: { places: LinkPlaces } };
+  /** Side panel, all read-only: the bot's latest terminal runs, the git worktrees it worked in, one diff. */
+  "panel.terminal": { params: { bot: string }; result: { runs: TerminalRun[] } };
+  "panel.worktrees": { params: { bot: string }; result: { worktrees: Worktree[] } };
+  "panel.diff": { params: { bot: string; path: string }; result: WorktreeDiff };
+  /** TERMINALS folder headers' git state (BOUNDARY rule 62), on this computer only: a stamp of what git last wrote in
+   *  each folder's repository (null outside one), and one read-only `git status` of a folder (null: nothing to show;
+   *  `later`: the bridge's own floor or pool held it back). */
+  "term.git_stamps": { params: { folders: string[] }; result: { stamps: Record<string, string | null> } };
+  "term.git_status": { params: { folder: string }; result: { state: FolderGitState | null; later?: boolean } };
+  /** A file the bot named in a `MEDIA:` line of its own answers (read-only). `info` skips the bytes. */
+  "media.read": { params: { bot: string; path: string; info?: boolean }; result: MediaFile };
+  /** Stage one file the person picked for the next `chat.send`, in the bot's main chat only. */
+  "chat.attach": { params: { bot: string; kind: AttachKind; name: string; data_base64: string }; result: AttachResult };
+  /** Runs tab, read-only: the bot's agent runs (OMH dag runs today) and one run with its handoffs. */
+  "runs.list": { params: { bot: string }; result: { runs: AgentRunSummary[] } };
+  "runs.get": { params: { bot: string; run: string }; result: RunDetail };
+  /** The GitHub state of each PR the run's nodes name, by node id; asked apart from `runs.get` (it waits on `gh`). */
+  "runs.prs": { params: { bot: string; run: string }; result: { prs: Record<string, NodePr> } };
+  /** CLI agent sessions with sub-runs on this machine (Claude Code subagents, Codex sub-agents), read-only. A run's
+   *  detail comes from `runs.get` with its id. `since` is epoch seconds (the last week when absent). */
+  "runs.cli": {
+    params: { agent?: CliAgent; cwd?: string; since?: number };
+    result: { runs: AgentRunSummary[]; agents: Record<CliAgent, CliAgentStatus> };
+  };
+  /** The title a Claude Code or Codex conversation has in the agent's own session files (`""` when none yet). */
+  "cli.title": { params: { agent: "claude" | "codex"; session: string; cwd?: string }; result: { title: string; model?: string; started?: number } };
+  /** Subscription usage of the CLIs on this machine, from their own session files (read-only). */
+  "usage.read": { params: Record<string, never>; result: { providers: UsageProvider[] } };
+  /** The coding CLIs on this computer with their logins: the CLI's own home first, then omher's added ones. */
+  "accounts.list": { params: Record<string, never>; result: { groups: AccountGroup[] } };
+  /** A bot's Hermes credential pool (`hermes -p <bot> auth list`, BOUNDARY rule 73): rows only, nothing token-shaped. */
+  "accounts.pool": { params: { bot: string }; result: import("../settings/accounts/pool").PoolRead };
+  /** A new empty folder ~/.omher/accounts/<cli>/<id>/; the app then runs the CLI's own sign-in with it. */
+  "accounts.add": { params: { cli: AccountCli; label: string }; result: { id: string; dir: string } };
+  /** The account new sessions of the CLI start with (running sessions are untouched). */
+  "accounts.set_active": { params: { cli: AccountCli; account: string }; result: Record<string, never> };
+  /** Deletes ~/.omher/accounts/<cli>/<id>/ and nothing else. */
+  "accounts.remove": { params: { cli: AccountCli; account: string }; result: Record<string, never> };
+  /** The person's own name for a row ("" clears it); `default` = the CLI's own login. */
+  "accounts.label": { params: { cli: AccountCli; account: string; label: string }; result: Record<string, never> };
+  /** A cancelled sign-in: removes the new folder; refused when the CLI did sign in there. */
+  "accounts.discard": { params: { cli: AccountCli; account: string }; result: Record<string, never> };
+}
+
+/** Which Hermes attach call a file takes: `image.attach_bytes`, `pdf.attach` or `file.attach`. */
+export type AttachKind = "image" | "pdf" | "file";
+
+export interface AttachResult {
+  kind: AttachKind;
+  name: string;
+  /** Hermes' own line for it, e.g. `[User attached image: upload_1.png]`. */
+  text: string;
+  /** `@file:…` for a staged file; the prompt must carry it. Empty for images and PDFs. */
+  ref_text: string;
+  /** Opaque id for a staged canonical-gateway image, passed back on the next `chat.send`. */
+  attachment_id?: string;
+}
+
+export interface MediaFile {
+  /** The real file (symlinks resolved). */
+  path: string;
+  name: string;
+  mime: string;
+  size: number;
+  /** The bytes; absent when `info` was asked or the file is over 25 MB (`too_big`). */
+  data_base64?: string;
+  too_big?: boolean;
+  /** The file is on another computer (a bot over SSH): its bytes came over the link, and its path is not opened here. */
+  remote?: boolean;
+}
+
+export type AccountCli = "claude" | "codex" | "pi" | "omp" | "grok" | "gemini";
+/** login = nobody is signed in there (yet). */
+export type AccountState = "active" | "ready" | "limited" | "login";
+
+export interface Account {
+  /** "default" = the CLI's own home on this computer; otherwise the omher folder name. Never a token. */
+  id: string;
+  label: string;
+  /** Claude Code's signed-in email (from its own `.claude.json`), else "". */
+  email: string;
+  state: AccountState;
+  /** Limited accounts: when the limit resets (seconds). */
+  resets_at?: number | null;
+  /** omher accounts: the folder new sessions use. */
+  dir?: string | null;
+  /** The usage record found in that account's own folder. */
+  usage?: UsageProvider | null;
+  /** "cpa": a login a local CLIProxyAPI holds, listed from its auth file name only (id `cpa:<n>`). Read-only:
+   *  no folder, never used for a session, no usage record on this computer. */
+  source?: "cpa";
+  /** This login (Claude Code's own or an omher one) is also one of CLIProxyAPI's. */
+  in_cpa?: boolean;
+}
+
+export interface AccountGroup {
+  cli: AccountCli;
+  /** On the bridge's PATH (the desktop app re-checks the install folders). */
+  installed: boolean;
+  /** The account new sessions start with. */
+  active: string | null;
+  accounts: Account[];
+  /** Another tool on this computer that holds logins for this CLI (only counted, managed there). */
+  also?: { name: string; accounts: number };
+}
+
+export type UsageState = "ok" | "near" | "limited" | "stale" | "connected";
+
+export interface UsageWindow {
+  /** "5 hours", "Weekly", "2d"… */
+  label: string;
+  /** Only when the source gave one (Codex's session files, omher's own record of what Claude Code reported). */
+  used_percent?: number;
+  /** Seconds since epoch. */
+  resets_at?: number;
+  /** The reset time has passed since the source was written: no number is shown. */
+  stale?: boolean;
+  /** Claude only: this window holds for one model ("opus", "sonnet"), not the whole account. It never sets the
+   *  provider's `state`; it counts for an account only while a running session of it uses that model. */
+  model?: string;
+  /** A model's window that refused a request (no % known). */
+  limited?: boolean;
+}
+
+export interface UsageProvider {
+  id: "codex" | "claude" | "grok" | "gemini";
+  plan?: string;
+  windows: UsageWindow[];
+  state: UsageState;
+  /** mtime of the file the numbers came from; null when only the CLI was found on PATH. */
+  source_mtime: number | null;
+  /** Claude only, with two or more logins on this computer: each one and only its own usage record. */
+  accounts?: UsageAccount[];
+}
+
+export interface UsageAccount {
+  email: string;
+  label: string;
+  /** cli = Claude Code's own login, omher = added in omher, cpa = a local CLIProxyAPI's. */
+  source: "cli" | "omher" | "cpa";
+  in_cpa: boolean;
+  /** "no_record": nothing on this computer says how much of this login is used. */
+  state: UsageState | "no_record";
+  /** Limited: when the limit lifts. Otherwise the reset of the fullest window, beside its `used_percent`. */
+  resets_at?: number;
+  /** The fullest live window's %, only when this login's own record gave one. */
+  used_percent?: number;
+}
+
+export interface TerminalRun {
+  id: string;
+  command: string;
+  output: string;
+  exit_code: number | null;
+  cwd: string;
+  /** Where the run happened: "tui" (omher / desktop), "slack", "discord", "cron", … */
+  source: string;
+  session_id: string;
+  ts: number;
+}
+
+/** Where a TERMINALS folder's repository stands (`term.git_status`, rule 62): no file names, only these. */
+export interface FolderGitState {
+  /** The checked-out branch; null when detached. */
+  branch: string | null;
+  /** The first 7 characters of the commit; null before the first commit. */
+  commit: string | null;
+  /** The upstream's name (`origin/main`); null when the branch has none. */
+  upstream: string | null;
+  /** Commits ahead of and behind the upstream as of the last fetch; null without an upstream (or one that is gone). */
+  ahead: number | null;
+  behind: number | null;
+  /** Changed entries: modified, staged, renamed, unmerged and untracked (an untracked folder once). */
+  changed: number;
+  /** The output was cut at its cap: `changed` is a lower bound. */
+  more: boolean;
+}
+
+export interface Worktree {
+  path: string;
+  branch: string;
+  head: string;
+  repo: string;
+  /** Changed files, or null when git could not tell. */
+  dirty: number | null;
+  /** Newest terminal run of the bot in this worktree (seconds). */
+  last: number;
+}
+
+export interface WorktreeDiff {
+  path: string;
+  branch: string;
+  repo: string;
+  /** "uncommitted" (vs HEAD) or "last commit" when the tree is clean. */
+  scope: string;
+  /** Changed files; `untracked` ones are new files git does not track yet (listed without content). */
+  files: { path: string; add: number; del: number; untracked?: boolean }[];
+  patch: string;
+  truncated: boolean;
+}
+
+export type Op = keyof OpMap;
+export type OpParams<K extends Op> = OpMap[K]["params"];
+export type OpResult<K extends Op> = OpMap[K]["result"];
+
+export interface RequestFrame {
+  id: string;
+  op: string;
+  [param: string]: unknown;
+}
+
+export interface BridgeError {
+  code: string;
+  message: string;
+  /** false: the client refused the request before writing it to the socket, so the bridge never saw it. */
+  sent?: false;
+}
+
+export type ReplyFrame =
+  | { id: string; ok: true; result: unknown }
+  | { id: string; ok: false; error: BridgeError };
+
+// ---- events ---------------------------------------------------------------------------------
+
+interface EventBase {
+  bot: string;
+  /** Set on events of a folder chat (`folder.open`); absent for the bot's main chat. */
+  session?: string;
+}
+
+export type SubagentState = "queued" | "running" | "thinking" | "done" | "failed" | "cancelled";
+/** The subagent an approval or question came from. */
+export type AskSubagent = { id: string; name: string };
+
+export type BridgeEvent =
+  | (EventBase & { event: "turn.start" })
+  /** What Hermes now says of the chat's lost turns (`session.info`'s `pending`): one discarded elsewhere, or a new one. */
+  | (EventBase & { event: "chat.lost"; lost: LostTurn[] })
+  /** `retry`: the agent tries the turn again by itself (OmO's `auto_retry_start`); the line says which try.
+   *  `fallback`: Hermes switched the turn to the bot's backup model (its own `fallback` status kind, rule 71). */
+  | (EventBase & { event: "status"; text: string; retry?: { attempt: number; max: number }; fallback?: boolean })
+  /** The agent is thinking; `text` is what it thought, when the agent sends it (SESSIONS agents). */
+  | (EventBase & { event: "thinking"; text?: string })
+  | (EventBase & {
+      event: "tool.start";
+      tool_id: string;
+      name: string;
+      detail: string;
+      /** delegate_task only: the `[dag:<run>/<node>]` parts it hands out. */
+      dag?: { run: string; node: string }[];
+      /** computer_use only: Hermes' action (click, capture, type…); `detail` is then the app, never what is typed. */
+      action?: string;
+      /** message_agent only (rule 59): whom the bot messages and what it says. */
+      bot_ask?: BotAsk;
+    })
+  /** `error`: a failed step's reason, the end of its result as Hermes gave it, masked and clipped by the bridge to its
+   *  last 400 lines and 16 KB (BOUNDARY rule 57; `error_cut` when earlier text was left out). Never on a step that
+   *  succeeded, nor on a browser or computer step. */
+  | (EventBase & { event: "tool.end"; tool_id: string; name: string; ok: boolean; ms: number; error?: string; error_cut?: boolean })
+  /** A message_agent step's delivery, right after its end (rule 59): its id and Hermes' status (`failed` for a send
+   *  that sent nothing, with no id and Hermes' short `reason`; `ambiguous` when it may not have been delivered;
+   *  `partial` for a message to several bots that some of them did not get), and
+   *  `wake` false when no completion can wake the sender (notify only, its waiter did not start, or the bot is to
+   *  poll). */
+  | (EventBase & { event: "bot.sent"; tool_id: string; id?: string; status: string; reason?: string; wake?: boolean })
+  /** A bot's message to a teammate came back (rule 59: the wake of the process its ack named): Hermes' status ("" when
+   *  it came back in a shape the bridge does not read, `failed` when its process did not end well), the reply, and
+   *  Hermes' short reason code when there is no answer. */
+  | (EventBase & { event: "bot.reply"; delivery_id: string; status: string; reply?: string; reason?: string })
+  /** A teammate's message reached this bot (rule 59); the turn that answers it starts right after. Sent again for the
+   *  same delivery with `from_bot` once the sending bot's own ack proves who sent it. */
+  | (EventBase & { event: "bot.incoming" } & BotIncoming)
+  /** Another background process of the bot finished (rule 59); the turn it wakes starts right after. */
+  | (EventBase & { event: "process.done"; id?: string } & ProcessDone)
+  /** The screenshot a browser_exec or computer_use step captured (BOUNDARY rule 53): read by the bridge from the file
+   *  Hermes named, when the step ended. `mime` is what its first bytes say. Kept in memory only (SHOTS_KEPT a chat). */
+  | (EventBase & { event: "tool.shot"; tool_id: string; mime: string; data_base64: string })
+  /** A subagent's latest state, in ONE agent-neutral shape: Hermes' `subagent.*` events of a bot's turn (clipped by the
+   *  bridge), and every SESSIONS agent's subagents (Claude Code Agent/Task, Codex sub-agent threads, OmO `task`; any
+   *  later agent emits the same). The same `id` updates the same row; `delegation` groups one fan-out. */
+  | (EventBase & {
+      event: "subagent";
+      id: string;
+      /** Which agent reported it (a session's CLI: "claude", "codex", "omo", …); absent for a bot's own. */
+      agent?: string;
+      /** Its name or type ("general-purpose", "first-line"), when the agent gives one apart from its task. */
+      name?: string;
+      /** The fan-out it belongs to (absent on the first, queued event). */
+      delegation?: string;
+      index: number;
+      count: number;
+      goal: string;
+      dag?: { run: string; node: string };
+      model?: string;
+      state: SubagentState;
+      /** The tool it is running and that tool's line, or its batched progress. */
+      tool?: string;
+      step?: string;
+      /** A file edit step's change per file (as `tool.diff` gives it for the session's own edits). */
+      diff?: DiffFile[];
+      /** Its result line (done) or error (failed). */
+      summary?: string;
+      seconds?: number;
+    })
+  | (EventBase & { event: "skill"; name: string })
+  | (EventBase & { event: "delta"; text: string; segment_id?: string })
+  /** Public Hermes commentary; seals the live segment without ending the turn. */
+  | (EventBase & { event: "progress"; id: string; text: string; already_streamed: boolean })
+  | (EventBase & { event: "message"; id: string; text: string; watch?: WatchTag; settles_progress?: boolean })
+  /** A command's answer that came while a turn runs (`chat.command`): a note in the chat, not the turn's answer. */
+  | (EventBase & { event: "command.output"; id: string; text: string; /** the command as typed, e.g. `/usage` */ command?: string })
+  /** A folder chat's name from Hermes (its titler or /title); `session` names the folder chat. */
+  | (EventBase & { event: "session.title"; title: string })
+  | (EventBase & {
+      event: "approval.request";
+      request_id: string;
+      title: string;
+      command: string;
+      choices: ApprovalChoice[];
+      /** Asked inside a subagent: which one (its id and name or task). */
+      subagent?: AskSubagent;
+      /** The folder the command runs in (agent sessions say it). */
+      cwd?: string;
+      /** Seconds the gateway waits before giving up on it, when it says. */
+      timeout_s?: number;
+      /** The plan the agent asks to start on (Claude Code's plan mode), as the markdown it wrote. */
+      plan?: string;
+    })
+  | (EventBase & {
+      event: "clarify.request";
+      request_id: string;
+      question: string;
+      subagent?: AskSubagent;
+      choices?: string[];
+      multi_select?: boolean;
+      /** Set when the bot asks several questions at once (an interview); `question` is then the first. */
+      questions?: ClarifyQuestion[];
+      timeout_s?: number;
+    })
+  /** An approval or question is no longer waiting (timed out, withdrawn, or answered somewhere else). */
+  | (EventBase & { event: "prompt.expired"; request_id: string; reason: "timeout" | "cancelled" | "resolved" })
+  /** `ended`: a SESSIONS agent exited cleanly (code 0) in the middle of a turn. */
+  | (EventBase & { event: "turn.end"; outcome: "done" | "interrupted" | "ended" | "error"; error?: string })
+  | (EventBase & { event: "bot.status"; status: BotStatus; running: boolean })
+  | (EventBase & { event: "elsewhere.update" })
+  | (EventBase & { event: "bots.update" })
+  /** A peer's platforms (rule 45) landed after `bots.platforms` stopped waiting for them: read them again. */
+  | (EventBase & { event: "platforms.update" })
+  /** After `bots.restart` said ok: the bot is attached again (`ok`), or did not come back in time. Also `ok` when a
+   *  bot whose gateway went away without omher restarting it (an update, a relaunch) is attached again. */
+  | (EventBase & { event: "bot.restarted"; ok: boolean })
+  /** omher accounts changed (added, removed, made active); the Accounts views re-read accounts.list. */
+  | (EventBase & { event: "accounts.update" })
+  | (EventBase & { event: "folder.closed"; reason?: string })
+  | (EventBase & {
+      event: "routine.ran";
+      routine_id: string;
+      name: string;
+      status: string;
+      ts: number;
+      /** A bot-chat automation's run that handed its result to this Bot Chat: the answer arrives as a `message`
+       *  with `watch`, so the run itself draws no line. A silent run sends no `routine.ran` at all. */
+      delivered?: string;
+    })
+  /** A bot's jobs.json changed (a run, a pause, an edit): the Automations page re-reads. */
+  | (EventBase & { event: "routines.update" })
+  /** A job id the bot made itself (from chat) appeared: its chat shows a card. */
+  | (EventBase & {
+      event: "routine.added";
+      routine_id: string;
+      name: string;
+      schedule: string;
+      next_run_at: number | string | null;
+      deliver: string;
+      origin: { platform: string; place: string } | null;
+      ts: number;
+    })
+  /** A plugin folder appeared in the bot's profile (the bot installed it from chat). */
+  | (EventBase & { event: "plugin.added"; name: string; title: string; tools: number; hooks: number; ts: number })
+  | (EventBase & { event: "plugins.update" })
+  /** omher set up its Slack briefing for this bot (the `omher-brief` automation); `owner_name`: whom it briefs. */
+  | (EventBase & { event: "brief.ready"; owner_name: string | null })
+  // a SESSIONS chat: a message sent while a turn ran waits until the agent takes it (or Stop drops it)
+  | (EventBase & { event: "message.queued" | "message.taken" | "message.dropped"; id: string })
+  /** A SESSIONS file edit's change, per file (replaces what an earlier `tool.diff` of the same step said). */
+  | (EventBase & { event: "tool.diff"; tool_id: string; files: DiffFile[] })
+  /** A SESSIONS agent's own todo list or plan as it stands now (the whole list each time). */
+  | (EventBase & { event: "plan"; items: PlanItem[] })
+  /** A SESSIONS agent took back the person's last message and what came after it (its own rewind); `text` is
+   *  that message as the agent read it, when it says. */
+  | (EventBase & { event: "rewound"; text?: string });
+
+/** One file's change in the diff view. `lines` start with `+`, `-`, ` ` or `@@`; `more` lines were not sent. */
+export interface DiffFile {
+  path: string;
+  kind: "add" | "delete" | "update";
+  lines: string[];
+  added: number;
+  removed: number;
+  more?: number;
+}
+
+/** One row of an agent's todo list. */
+export interface PlanItem {
+  text: string;
+  status: "pending" | "in_progress" | "completed";
+}
+
+export type EventName = BridgeEvent["event"];
+export type EventOf<K extends EventName> = Extract<BridgeEvent, { event: K }>;
+
+/** Platforms that are NOT "elsewhere": the bot's own front-ends. */
+export const LOCAL_SOURCES = ["tui", "cli", "local", "desktop", "acp", "api_server", "omher"] as const;
+
+export function isBridgeError(x: unknown): x is BridgeError {
+  return typeof x === "object" && x !== null && typeof (x as BridgeError).code === "string";
+}

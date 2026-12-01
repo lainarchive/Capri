@@ -1,0 +1,280 @@
+{
+  "hash": "b76767f5",
+  "configHash": "1f00def6",
+  "lockfileHash": "7a438fe6",
+  "browserHash": "9cc85ecd",
+  "optimized": {
+    "react/jsx-dev-runtime": {
+      "src": "../../node_modules/react/jsx-dev-runtime.js",
+      "file": "react_jsx-dev-runtime.js",
+      "fileHash": "512fe6ae",
+      "needsInterop": true
+    },
+    "react-dom/client": {
+      "src": "../../node_modules/react-dom/client.js",
+      "file": "react-dom_client.js",
+      "fileHash": "ddaa23c0",
+      "needsInterop": true
+    },
+    "react": {
+      "src": "../../node_modules/react/index.js",
+      "file": "react.js",
+      "fileHash": "dccde671",
+      "needsInterop": true
+    },
+    "@tauri-apps/api/core": {
+      "src": "../../node_modules/@tauri-apps/api/core.js",
+      "file": "@tauri-apps_api_core.js",
+      "fileHash": "12c637ae",
+      "needsInterop": false
+    },
+    "@tauri-apps/api/event": {
+      "src": "../../node_modules/@tauri-apps/api/event.js",
+      "file": "@tauri-apps_api_event.js",
+      "fileHash": "5a224f65",
+      "needsInterop": false
+    },
+    "@xterm/xterm": {
+      "src": "../../node_modules/@xterm/xterm/lib/xterm.mjs",
+      "file": "@xterm_xterm.js",
+      "fileHash": "23b7893b",
+      "needsInterop": false
+    },
+    "@xterm/addon-fit": {
+      "src": "../../node_modules/@xterm/addon-fit/lib/addon-fit.mjs",
+      "file": "@xterm_addon-fit.js",
+      "fileHash": "a21b64c3",
+      "needsInterop": false
+    },
+    "react-dom": {
+      "src": "../../node_modules/react-dom/index.js",
+      "file": "react-dom.js",
+      "fileHash": "1f48d9c6",
+      "needsInterop": true
+    },
+    "@tauri-apps/api/path": {
+      "src": "../../node_modules/@tauri-apps/api/path.js",
+      "file": "@tauri-apps_api_path.js",
+      "fileHash": "6ffb4197",
+      "needsInterop": false
+    },
+    "@tauri-apps/plugin-dialog": {
+      "src": "../../node_modules/@tauri-apps/plugin-dialog/dist-js/index.js",
+      "file": "@tauri-apps_plugin-dialog.js",
+      "fileHash": "7b7cd680",
+      "needsInterop": false
+    },
+    "@xterm/addon-serialize": {
+      "src": "../../node_modules/@xterm/addon-serialize/lib/addon-serialize.mjs",
+      "file": "@xterm_addon-serialize.js",
+      "fileHash": "24b8f6f5",
+      "needsInterop": false
+    },
+    "@tauri-apps/plugin-notification": {
+      "src": "../../node_modules/@tauri-apps/plugin-notification/dist-js/index.js",
+      "file": "@tauri-apps_plugin-notification.js",
+      "fileHash": "127d25e1",
+      "needsInterop": false
+    },
+    "@xterm/addon-web-links": {
+      "src": "../../node_modules/@xterm/addon-web-links/lib/addon-web-links.mjs",
+      "file": "@xterm_addon-web-links.js",
+      "fileHash": "15ac90fd",
+      "needsInterop": false
+    },
+    "@xterm/addon-webgl": {
+      "src": "../../node_modules/@xterm/addon-webgl/lib/addon-webgl.mjs",
+      "file": "@xterm_addon-webgl.js",
+      "fileHash": "70b1044c",
+      "needsInterop": false
+    },
+    "@xterm/addon-unicode-graphemes": {
+      "src": "../../node_modules/@xterm/addon-unicode-graphemes/lib/addon-unicode-graphemes.mjs",
+      "file": "@xterm_addon-unicode-graphemes.js",
+      "fileHash": "395c3e26",
+      "needsInterop": false
+    },
+    "react-markdown": {
+      "src": "../../node_modules/react-markdown/index.js",
+      "file": "react-markdown.js",
+      "fileHash": "a2101dfb",
+      "needsInterop": false
+    },
+    "remark-gfm": {
+      "src": "../../node_modules/remark-gfm/index.js",
+      "file": "remark-gfm.js",
+      "fileHash": "55645e4d",
+      "needsInterop": false
+    },
+    "@tauri-apps/plugin-updater": {
+      "src": "../../node_modules/@tauri-apps/plugin-updater/dist-js/index.js",
+      "file": "@tauri-apps_plugin-updater.js",
+      "fileHash": "c41f14c9",
+      "needsInterop": false
+    },
+    "@tauri-apps/plugin-process": {
+      "src": "../../node_modules/@tauri-apps/plugin-process/dist-js/index.js",
+      "file": "@tauri-apps_plugin-process.js",
+      "fileHash": "298889b4",
+      "needsInterop": false
+    },
+    "@tauri-apps/api/app": {
+      "src": "../../node_modules/@tauri-apps/api/app.js",
+      "file": "@tauri-apps_api_app.js",
+      "fileHash": "0f58ed39",
+      "needsInterop": false
+    },
+    "@xterm/addon-search": {
+      "src": "../../node_modules/@xterm/addon-search/lib/addon-search.mjs",
+      "file": "@xterm_addon-search.js",
+      "fileHash": "55bfae48",
+      "needsInterop": false
+    },
+    "@xterm/addon-image": {
+      "src": "../../node_modules/@xterm/addon-image/lib/addon-image.mjs",
+      "file": "@xterm_addon-image.js",
+      "fileHash": "96411bdf",
+      "needsInterop": false
+    },
+    "refractor/typescript": {
+      "src": "../../node_modules/refractor/lang/typescript.js",
+      "file": "refractor_typescript.js",
+      "fileHash": "3683d902",
+      "needsInterop": false
+    },
+    "refractor/tsx": {
+      "src": "../../node_modules/refractor/lang/tsx.js",
+      "file": "refractor_tsx.js",
+      "fileHash": "4ce1c560",
+      "needsInterop": false
+    },
+    "refractor/javascript": {
+      "src": "../../node_modules/refractor/lang/javascript.js",
+      "file": "refractor_javascript.js",
+      "fileHash": "17fa78ce",
+      "needsInterop": false
+    },
+    "refractor/jsx": {
+      "src": "../../node_modules/refractor/lang/jsx.js",
+      "file": "refractor_jsx.js",
+      "fileHash": "24d4b27d",
+      "needsInterop": false
+    },
+    "refractor/json": {
+      "src": "../../node_modules/refractor/lang/json.js",
+      "file": "refractor_json.js",
+      "fileHash": "a4b61036",
+      "needsInterop": false
+    },
+    "refractor/python": {
+      "src": "../../node_modules/refractor/lang/python.js",
+      "file": "refractor_python.js",
+      "fileHash": "546e4a85",
+      "needsInterop": false
+    },
+    "refractor/rust": {
+      "src": "../../node_modules/refractor/lang/rust.js",
+      "file": "refractor_rust.js",
+      "fileHash": "675a1e4a",
+      "needsInterop": false
+    },
+    "refractor/go": {
+      "src": "../../node_modules/refractor/lang/go.js",
+      "file": "refractor_go.js",
+      "fileHash": "f90e6c3b",
+      "needsInterop": false
+    },
+    "refractor/bash": {
+      "src": "../../node_modules/refractor/lang/bash.js",
+      "file": "refractor_bash.js",
+      "fileHash": "8ee66221",
+      "needsInterop": false
+    },
+    "refractor/yaml": {
+      "src": "../../node_modules/refractor/lang/yaml.js",
+      "file": "refractor_yaml.js",
+      "fileHash": "661cf816",
+      "needsInterop": false
+    },
+    "refractor/toml": {
+      "src": "../../node_modules/refractor/lang/toml.js",
+      "file": "refractor_toml.js",
+      "fileHash": "dc8ac990",
+      "needsInterop": false
+    },
+    "refractor/markup": {
+      "src": "../../node_modules/refractor/lang/markup.js",
+      "file": "refractor_markup.js",
+      "fileHash": "bfa28300",
+      "needsInterop": false
+    },
+    "refractor/css": {
+      "src": "../../node_modules/refractor/lang/css.js",
+      "file": "refractor_css.js",
+      "fileHash": "baf87b4c",
+      "needsInterop": false
+    },
+    "refractor/sql": {
+      "src": "../../node_modules/refractor/lang/sql.js",
+      "file": "refractor_sql.js",
+      "fileHash": "bf1ea27e",
+      "needsInterop": false
+    },
+    "refractor/diff": {
+      "src": "../../node_modules/refractor/lang/diff.js",
+      "file": "refractor_diff.js",
+      "fileHash": "dca84bbe",
+      "needsInterop": false
+    },
+    "refractor/markdown": {
+      "src": "../../node_modules/refractor/lang/markdown.js",
+      "file": "refractor_markdown.js",
+      "fileHash": "963b3ed4",
+      "needsInterop": false
+    },
+    "refractor/core": {
+      "src": "../../node_modules/refractor/lib/core.js",
+      "file": "refractor_core.js",
+      "fileHash": "1849926c",
+      "needsInterop": false
+    }
+  },
+  "chunks": {
+    "chunk-TYLED7KK": {
+      "file": "chunk-TYLED7KK.js"
+    },
+    "chunk-W2Y2KR2L": {
+      "file": "chunk-W2Y2KR2L.js"
+    },
+    "chunk-KDMN4WY6": {
+      "file": "chunk-KDMN4WY6.js"
+    },
+    "chunk-D54ZAV2N": {
+      "file": "chunk-D54ZAV2N.js"
+    },
+    "chunk-NF64DYDB": {
+      "file": "chunk-NF64DYDB.js"
+    },
+    "chunk-RAHKNP4W": {
+      "file": "chunk-RAHKNP4W.js"
+    },
+    "chunk-QP3G3XG6": {
+      "file": "chunk-QP3G3XG6.js"
+    },
+    "chunk-LJXC5WQS": {
+      "file": "chunk-LJXC5WQS.js"
+    },
+    "chunk-WZMIGSVH": {
+      "file": "chunk-WZMIGSVH.js"
+    },
+    "chunk-YG4TB36V": {
+      "file": "chunk-YG4TB36V.js"
+    },
+    "chunk-TLWDJGXO": {
+      "file": "chunk-TLWDJGXO.js"
+    },
+    "chunk-DC5AMYBS": {
+      "file": "chunk-DC5AMYBS.js"
+    }
+  }
+}

@@ -1,12 +1,20 @@
-import '@fontsource-variable/geist-mono';
-import '@fontsource-variable/inter';
-import './styles.css';
-import { StrictMode } from 'react';
-import { createRoot } from 'react-dom/client';
-import { App } from './App';
+import { createRoot } from "react-dom/client";
+import { App } from "./app/App";
+import { getSessions } from "./sessions/sessions";
+import { bootResume } from "./app/resumeBoot";
+import { listenSessionEnd } from "./app/sessionEnd";
+import { resolveTheme } from "./app/theme";
+import { readTheme } from "./state/store";
+import { learnThisHost } from "./terminal/host";
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-);
+document.documentElement.dataset.theme = resolveTheme(readTheme());
+
+// A reload keeps the shell (and any agent the last page started) alive: stop those before any UI exists.
+void getSessions().reset();
+// This computer's name, once, before any terminal starts: OSC 7 from it counts as local in every terminal.
+void learnThisHost();
+// Quitting or a Windows logoff: save once while the terminals still run, then no automatic save (app/sessionEnd.ts)
+listenSessionEnd();
+// Restore sessions that continue after an update restart or crash.
+bootResume();
+createRoot(document.getElementById("root")!).render(<App />);

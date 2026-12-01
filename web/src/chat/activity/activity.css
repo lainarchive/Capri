@@ -1,0 +1,632 @@
+/* Activity line: one row per turn, ticker slides up, click for step details. */
+.act {
+  display: flex;
+  flex-direction: column;
+  margin: 2px 0;
+}
+.act-h {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 26px;
+  max-width: 100%;
+  align-self: flex-start;
+  padding: 0 4px 0 2px;
+  margin-left: -2px;
+  border-radius: var(--r-sm);
+  color: var(--muted);
+  font-size: 12px;
+  text-align: left;
+  min-width: 0;
+}
+.act-h:not(:disabled) {
+  cursor: pointer;
+}
+.act-h:disabled {
+  cursor: default;
+  opacity: 1;
+}
+.act-h:not(:disabled):hover .act-tick,
+.act-h:not(:disabled):hover .act-sum {
+  color: var(--body);
+}
+.act-ic {
+  width: 11px;
+  text-align: center;
+  font-size: 11px;
+  flex: none;
+}
+.act-ic.done {
+  color: var(--ok);
+}
+.act-ic.interrupted,
+.act-ic.ended {
+  color: var(--quiet);
+  font-size: 8px;
+}
+.act-ic.error {
+  color: var(--danger);
+  font-weight: 700;
+}
+/* the turn waits on the person: the sidebar row's amber dot in the spinner's place, still */
+.act-ic.waiting {
+  width: 7px;
+  height: 7px;
+  margin: 0 2px;
+  border-radius: 50%;
+  background: var(--needs);
+}
+
+/* skill chip: the one brand-gradient element in the line */
+.act-skill {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--r-sm);
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #fff;
+  background: var(--g-accent);
+  flex: none;
+  white-space: nowrap;
+  animation: pop 0.22s ease both;
+}
+
+/* the live line stays short: a capped width with one line and an ellipsis; the full text is the hover title */
+.act[data-state="live"] > .act-h {
+  max-width: min(40%, 340px);
+}
+.act-live {
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* ticker: old text leaves upward, new text arrives from below */
+.act-tick {
+  position: relative;
+  display: block;
+  height: 18px;
+  overflow: hidden;
+  flex: 0 1 auto;
+  min-width: 0;
+  color: var(--muted);
+}
+.act-tick-t {
+  display: block;
+  height: 18px;
+  line-height: 18px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.act-tick-t.out {
+  position: absolute;
+  inset: 0 auto auto 0;
+  width: 100%;
+  animation: act-out 0.22s ease forwards;
+}
+.act-tick-t.in {
+  animation: act-in 0.22s ease both;
+}
+.act-tick code,
+.act-det code {
+  font-family: var(--mono);
+  font-size: 11px;
+  background: none;
+  padding: 0;
+  color: var(--body);
+}
+@keyframes act-out {
+  from {
+    transform: translateY(0);
+    opacity: 1;
+  }
+  to {
+    transform: translateY(-100%);
+    opacity: 0;
+  }
+}
+@keyframes act-in {
+  from {
+    transform: translateY(100%);
+    opacity: 0;
+  }
+  to {
+    transform: none;
+    opacity: 1;
+  }
+}
+
+.act-sum {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted);
+}
+/* a failed turn's reason ends with what to do: it wraps instead of being cut */
+.act-sum.wrap {
+  white-space: normal;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.act-el {
+  color: var(--quiet);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+.act-chev {
+  display: inline-flex;
+  color: var(--quiet);
+  flex: none;
+  transition: transform 0.2s;
+}
+.act.open .act-chev {
+  transform: rotate(90deg);
+}
+
+/* details: one row per step */
+.act-det {
+  display: grid;
+  gap: 3px;
+  margin: 3px 0 2px 5px;
+  padding: 2px 0 2px 14px;
+  border-left: 1px solid var(--line);
+}
+.act-step {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+  min-width: 0;
+}
+.act-step .k {
+  flex: none;
+  color: var(--muted);
+}
+.act-step .v {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--body);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.act-step .v.prose {
+  font-family: inherit;
+  font-size: 12px;
+}
+.act-step .s {
+  margin-left: auto;
+  padding-left: 12px;
+  flex: none;
+  font-size: 11px;
+  color: var(--quiet);
+  font-variant-numeric: tabular-nums;
+}
+.act-step.fail .k,
+.act-step.fail .v,
+.act-step.fail .s {
+  color: var(--danger);
+}
+/* a failed step: a red edge over the details' line and an "error" chip before its time (rule 57 opens it to why) */
+.act-step.fail {
+  margin-left: -15px;
+  padding-left: 13px;
+  border-left: 2px solid var(--danger);
+}
+.act-err-chip {
+  flex: none;
+  align-self: center;
+  padding: 0 5px;
+  border-radius: 3px;
+  font-size: 10px;
+  line-height: 15px;
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 13%, transparent);
+}
+.act-err-chip + .s {
+  margin-left: 0;
+  padding-left: 6px;
+}
+.act-step.fail .act-err-chip {
+  margin-left: auto;
+}
+/* stopped by the person: not a failure; its own mark and verb, the time in words */
+.act-step.stopped .k,
+.act-step.stopped .s {
+  color: var(--muted);
+}
+/* a browser or computer step's screenshot (rule 53): a small thumbnail that opens the lightbox */
+.act-shot {
+  flex: none;
+  align-self: center;
+  display: block;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--raise);
+  cursor: zoom-in;
+}
+.act-shot img {
+  display: block;
+  width: 44px;
+  height: 28px;
+  object-fit: cover;
+  object-position: top left;
+}
+.act-shot:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.act-step .act-ic {
+  align-self: center;
+  font-size: 8px;
+  width: 8px;
+  margin-right: -4px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .act-tick-t.in,
+  .act-skill {
+    animation: none !important;
+  }
+  .act-tick-t.out {
+    display: none;
+  }
+  .act-chev,
+  .sa-chev {
+    transition: none;
+  }
+}
+
+/* fan-out card: one per delegate_task, one row per subagent. No fill, a 1px line, 6px corners. */
+.sa-card {
+  margin: 4px 0 2px;
+  /* the approval card's width (cards.css .card): a subagent's ask under its card ends at the same right edge. In a
+     narrow column (the side panel open) it may take the whole column, up to 520px, rather than cut its goals */
+  max-width: max(76%, min(100%, 520px));
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  padding: 6px 10px 7px;
+  font-size: 12px;
+}
+.sa-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 20px;
+  color: var(--muted);
+}
+.sa-ic {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+  flex: none;
+}
+.sa-ic.failed {
+  background: var(--danger);
+}
+/* every row still out waits on the person: the rows' own amber */
+.sa-ic.waiting {
+  background: var(--needs);
+}
+.sa-sum.waiting {
+  color: var(--needs-text);
+}
+.sa-sum {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* the plan's name gives way first (the summary and its time stay whole), cut with "…"; the tooltip names it */
+.sa-open {
+  flex: 0 1000 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-color: var(--line);
+}
+.sa-open:hover {
+  color: var(--ink);
+}
+.sa-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 5px;
+}
+.sa-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  min-width: 0;
+}
+.sa-mark {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 14px;
+  height: 18px;
+  color: var(--muted);
+}
+.sa-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.sa-top {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  line-height: 18px;
+  /* a quiet row button: no box, no fill; it opens the subagent's steps and answer */
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.sa-top:disabled {
+  cursor: default;
+}
+.sa-top:focus-visible {
+  outline: 1px solid var(--line-strong, var(--muted));
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.sa-det {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 2px;
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--muted);
+}
+.sa-step code {
+  font-family: var(--mono);
+  font-size: 11px;
+  background: none;
+  padding: 0;
+  color: var(--body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* a subagent's file edit: a borderless row that opens to its diff, its chevron turning as an activity step's does */
+.sa-edit {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.sa-edit:hover code {
+  color: var(--ink);
+}
+.sa-chev {
+  display: inline-flex;
+  color: var(--quiet);
+  flex: none;
+  transition: transform 0.2s;
+}
+.sa-edit.open .sa-chev {
+  transform: rotate(90deg);
+}
+.sa-ans {
+  color: var(--body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.sa-goal {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--body);
+}
+.sa-st {
+  flex: none;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.sa-st.running,
+.sa-st.thinking {
+  color: var(--ink);
+}
+.sa-st.done {
+  color: var(--ok);
+}
+.sa-st.failed {
+  color: var(--danger);
+}
+.sa-st.cancelled,
+.sa-st.stopped,
+.sa-st.queued {
+  color: var(--quiet);
+}
+/* its approval or question waits on the person: the sidebar's amber for a waiting session */
+.sa-st.waiting {
+  color: var(--needs-text);
+}
+.sa-t {
+  flex: none;
+  min-width: 34px;
+  text-align: right;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.sa-line {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 16px;
+}
+.sa-line code {
+  font-family: var(--mono);
+  font-size: 11px;
+  background: none;
+  padding: 0;
+  color: var(--body);
+}
+.sa-line.result {
+  color: var(--muted);
+}
+
+/* an opened step: a read-only session's input, then its result, or a failed step's error (mono, capped, own
+   scroll). Each block has a small header: its label, Raw (when the text has escape codes) and copy. */
+.act-io {
+  display: grid;
+  gap: 4px;
+  margin: 2px 0 6px 2px;
+  min-width: 0;
+}
+.act-tx {
+  position: relative;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.act-tx.error {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--line));
+}
+.act-tx-h {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 22px;
+  padding: 0 2px 0 8px;
+  font-size: 10.5px;
+  color: var(--quiet);
+}
+.act-tx.error .act-tx-l {
+  color: var(--danger);
+}
+.act-tx-raw {
+  margin-left: auto;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: none;
+  font: inherit;
+  line-height: 16px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.act-tx-raw:hover {
+  color: var(--body);
+}
+.act-tx-raw.on {
+  color: var(--ink);
+  border-color: var(--line-strong);
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+}
+.act-tx-copy {
+  opacity: 1;
+}
+.act-tx-raw + .act-tx-copy {
+  margin-left: 0;
+}
+.act-tx-h .act-tx-copy:first-child,
+.act-tx-l + .act-tx-copy {
+  margin-left: auto;
+}
+.act-tx-note {
+  padding: 0 8px 2px;
+  font-size: 10.5px;
+  color: var(--quiet);
+}
+.act-tx pre {
+  margin: 0;
+  max-height: 220px;
+  overflow: auto;
+  padding: 2px 8px 6px;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--body);
+}
+.act-tx.out pre {
+  color: var(--muted);
+}
+/* a 256-colour or truecolor foreground, in the form that reads on this theme (StepText `readableRgb`) */
+.act-tx pre .ansi-rgb {
+  color: var(--rgb-d);
+}
+[data-theme="light"] .act-tx pre .ansi-rgb {
+  color: var(--rgb-l);
+}
+.act-tx.error pre {
+  max-height: 320px;
+}
+.act-tx-more {
+  display: block;
+  margin: -2px 0 4px 8px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 11px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.act-tx-more:hover {
+  color: var(--body);
+  text-decoration: underline;
+}
+
+/* a subagent row's "Open as chat": quiet text, it opens the child's own chat under the card */
+.sa-chat {
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 11px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.sa-chat:hover {
+  color: var(--body);
+  text-decoration: underline;
+}
+.sa-chatw {
+  margin-top: 8px;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
