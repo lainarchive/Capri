@@ -1,0 +1,53 @@
+.context-meter {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.context-meter-ring {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  transform: rotate(-90deg);
+}
+
+.context-meter-track,
+.context-meter-value {
+  fill: none;
+  stroke-width: 2.5;
+}
+
+.context-meter-track {
+  stroke: var(--line);
+}
+
+.context-meter-value {
+  stroke: var(--accent);
+  stroke-linecap: round;
+}
+
+.context-meter-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.context-meter.compact {
+  gap: 5px;
+  padding: 0 4px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.context-meter.compact .context-meter-ring {
+  width: 19px;
+  height: 19px;
+}
+
+.context-meter.compact .context-meter-text {
+  display: block;
+  font-size: 10px;
+}

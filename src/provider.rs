@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -130,8 +130,26 @@ pub struct ToolCall {
 pub struct ProviderStep {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
+    pub tool_call_extras: BTreeMap<String, Value>,
     pub anthropic_content: Option<Vec<Value>>,
     pub usage: Option<Usage>,
+}
+
+impl ToolCall {
+    pub fn to_openai_value(&self, extra_content: Option<&Value>) -> Value {
+        let mut value = serde_json::json!({
+            "id": self.id,
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "arguments": self.arguments.to_string(),
+            },
+        });
+        if let Some(extra_content) = extra_content {
+            value["extra_content"] = extra_content.clone();
+        }
+        value
+    }
 }
 
 pub struct AgentStepOptions {
@@ -201,6 +219,15 @@ pub fn view(provider: &Provider) -> ProviderView {
 }
 
 pub async fn fetch_models(client: &reqwest::Client, provider: &Provider) -> Result<Vec<String>> {
+    fetch_models_with_context(client, provider)
+        .await
+        .map(|(models, _)| models)
+}
+
+pub async fn fetch_models_with_context(
+    client: &reqwest::Client,
+    provider: &Provider,
+) -> Result<(Vec<String>, std::collections::BTreeMap<String, u64>)> {
     let base = provider
         .base_url
         .as_deref()
@@ -208,7 +235,7 @@ pub async fn fetch_models(client: &reqwest::Client, provider: &Provider) -> Resu
     let path = match provider.kind {
         ProviderKind::Openai => "models",
         ProviderKind::Anthropic => "v1/models",
-        ProviderKind::Cli => return Ok(vec!["default".into()]),
+        ProviderKind::Cli => return Ok((vec!["default".into()], BTreeMap::new())),
     };
     let url = endpoint(base, path)?;
     let mut request = client.get(url);
@@ -242,14 +269,30 @@ pub async fn fetch_models(client: &reqwest::Client, provider: &Provider) -> Resu
     }
 
     let value: Value = serde_json::from_str(&body)?;
-    let models = value
+    let data = value
         .get("data")
         .and_then(Value::as_array)
-        .ok_or_else(|| Error::Upstream("Provider returned an invalid models response.".into()))?
-        .iter()
-        .filter_map(|model| model.get("id").and_then(Value::as_str).map(str::to_owned))
-        .collect();
-    Ok(models)
+        .ok_or_else(|| Error::Upstream("Provider returned an invalid models response.".into()))?;
+    let mut models = Vec::new();
+    let mut context_lengths = std::collections::BTreeMap::new();
+    for model in data {
+        let Some(id) = model.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        models.push(id.to_owned());
+        if let Some(length) = model
+            .get("context_length")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                model
+                    .pointer("/top_provider/context_length")
+                    .and_then(Value::as_u64)
+            })
+        {
+            context_lengths.insert(id.to_owned(), length);
+        }
+    }
+    Ok((models, context_lengths))
 }
 
 pub async fn stream_chat(
@@ -405,10 +448,16 @@ pub async fn stream_agent_step(
     let mut assembler = ToolCallAssembler::default();
     let mut anthropic_assembler = AnthropicContentAssembler::default();
     let mut usage = UsageAccumulator::default();
+    let mut response_shapes = BTreeSet::new();
     let mut output = String::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| request_error(&error, &host))?;
         for data in parser.push(&chunk) {
+            if provider.kind == ProviderKind::Openai
+                && let Some(shape) = openai_response_shape(&data)
+            {
+                response_shapes.insert(shape);
+            }
             if provider.kind == ProviderKind::Anthropic {
                 anthropic_assembler.push(&data)?;
             } else {
@@ -425,6 +474,11 @@ pub async fn stream_agent_step(
         }
     }
     for data in parser.finish() {
+        if provider.kind == ProviderKind::Openai
+            && let Some(shape) = openai_response_shape(&data)
+        {
+            response_shapes.insert(shape);
+        }
         if provider.kind == ProviderKind::Anthropic {
             anthropic_assembler.push(&data)?;
         } else {
@@ -444,18 +498,47 @@ pub async fn stream_agent_step(
     if !remaining.is_empty() {
         on_delta(remaining);
     }
+    let tool_call_extras = if provider.kind == ProviderKind::Anthropic {
+        BTreeMap::new()
+    } else {
+        assembler.extra_contents()
+    };
     let (tool_calls, anthropic_content) = if provider.kind == ProviderKind::Anthropic {
         let (content, calls) = anthropic_assembler.finish()?;
         (calls, Some(content))
     } else {
         (assembler.finish()?, None)
     };
+    ensure_nonempty_response(&output, &tool_calls, &response_shapes)?;
     Ok(ProviderStep {
         text: output,
         tool_calls,
+        tool_call_extras,
         anthropic_content,
         usage: usage.finish(),
     })
+}
+
+fn ensure_nonempty_response(
+    output: &str,
+    tool_calls: &[ToolCall],
+    response_shapes: &BTreeSet<String>,
+) -> Result<()> {
+    if output.trim().is_empty() && tool_calls.is_empty() {
+        let shape = response_shapes
+            .iter()
+            .take(4)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("; ");
+        let message = if shape.is_empty() {
+            "Provider returned an empty response.".into()
+        } else {
+            format!("Provider returned an empty response (provider fields: {shape}).")
+        };
+        return Err(Error::Upstream(message));
+    }
+    Ok(())
 }
 
 fn effort_name(effort: Effort) -> &'static str {
@@ -886,19 +969,97 @@ fn parse_delta(kind: ProviderKind, data: &str, api_key: Option<&str>) -> Result<
         return Err(Error::Upstream(redact_message(message, api_key)));
     }
     let text = match kind {
-        ProviderKind::Openai => value
-            .pointer("/choices/0/delta/content")
-            .and_then(Value::as_str),
+        ProviderKind::Openai => openai_text(&value),
         ProviderKind::Anthropic => {
             if value.get("type").and_then(Value::as_str) != Some("content_block_delta") {
                 None
             } else {
-                value.pointer("/delta/text").and_then(Value::as_str)
+                value
+                    .pointer("/delta/text")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
             }
         }
         ProviderKind::Cli => None,
     };
-    Ok(text.map(str::to_owned))
+    Ok(text)
+}
+
+fn openai_text(value: &Value) -> Option<String> {
+    let choice = value.pointer("/choices/0")?;
+    let delta = choice
+        .pointer("/delta/content")
+        .and_then(openai_content)
+        .filter(|text| !text.is_empty());
+    delta.or_else(|| choice.pointer("/message/content").and_then(openai_content))
+}
+
+fn openai_content(value: &Value) -> Option<String> {
+    value.as_str().map(str::to_owned).or_else(|| {
+        value.as_array().map(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| {
+                    (part.get("type").and_then(Value::as_str) == Some("text"))
+                        .then(|| part.get("text").and_then(Value::as_str))
+                        .flatten()
+                })
+                .collect()
+        })
+    })
+}
+
+fn openai_response_shape(data: &str) -> Option<String> {
+    let value = serde_json::from_str::<Value>(data).ok()?;
+    let choice = value.pointer("/choices/0")?;
+    let mut fields = Vec::new();
+    for field in ["delta", "message"] {
+        if let Some(object) = choice.get(field).and_then(Value::as_object) {
+            fields.extend(
+                object
+                    .iter()
+                    .map(|(name, value)| format!("{field}.{name}:{}", json_type(value))),
+            );
+        }
+    }
+    if let Some(calls) = choice
+        .pointer("/delta/tool_calls")
+        .and_then(Value::as_array)
+    {
+        fields.push(format!("delta.tool_calls.len={}", calls.len()));
+        if let Some(call) = calls.first().and_then(Value::as_object) {
+            fields.extend(
+                call.iter().map(|(name, value)| {
+                    format!("delta.tool_calls[0].{name}:{}", json_type(value))
+                }),
+            );
+            if let Some(function) = call.get("function").and_then(Value::as_object) {
+                fields.extend(function.iter().map(|(name, value)| {
+                    format!("delta.tool_calls[0].function.{name}:{}", json_type(value))
+                }));
+            }
+        }
+    }
+    if fields.is_empty() {
+        fields.extend(
+            choice
+                .as_object()?
+                .keys()
+                .map(|name| format!("choice.{name}")),
+        );
+    }
+    Some(fields.join(", "))
+}
+
+fn json_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
 
 #[derive(Default)]
@@ -911,6 +1072,7 @@ struct PartialToolCall {
     id: String,
     name: String,
     arguments: String,
+    extra_content: Option<Value>,
     anthropic: bool,
     closed: bool,
 }
@@ -925,15 +1087,47 @@ impl ToolCallAssembler {
         })?;
         match kind {
             ProviderKind::Openai => {
-                if let Some(calls) = value
-                    .pointer("/choices/0/delta/tool_calls")
+                let Some(choice) = value.pointer("/choices/0") else {
+                    return Ok(());
+                };
+                if let Some(calls) = choice
+                    .pointer("/message/tool_calls")
                     .and_then(Value::as_array)
                 {
-                    for call in calls {
-                        let Some(index) = call.get("index").and_then(Value::as_u64) else {
-                            continue;
-                        };
-                        let partial = self.calls.entry(index as usize).or_default();
+                    for (index, call) in calls.iter().enumerate() {
+                        let partial = self.calls.entry(index).or_default();
+                        partial.id = call
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        if let Some(function) = call.get("function") {
+                            partial.name = function
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            partial.arguments = function
+                                .get("arguments")
+                                .and_then(openai_arguments)
+                                .unwrap_or_default();
+                        }
+                        partial.extra_content = call.get("extra_content").cloned();
+                    }
+                } else if let Some(function) = choice.pointer("/message/function_call") {
+                    self.set_openai_function_call(0, function);
+                }
+                if let Some(calls) = choice
+                    .pointer("/delta/tool_calls")
+                    .and_then(Value::as_array)
+                {
+                    for (fallback_index, call) in calls.iter().enumerate() {
+                        let index = call
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .and_then(|index| usize::try_from(index).ok())
+                            .unwrap_or(fallback_index);
+                        let partial = self.calls.entry(index).or_default();
                         if let Some(id) = call.get("id").and_then(Value::as_str) {
                             partial.id.push_str(id);
                         }
@@ -947,6 +1141,17 @@ impl ToolCallAssembler {
                                 partial.arguments.push_str(arguments);
                             }
                         }
+                        if let Some(extra_content) = call.get("extra_content") {
+                            partial.extra_content = Some(extra_content.clone());
+                        }
+                    }
+                } else if let Some(function) = choice.pointer("/delta/function_call") {
+                    let partial = self.calls.entry(0).or_default();
+                    if let Some(name) = function.get("name").and_then(Value::as_str) {
+                        partial.name.push_str(name);
+                    }
+                    if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
+                        partial.arguments.push_str(arguments);
                     }
                 }
             }
@@ -1007,6 +1212,37 @@ impl ToolCallAssembler {
         Ok(())
     }
 
+    fn set_openai_function_call(&mut self, index: usize, function: &Value) {
+        let partial = self.calls.entry(index).or_default();
+        partial.name = function
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        partial.arguments = function
+            .get("arguments")
+            .and_then(openai_arguments)
+            .unwrap_or_default();
+    }
+
+    fn extra_contents(&self) -> BTreeMap<String, Value> {
+        self.calls
+            .iter()
+            .filter_map(|(index, call)| {
+                call.extra_content.as_ref().map(|extra_content| {
+                    (
+                        if call.id.is_empty() {
+                            format!("tool-{index}")
+                        } else {
+                            call.id.clone()
+                        },
+                        extra_content.clone(),
+                    )
+                })
+            })
+            .collect()
+    }
+
     fn finish(self) -> Result<Vec<ToolCall>> {
         self.calls
             .into_iter()
@@ -1042,6 +1278,14 @@ impl ToolCallAssembler {
     }
 }
 
+fn openai_arguments(value: &Value) -> Option<String> {
+    match value {
+        Value::String(arguments) => Some(arguments.clone()),
+        Value::Null => None,
+        arguments => Some(arguments.to_string()),
+    }
+}
+
 pub(crate) fn redact_message(message: &str, api_key: Option<&str>) -> String {
     let mut redactor = SecretRedactor::new(api_key);
     let mut redacted = redactor.push(message);
@@ -1049,7 +1293,7 @@ pub(crate) fn redact_message(message: &str, api_key: Option<&str>) -> String {
     redacted
 }
 
-fn upstream_error(status: u16, body: &str, api_key: Option<&str>) -> Error {
+pub(crate) fn upstream_error(status: u16, body: &str, api_key: Option<&str>) -> Error {
     Error::Upstream(upstream_error_message(status, body, api_key))
 }
 
@@ -1075,7 +1319,7 @@ fn provider_host(base_url: &str) -> String {
         .unwrap_or_else(|| "provider".into())
 }
 
-fn request_error(error: &reqwest::Error, host: &str) -> Error {
+pub(crate) fn request_error(error: &reqwest::Error, host: &str) -> Error {
     let message = if error.is_connect() {
         format!("Could not connect to {host}.")
     } else if error.is_timeout() {
@@ -1526,6 +1770,26 @@ mod tests {
     }
 
     #[test]
+    fn parses_openai_message_frames_and_text_parts() {
+        assert_eq!(
+            parse_openai_sse_chunks(&[
+                br#"data: {"choices":[{"message":{"content":"Ready"}}]}"#,
+                b"\n\n",
+            ])
+            .expect("message frame"),
+            "Ready"
+        );
+        assert_eq!(
+            parse_openai_sse_chunks(&[
+                br#"data: {"choices":[{"delta":{"content":[{"type":"text","text":"Ready"}]}}]}"#,
+                b"\n\n",
+            ])
+            .expect("text content parts"),
+            "Ready"
+        );
+    }
+
+    #[test]
     fn parses_anthropic_sse_split_mid_line() {
         let chunks: &[&[u8]] = &[
             b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"Hi\"",
@@ -1572,6 +1836,97 @@ mod tests {
                 id: "call-1".into(),
                 name: "list_dir".into(),
                 arguments: serde_json::json!({"path":"."}),
+            }]
+        );
+    }
+
+    #[test]
+    fn assembles_openai_tool_call_fragments_without_an_index() {
+        let mut assembler = ToolCallAssembler::default();
+        assembler
+            .push(
+                ProviderKind::Openai,
+                r#"{"choices":[{"delta":{"tool_calls":[{"id":"call-1","function":{"name":"load_skill","arguments":"{\"name\":\"plugin-development\"}"}}]}}]}"#,
+            )
+            .expect("tool call without index");
+        assert_eq!(
+            assembler.finish().expect("assembled call"),
+            [ToolCall {
+                id: "call-1".into(),
+                name: "load_skill".into(),
+                arguments: serde_json::json!({"name":"plugin-development"}),
+            }]
+        );
+    }
+
+    #[test]
+    fn preserves_gemini_thought_signature_on_openai_tool_call() {
+        let mut assembler = ToolCallAssembler::default();
+        assembler
+            .push(
+                ProviderKind::Openai,
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","extra_content":{"google":{"thought_signature":"opaque-signature"}},"function":{"name":"load_skill","arguments":"{\"name\":\"plugin-development\"}"}}]}}]}"#,
+            )
+            .expect("tool call with Gemini metadata");
+        let extras = assembler.extra_contents();
+        let calls = assembler.finish().expect("assembled call");
+        assert_eq!(
+            extras.get("call-1"),
+            Some(&serde_json::json!({"google":{"thought_signature":"opaque-signature"}}))
+        );
+        assert_eq!(
+            calls[0].to_openai_value(extras.get(&calls[0].id)),
+            serde_json::json!({
+                "id":"call-1",
+                "type":"function",
+                "function":{
+                    "name":"load_skill",
+                    "arguments":"{\"name\":\"plugin-development\"}",
+                },
+                "extra_content":{
+                    "google":{"thought_signature":"opaque-signature"},
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn assembles_openai_complete_tool_calls_and_legacy_function_calls() {
+        let mut assembler = ToolCallAssembler::default();
+        assembler
+            .push(
+                ProviderKind::Openai,
+                r#"{"choices":[{"message":{"tool_calls":[{"id":"call-1","function":{"name":"load_skill","arguments":{"name":"plugin-development"}}}]}}]}"#,
+            )
+            .expect("complete call");
+        assert_eq!(
+            assembler.finish().expect("assembled call"),
+            [ToolCall {
+                id: "call-1".into(),
+                name: "load_skill".into(),
+                arguments: serde_json::json!({"name":"plugin-development"}),
+            }]
+        );
+
+        let mut assembler = ToolCallAssembler::default();
+        assembler
+            .push(
+                ProviderKind::Openai,
+                r#"{"choices":[{"delta":{"function_call":{"name":"load_","arguments":"{\"name\":"}}}]}"#,
+            )
+            .expect("first legacy fragment");
+        assembler
+            .push(
+                ProviderKind::Openai,
+                r#"{"choices":[{"delta":{"function_call":{"name":"skill","arguments":"\"plugin-development\"}"}}}]}"#,
+            )
+            .expect("second legacy fragment");
+        assert_eq!(
+            assembler.finish().expect("assembled legacy call"),
+            [ToolCall {
+                id: "tool-0".into(),
+                name: "load_skill".into(),
+                arguments: serde_json::json!({"name":"plugin-development"}),
             }]
         );
     }
@@ -1632,6 +1987,45 @@ mod tests {
         );
         assert_eq!(output, "text [redacted] answer");
         assert!(!output.contains("sk-private"));
+    }
+
+    #[test]
+    fn empty_provider_output_is_not_a_successful_response() {
+        assert!(matches!(
+            ensure_nonempty_response("", &[], &BTreeSet::new()),
+            Err(Error::Upstream(message)) if message == "Provider returned an empty response."
+        ));
+        assert!(
+            ensure_nonempty_response(
+                "",
+                &[ToolCall {
+                    id: "tool-0".into(),
+                    name: "load_skill".into(),
+                    arguments: serde_json::json!({"name":"plugin-development"}),
+                }],
+                &BTreeSet::new()
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn empty_response_diagnostics_contain_only_provider_field_shapes() {
+        let shape = openai_response_shape(
+            r#"{"choices":[{"delta":{"reasoning_content":"private text","content":null}}]}"#,
+        )
+        .expect("response shape");
+        assert!(shape.contains("delta.content:null"));
+        assert!(shape.contains("delta.reasoning_content:string"));
+        assert!(!shape.contains("private text"));
+
+        let tool_shape = openai_response_shape(
+            r#"{"choices":[{"delta":{"tool_calls":[{"id":"call-1","function":{"name":"load_skill","arguments":"private args"}}]}}]}"#,
+        )
+        .expect("tool call shape");
+        assert!(tool_shape.contains("delta.tool_calls.len=1"));
+        assert!(tool_shape.contains("delta.tool_calls[0].function.arguments:string"));
+        assert!(!tool_shape.contains("private args"));
     }
 
     #[cfg(unix)]

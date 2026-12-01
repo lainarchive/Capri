@@ -30,7 +30,7 @@ use crate::{
     provider::{self, ChatMessage, ProviderKind, ProviderView},
     store::{
         Agent, ChatMessage as StoredMessage, Effort, Image, McpServer, McpTransport, Mode,
-        Provider, RouteEntry, Store, Thread, ToolRun, Usage, now_ms,
+        Provider, RouteEntry, Store, Thread, ToolRun, Usage, VoiceSettings, now_ms,
     },
 };
 
@@ -65,6 +65,20 @@ impl AppState {
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         })
     }
+}
+
+pub(crate) async fn bridge_voice_info(state: &AppState) -> Value {
+    crate::voice::info(&state.store).await
+}
+
+pub(crate) async fn bridge_voice_transcribe(
+    state: &AppState,
+    data_base64: &str,
+    mime: &str,
+) -> std::result::Result<Value, String> {
+    crate::voice::transcribe(&state.client, &state.store, data_base64, mime)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -119,6 +133,12 @@ pub(crate) fn router_with_state(state: AppState, allowed_hosts: Vec<String>) -> 
         .route("/bridge", get(crate::bridge::upgrade))
         .route("/api/health", get(health))
         .route("/api/providers", get(list_providers).post(create_provider))
+        .route(
+            "/api/settings/voice",
+            get(get_voice_settings)
+                .put(update_voice_settings)
+                .patch(update_voice_settings),
+        )
         .route("/api/providers/test", post(test_provider))
         .route("/api/mcp", get(list_mcp_servers).post(create_mcp_server))
         .route(
@@ -220,6 +240,48 @@ async fn list_providers(State(state): State<AppState>) -> Json<Vec<ProviderView>
             .map(|(provider, available)| ProviderView::from_provider(provider, *available)),
     );
     Json(views)
+}
+
+async fn get_voice_settings(State(state): State<AppState>) -> Json<VoiceSettings> {
+    Json(state.store.state.lock().await.voice.clone())
+}
+
+#[derive(Deserialize)]
+struct UpdateVoiceSettings {
+    provider_id: Option<String>,
+    model: String,
+}
+
+async fn update_voice_settings(
+    State(state): State<AppState>,
+    Json(input): Json<UpdateVoiceSettings>,
+) -> std::result::Result<Json<VoiceSettings>, ApiError> {
+    let model = input.model.trim();
+    if model.is_empty() {
+        return Err(Error::Invalid("A transcription model is required.".into()).into());
+    }
+    let provider_id = input.provider_id.filter(|id| !id.trim().is_empty());
+    let mut stored = state.store.state.lock().await;
+    if let Some(id) = provider_id.as_deref() {
+        let provider = stored
+            .providers
+            .iter()
+            .find(|provider| provider.id == id && provider.enabled)
+            .ok_or_else(|| Error::NotFound("Enabled provider not found.".into()))?;
+        if provider.kind != ProviderKind::Openai || provider.base_url.is_none() {
+            return Err(Error::Invalid(
+                "Voice transcription requires an enabled OpenAI-compatible provider.".into(),
+            )
+            .into());
+        }
+    }
+    let settings = VoiceSettings {
+        provider_id,
+        model: model.to_owned(),
+    };
+    stored.voice = settings.clone();
+    state.store.save(&stored).await?;
+    Ok(Json(settings))
 }
 
 #[derive(Deserialize)]
@@ -418,18 +480,22 @@ async fn refresh_models(
         .iter()
         .position(|provider| provider.id == id)
         .ok_or_else(|| Error::NotFound("Provider not found.".into()))?;
-    let mut candidate = stored.providers[index].clone();
+    let candidate = stored.providers[index].clone();
     drop(stored);
 
-    candidate.models = provider::fetch_models(&state.client, &candidate).await?;
+    let (models, context_lengths) =
+        provider::fetch_models_with_context(&state.client, &candidate).await?;
     stored = state.store.state.lock().await;
-    let current = stored
-        .providers
-        .iter_mut()
-        .find(|provider| provider.id == id)
-        .ok_or_else(|| Error::NotFound("Provider not found.".into()))?;
-    current.models = candidate.models;
-    let view = provider::view(current);
+    let view = {
+        let current = stored
+            .providers
+            .iter_mut()
+            .find(|provider| provider.id == id)
+            .ok_or_else(|| Error::NotFound("Provider not found.".into()))?;
+        current.models = models;
+        provider::view(current)
+    };
+    stored.model_context_lengths.insert(id, context_lengths);
     state.store.save(&stored).await?;
     Ok(Json(view))
 }
@@ -864,11 +930,19 @@ async fn start_message(
     id: String,
     input: PostMessage,
 ) -> std::result::Result<UnboundedReceiver<String>, ApiError> {
+    start_message_cancellable(state, id, input, CancellationToken::new()).await
+}
+
+async fn start_message_cancellable(
+    state: AppState,
+    id: String,
+    input: PostMessage,
+    cancellation: CancellationToken,
+) -> std::result::Result<UnboundedReceiver<String>, ApiError> {
     if input.content.trim().is_empty() && input.images.is_empty() && input.attachments.is_empty() {
         return Err(Error::Invalid("Message content is required.".into()).into());
     }
     validate_images(&input.images)?;
-    let cancellation = CancellationToken::new();
     let running_guard = {
         let mut running = lock_running(&state.running);
         if running.contains_key(&id) {
@@ -1386,6 +1460,32 @@ async fn rewind_thread(
     if lock_running(&state.running).contains_key(&id) {
         return Err(Error::Busy("Stop the chat before rewinding.".into()).into());
     }
+    let snapshot = state
+        .store
+        .state
+        .lock()
+        .await
+        .threads
+        .iter()
+        .find(|thread| thread.id == id)
+        .cloned()
+        .ok_or_else(|| Error::NotFound("Thread not found.".into()))?;
+    let index = snapshot
+        .messages
+        .iter()
+        .rposition(|message| message.role == "user")
+        .ok_or_else(|| Error::Invalid("There is no user turn to rewind.".into()))?;
+    let turn_id = snapshot.messages[index].id.clone();
+    if let Some(project_dir) = snapshot.project_dir.as_deref() {
+        crate::checkpoint::undo_turn(
+            state.store.data_dir(),
+            &snapshot.id,
+            &turn_id,
+            project_dir,
+            false,
+        )
+        .await?;
+    }
     let mut stored = state.store.state.lock().await;
     let thread = stored
         .threads
@@ -1472,6 +1572,8 @@ enum BuiltinTool {
     AskUser,
     LoadSkill,
     PluginManager,
+    Delegate,
+    UpdateTodos,
 }
 
 #[derive(Clone)]
@@ -1485,6 +1587,15 @@ enum ToolTarget {
         server_id: String,
         tool_name: String,
     },
+}
+
+fn tool_mutates_workspace(target: &ToolTarget) -> bool {
+    matches!(
+        target,
+        ToolTarget::Builtin(BuiltinTool::WriteFile | BuiltinTool::RunCommand)
+            | ToolTarget::Plugin { .. }
+            | ToolTarget::Mcp { .. }
+    )
 }
 
 struct AgentToolset {
@@ -1635,6 +1746,31 @@ async fn agent_toolset(
         ToolTarget::Builtin(BuiltinTool::LoadSkill),
     );
     toolset.definitions.push(load_skill);
+    let update_todos = provider::ProviderTool {
+        name: "update_todos".into(),
+        description: "Update the current thread's todo list.".into(),
+        input_schema: json!({
+            "type":"object",
+            "properties":{
+                "items":{"type":"array","items":{
+                    "type":"object",
+                    "properties":{
+                        "text":{"type":"string"},
+                        "status":{"type":"string","enum":["pending","in_progress","done"]}
+                    },
+                    "required":["text","status"],
+                    "additionalProperties":false
+                }}
+            },
+            "required":["items"],
+            "additionalProperties":false
+        }),
+    };
+    toolset.targets.insert(
+        update_todos.name.clone(),
+        ToolTarget::Builtin(BuiltinTool::UpdateTodos),
+    );
+    toolset.definitions.push(update_todos);
     if mode == Mode::Creator {
         let plugin_manager = provider::ProviderTool {
             name: "plugin_manager".into(),
@@ -1655,6 +1791,30 @@ async fn agent_toolset(
             ToolTarget::Builtin(BuiltinTool::PluginManager),
         );
         toolset.definitions.push(plugin_manager);
+    }
+    if matches!(mode, Mode::Build | Mode::Creator) {
+        let delegate = provider::ProviderTool {
+            name: "delegate".into(),
+            description: "Delegate up to four read-only research tasks to child threads.".into(),
+            input_schema: json!({
+                "type":"object",
+                "properties":{
+                    "tasks":{"type":"array","maxItems":4,"items":{
+                        "type":"object",
+                        "properties":{"title":{"type":"string"},"prompt":{"type":"string"}},
+                        "required":["title","prompt"],
+                        "additionalProperties":false
+                    }}
+                },
+                "required":["tasks"],
+                "additionalProperties":false
+            }),
+        };
+        toolset.targets.insert(
+            delegate.name.clone(),
+            ToolTarget::Builtin(BuiltinTool::Delegate),
+        );
+        toolset.definitions.push(delegate);
     }
     let mut skill_notes = Vec::new();
     for skill in crate::plugin::skill_sources(&state.store, &mut skill_notes).await {
@@ -1991,6 +2151,227 @@ async fn plugin_manager_approval_summary(
     }))
 }
 
+async fn update_thread_todos(
+    state: &AppState,
+    thread: &Thread,
+    arguments: &Value,
+    sender: &UnboundedSender<String>,
+) -> std::result::Result<String, String> {
+    let items: Vec<crate::store::TodoItem> = serde_json::from_value(
+        arguments
+            .get("items")
+            .cloned()
+            .ok_or_else(|| "Todo items are required.".to_owned())?,
+    )
+    .map_err(|_| "Todo items must have text and a valid status.".to_owned())?;
+    if items.len() > 100
+        || items
+            .iter()
+            .any(|item| item.text.trim().is_empty() || item.text.len() > 500)
+    {
+        return Err("Todo items must have text and no more than 100 items are allowed.".into());
+    }
+    let mut stored = state.store.state.lock().await;
+    let current = stored
+        .threads
+        .iter_mut()
+        .find(|current| current.id == thread.id)
+        .ok_or_else(|| "Thread not found.".to_owned())?;
+    current.todos = items.clone();
+    current.updated_at = now_ms();
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| error.to_string())?;
+    let event_items: Vec<_> = items
+        .iter()
+        .map(|item| {
+            json!({
+                "text":item.text,
+                "status":match item.status {
+                    crate::store::TodoStatus::Pending => "pending",
+                    crate::store::TodoStatus::InProgress => "in_progress",
+                    crate::store::TodoStatus::Done => "completed"
+                }
+            })
+        })
+        .collect();
+    emit(sender, json!({"type":"plan","items":event_items}));
+    Ok(format!("Updated {} todo items.", items.len()))
+}
+
+async fn run_delegate(
+    state: &AppState,
+    parent: &Thread,
+    arguments: &Value,
+    sender: &UnboundedSender<String>,
+    cancellation: &CancellationToken,
+) -> std::result::Result<String, String> {
+    let tasks = arguments
+        .get("tasks")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Delegation tasks are required.".to_owned())?;
+    if tasks.len() > 4 {
+        return Err("Delegation accepts at most four tasks.".into());
+    }
+    let jobs: Vec<(String, String)> = tasks
+        .iter()
+        .map(|task| {
+            let title = task
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|title| !title.is_empty() && title.len() <= 100)
+                .ok_or_else(|| {
+                    "Each delegation task needs a title of at most 100 characters.".to_owned()
+                })?;
+            let prompt = task
+                .get("prompt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|prompt| !prompt.is_empty() && prompt.len() <= 20_000)
+                .ok_or_else(|| {
+                    "Each delegation task needs a prompt of at most 20,000 characters.".to_owned()
+                })?;
+            Ok((title.to_owned(), prompt.to_owned()))
+        })
+        .collect::<std::result::Result<_, String>>()?;
+    let children = {
+        let mut stored = state.store.state.lock().await;
+        if !stored.threads.iter().any(|thread| thread.id == parent.id) {
+            return Err("Parent thread not found.".into());
+        }
+        let mut children = Vec::with_capacity(jobs.len());
+        for (title, prompt) in &jobs {
+            let mut child = Thread::new(
+                format!("Research: {title}"),
+                parent.project_dir.clone(),
+                parent.route.clone(),
+            );
+            child.mode = Mode::Plan;
+            child.agent_id = parent.agent_id.clone();
+            child.parent_thread_id = Some(parent.id.clone());
+            children.push((child.id.clone(), title.clone(), prompt.clone()));
+            stored.threads.push(child);
+        }
+        state
+            .store
+            .save(&stored)
+            .await
+            .map_err(|error| error.to_string())?;
+        children
+    };
+    for (id, title, _) in &children {
+        emit(
+            sender,
+            json!({
+                "type":"thread_added",
+                "thread":id,
+                "title":format!("Research: {title}"),
+                "parent_thread_id":parent.id
+            }),
+        );
+    }
+    let mut joined = tokio::task::JoinSet::new();
+    let mut next = 0usize;
+    let mut replies: Vec<Option<Value>> = vec![None; children.len()];
+    let mut interrupted = false;
+    while next < children.len() || !joined.is_empty() {
+        while !interrupted && next < children.len() && joined.len() < 3 {
+            let (id, title, prompt) = children[next].clone();
+            let child_index = next;
+            next += 1;
+            let child_state = state.clone();
+            let child_cancel = cancellation.child_token();
+            joined.spawn(async move {
+                let reply = run_child_task(child_state, id.clone(), prompt, child_cancel).await;
+                (child_index, id, title, reply)
+            });
+        }
+        if joined.is_empty() {
+            break;
+        }
+        tokio::select! {
+            _ = cancellation.cancelled(), if !interrupted => {
+                interrupted = true;
+            }
+            result = joined.join_next() => {
+                match result {
+                    Some(Ok((index, id, title, reply))) => {
+                        replies[index] = Some(json!({
+                            "thread":id,
+                            "title":title,
+                            "reply":reply
+                        }));
+                    }
+                    Some(Err(error)) => {
+                        let slot = replies.iter_mut().find(|reply| reply.is_none());
+                        if let Some(slot) = slot {
+                            *slot = Some(json!({"reply":format!("Child task failed: {error}")}));
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    if interrupted {
+        return Err("Delegation interrupted.".into());
+    }
+    let results: Vec<_> = replies.into_iter().flatten().collect();
+    serde_json::to_string(&results).map_err(|error| error.to_string())
+}
+
+fn run_child_task(
+    state: AppState,
+    thread_id: String,
+    prompt: String,
+    cancellation: CancellationToken,
+) -> futures_util::future::BoxFuture<'static, String> {
+    Box::pin(async move {
+        let mut receiver = match start_message_cancellable(
+            state,
+            thread_id,
+            PostMessage {
+                content: prompt,
+                route: None,
+                replace_from: None,
+                attachments: Vec::new(),
+                images: Vec::new(),
+            },
+            cancellation,
+        )
+        .await
+        {
+            Ok(receiver) => receiver,
+            Err(error) => return error.0.to_string(),
+        };
+        let mut reply = String::new();
+        while let Some(frame) = receiver.recv().await {
+            let data = frame.trim().strip_prefix("data: ").unwrap_or(frame.trim());
+            let Ok(event) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            if matches!(
+                event.get("type").and_then(Value::as_str),
+                Some("done" | "message")
+            ) {
+                if let Some(content) = event.pointer("/message/content").and_then(Value::as_str) {
+                    reply = content.to_owned();
+                }
+            } else if event.get("type").and_then(Value::as_str) == Some("error") {
+                reply = event
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Child task failed.")
+                    .to_owned();
+            }
+        }
+        reply
+    })
+}
+
 async fn run_plugin_manager(
     state: &AppState,
     thread: &Thread,
@@ -2280,9 +2661,9 @@ async fn run_builtin(tool: BuiltinTool, args: &Value, project_dir: &str) -> mcp:
             BuiltinTool::LoadSkill => Err(Error::Invalid(
                 "The load_skill tool requires an active chat turn.".into(),
             )),
-            BuiltinTool::PluginManager => Err(Error::Invalid(
-                "The plugin_manager tool requires an active chat turn.".into(),
-            )),
+            BuiltinTool::PluginManager | BuiltinTool::Delegate | BuiltinTool::UpdateTodos => Err(
+                Error::Invalid("This tool requires an active chat turn.".into()),
+            ),
         }
     }
     .await;
@@ -2382,7 +2763,9 @@ async fn execute_agent_tool(
             BuiltinTool::ReadFile
             | BuiltinTool::ListDir
             | BuiltinTool::AskUser
-            | BuiltinTool::LoadSkill,
+            | BuiltinTool::LoadSkill
+            | BuiltinTool::Delegate
+            | BuiltinTool::UpdateTodos,
         )) => false,
         Some(ToolTarget::Builtin(BuiltinTool::PluginManager)) => matches!(
             call.arguments.get("action").and_then(Value::as_str),
@@ -2448,8 +2831,55 @@ async fn execute_agent_tool(
         sender,
         json!({"type":"tool","id":call.id,"name":call.name,"args":safe_args}),
     );
+    let checkpoint = if target.is_some_and(tool_mutates_workspace)
+        && let Some(project_dir) = thread.project_dir.as_deref()
+        && let Some(turn_id) = thread
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "user")
+            .map(|message| message.id.as_str())
+    {
+        match crate::checkpoint::begin(&state.store, &thread.id, turn_id, Some(project_dir)).await {
+            Ok(checkpoint) => checkpoint,
+            Err(error) => {
+                let output = error.to_string();
+                emit(
+                    sender,
+                    json!({"type":"tool_result","id":call.id,"ok":false,"output":output}),
+                );
+                execution.tools.push(ToolRun {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    args: safe_args,
+                    ok: false,
+                    output: output.clone(),
+                });
+                return (false, output, false);
+            }
+        }
+    } else {
+        None
+    };
+    if matches!(target, Some(ToolTarget::Builtin(BuiltinTool::Delegate))) {
+        execution.tools_ran = true;
+        let result = run_delegate(state, thread, &call.arguments, sender, cancellation).await;
+        let (ok, output) = result.map_or_else(|output| (false, output), |output| (true, output));
+        emit(
+            sender,
+            json!({"type":"tool_result","id":call.id,"ok":ok,"output":output}),
+        );
+        execution.tools.push(ToolRun {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            args: safe_args,
+            ok,
+            output: output.clone(),
+        });
+        return (ok, output, false);
+    }
     let mut refresh_toolset = false;
-    let result = tokio::select! {
+    let mut result = tokio::select! {
         result = async {
             match target {
                 Some(ToolTarget::Builtin(tool)) => {
@@ -2500,6 +2930,12 @@ async fn execute_agent_tool(
                             |output| mcp::ToolResult { ok: false, output },
                             |output| mcp::ToolResult { ok: true, output },
                         )
+                    } else if matches!(tool, BuiltinTool::UpdateTodos) {
+                        execution.tools_ran = true;
+                        match update_thread_todos(state, thread, &call.arguments, sender).await {
+                            Ok(output) => mcp::ToolResult { ok: true, output },
+                            Err(output) => mcp::ToolResult { ok: false, output },
+                        }
                     } else if let Some(project_dir) = thread.project_dir.as_deref() {
                         execution.tools_ran = true;
                         run_builtin(*tool, &call.arguments, project_dir).await
@@ -2569,8 +3005,27 @@ async fn execute_agent_tool(
                 },
             }
         } => result,
-        _ = cancellation.cancelled() => return (false, String::new(), false),
+        _ = cancellation.cancelled() => mcp::ToolResult {
+            ok: false,
+            output: "Tool interrupted.".into(),
+        },
     };
+    if let Some(checkpoint) = checkpoint {
+        match crate::checkpoint::finish(checkpoint).await {
+            Ok(files) if !files.is_empty() => emit(
+                sender,
+                json!({"type":"tool_diff","id":call.id,"files":files}),
+            ),
+            Ok(_) => {}
+            Err(error) => {
+                result.ok = false;
+                result.output = format!(
+                    "{} File checkpoint could not be finalized: {error}",
+                    result.output
+                );
+            }
+        }
+    }
     let visible_output = truncate_output(&result.output, 4 * 1024);
     emit(
         sender,
@@ -2606,7 +3061,12 @@ async fn run_agent_attempt(
     let mut disable_tools = false;
     let mut usage: Option<Usage> = None;
 
-    for step_index in 0..=25 {
+    let max_steps = if thread.parent_thread_id.is_some() {
+        20
+    } else {
+        26
+    };
+    for step_index in 0..max_steps {
         if cancellation.is_cancelled() {
             return Err(AgentFailure {
                 error: Error::Upstream("Stopped.".into()),
@@ -2746,15 +3206,18 @@ async fn run_agent_attempt(
             });
         }
         match provider.kind {
-            ProviderKind::Openai => conversation.push(json!({
-                "role":"assistant",
-                "content": if step.text.is_empty() { Value::Null } else { Value::String(step.text) },
-                "tool_calls": step.tool_calls.iter().map(|call| json!({
-                    "id":call.id,
-                    "type":"function",
-                    "function":{"name":call.name,"arguments":call.arguments.to_string()},
-                })).collect::<Vec<_>>(),
-            })),
+            ProviderKind::Openai => {
+                let tool_calls = step
+                    .tool_calls
+                    .iter()
+                    .map(|call| call.to_openai_value(step.tool_call_extras.get(&call.id)))
+                    .collect::<Vec<_>>();
+                conversation.push(json!({
+                    "role":"assistant",
+                    "content": if step.text.is_empty() { Value::Null } else { Value::String(step.text) },
+                    "tool_calls": tool_calls,
+                }));
+            }
             ProviderKind::Anthropic => conversation.push(json!({
                 "role":"assistant",
                 "content":step.anthropic_content.unwrap_or_else(|| {
@@ -3314,6 +3777,30 @@ mod tests {
         stored.threads[0].auto_approve = true;
         drop(stored);
         assert!(thread_auto_approve(&state, "thread").await);
+    }
+
+    #[tokio::test]
+    async fn voice_settings_are_updated_with_patch() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let app = router(store.clone(), Vec::new()).expect("router");
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/settings/voice")
+                    .header("host", "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"provider_id":null,"model":"whisper-1"}"#))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let voice = store.state.lock().await.voice.clone();
+        assert_eq!(voice.provider_id, None);
+        assert_eq!(voice.model, "whisper-1");
     }
 
     #[test]
@@ -4295,7 +4782,16 @@ data: [DONE]
             .iter()
             .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
             .collect();
-        assert_eq!(names, ["ask_user", "load_skill", "read_file", "list_dir"]);
+        assert_eq!(
+            names,
+            [
+                "ask_user",
+                "load_skill",
+                "update_todos",
+                "read_file",
+                "list_dir"
+            ]
+        );
         fake.server.abort();
     }
 
@@ -4672,8 +5168,19 @@ data: [DONE]
     #[tokio::test]
     async fn rewind_removes_the_last_user_message_and_everything_after_it() {
         let directory = tempfile::tempdir().expect("temporary directory");
+        let project = directory.path().join("project");
+        tokio::fs::create_dir(&project)
+            .await
+            .expect("project directory");
+        tokio::fs::write(project.join("README.md"), "before turn")
+            .await
+            .expect("original file");
         let store = Store::open(directory.path()).await.expect("store");
-        let mut thread = Thread::new("Thread".into(), None, Vec::new());
+        let mut thread = Thread::new(
+            "Thread".into(),
+            Some(project.to_string_lossy().into_owned()),
+            Vec::new(),
+        );
         thread.id = "thread".into();
         thread.messages = vec![
             stored_message("user-1", "user", "first"),
@@ -4682,6 +5189,17 @@ data: [DONE]
             stored_message("assistant-2", "assistant", "later"),
         ];
         store.state.lock().await.threads.push(thread);
+        let snapshot =
+            crate::checkpoint::begin(&store, "thread", "user-2", Some(&project.to_string_lossy()))
+                .await
+                .expect("checkpoint begins")
+                .expect("project checkpoint");
+        tokio::fs::write(project.join("README.md"), "after turn")
+            .await
+            .expect("changed file");
+        crate::checkpoint::finish(snapshot)
+            .await
+            .expect("checkpoint finishes");
         let state = AppState {
             store: store.clone(),
             client: reqwest::Client::new(),
@@ -4699,6 +5217,196 @@ data: [DONE]
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].content, "first");
         assert_eq!(messages[1].content, "answer");
+        drop(stored);
+        assert_eq!(
+            tokio::fs::read_to_string(project.join("README.md"))
+                .await
+                .expect("restored file"),
+            "before turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_todos_persists_items_and_emits_a_plan_event() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let mut thread = Thread::new("Thread".into(), None, Vec::new());
+        thread.id = "thread".into();
+        store.state.lock().await.threads.push(thread.clone());
+        let state = AppState::test(store.clone());
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        for mode in [Mode::Plan, Mode::Build, Mode::Creator] {
+            let mut notes = Vec::new();
+            let tools = agent_toolset(&state, Some(&thread.id), mode, &mut notes).await;
+            assert!(tools.targets.contains_key("update_todos"));
+        }
+        let items = json!({
+            "items":[
+                {"text":"Read the file","status":"done"},
+                {"text":"Summarize it","status":"in_progress"}
+            ]
+        });
+        update_thread_todos(&state, &thread, &items, &sender)
+            .await
+            .expect("todo update");
+        let event: Value = serde_json::from_str(
+            receiver
+                .recv()
+                .await
+                .expect("plan event")
+                .trim_start_matches("data: ")
+                .trim(),
+        )
+        .expect("event json");
+        assert_eq!(event["type"], "plan");
+        assert_eq!(event["items"][0]["status"], "completed");
+        assert_eq!(event["items"][1]["status"], "in_progress");
+        let stored = store.state.lock().await;
+        assert_eq!(stored.threads[0].todos.len(), 2);
+        assert_eq!(stored.threads[0].todos[0].text, "Read the file");
+    }
+
+    async fn delegation_test_state(
+        directory: &std::path::Path,
+        delay: std::time::Duration,
+    ) -> (
+        AppState,
+        Thread,
+        tokio::task::JoinHandle<()>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+    ) {
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake provider listener");
+        let address = listener.local_addr().expect("fake provider address");
+        let fake = Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                move |Json(_body): Json<Value>| {
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(current, Ordering::SeqCst);
+                    let active = Arc::clone(&active);
+                    async move {
+                        tokio::time::sleep(delay).await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"child reply\"}}]}\n\ndata: [DONE]\n\n",
+                            ))
+                            .expect("fake provider response")
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, fake)
+                .await
+                .expect("fake provider server");
+        });
+        let store = Store::open(directory).await.expect("delegation store");
+        let mut parent = Thread::new(
+            "Parent".into(),
+            Some(directory.to_string_lossy().into_owned()),
+            vec![RouteEntry {
+                provider_id: "mock".into(),
+                model: "test-model".into(),
+            }],
+        );
+        parent.id = "parent".into();
+        {
+            let mut stored = store.state.lock().await;
+            stored.providers.push(Provider {
+                id: "mock".into(),
+                kind: ProviderKind::Openai,
+                name: "Mock".into(),
+                enabled: true,
+                base_url: Some(format!("http://{address}/v1")),
+                api_key: None,
+                models: vec!["test-model".into()],
+                cli: None,
+            });
+            stored.threads.push(parent.clone());
+        }
+        (AppState::test(store), parent, server, active, peak)
+    }
+
+    #[tokio::test]
+    async fn delegate_runs_children_three_at_a_time_and_returns_their_replies() {
+        let directory = tempfile::tempdir().expect("delegation data");
+        let (state, parent, server, _, peak) =
+            delegation_test_state(directory.path(), std::time::Duration::from_millis(80)).await;
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let tasks = json!({"tasks":[
+            {"title":"One","prompt":"Task one"},
+            {"title":"Two","prompt":"Task two"},
+            {"title":"Three","prompt":"Task three"},
+            {"title":"Four","prompt":"Task four"}
+        ]});
+        let result = run_delegate(&state, &parent, &tasks, &sender, &CancellationToken::new())
+            .await
+            .expect("delegation replies");
+        let replies: Value = serde_json::from_str(&result).expect("reply JSON");
+        assert_eq!(replies.as_array().map_or(0, Vec::len), 4);
+        assert!(
+            replies
+                .as_array()
+                .expect("reply list")
+                .iter()
+                .all(|reply| { reply["reply"] == "child reply" && reply["thread"].is_string() })
+        );
+        assert_eq!(peak.load(Ordering::SeqCst), 3);
+        let stored = state.store.state.lock().await;
+        let children: Vec<_> = stored
+            .threads
+            .iter()
+            .filter(|thread| thread.parent_thread_id.as_deref() == Some("parent"))
+            .collect();
+        assert_eq!(children.len(), 4);
+        assert!(
+            children
+                .iter()
+                .all(|child| child.mode == Mode::Plan && child.project_dir == parent.project_dir)
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn interrupting_parent_cancels_delegated_children() {
+        let directory = tempfile::tempdir().expect("delegation data");
+        let (state, parent, server, active, _) =
+            delegation_test_state(directory.path(), std::time::Duration::from_secs(5)).await;
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let tasks = json!({"tasks":[
+            {"title":"One","prompt":"Task one"},
+            {"title":"Two","prompt":"Task two"}
+        ]});
+        let cancellation = CancellationToken::new();
+        let task_cancel = cancellation.clone();
+        let task = tokio::spawn(async move {
+            run_delegate(&state, &parent, &tasks, &sender, &task_cancel).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while active.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("delegated provider requests started");
+        cancellation.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("delegation cancels promptly")
+            .expect("delegation task")
+            .expect_err("interrupted result");
+        assert_eq!(result, "Delegation interrupted.");
+        server.abort();
     }
 
     #[tokio::test]
@@ -5108,11 +5816,13 @@ data: [DONE]
         let address = listener.local_addr().expect("address");
         let requests = Arc::new(AtomicUsize::new(0));
         let saw_plugin_tool = Arc::new(AtomicBool::new(false));
+        let saw_thought_signature = Arc::new(AtomicBool::new(false));
         let fake = Router::new().route(
             "/v1/chat/completions",
             post({
                 let requests = Arc::clone(&requests);
                 let saw_plugin_tool = Arc::clone(&saw_plugin_tool);
+                let saw_thought_signature = Arc::clone(&saw_thought_signature);
                 move |Json(body): Json<Value>| {
                     let step = requests.fetch_add(1, Ordering::SeqCst);
                     if step == 1 {
@@ -5124,10 +5834,21 @@ data: [DONE]
                             }),
                             Ordering::SeqCst,
                         );
+                        saw_thought_signature.store(
+                            body["messages"].as_array().is_some_and(|messages| {
+                                messages.iter().any(|message| {
+                                    message["role"] == "assistant"
+                                        && message["tool_calls"][0]["extra_content"]["google"]
+                                            ["thought_signature"]
+                                            == "opaque-signature"
+                                })
+                            }),
+                            Ordering::SeqCst,
+                        );
                     }
                     async move {
                         let stream = match step {
-                            0 => r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"install","type":"function","function":{"name":"plugin_manager","arguments":"{\"action\":\"install\",\"path\":\".capri/plugins/same-turn\"}"}}]}}]}
+                            0 => r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"install","type":"function","extra_content":{"google":{"thought_signature":"opaque-signature"}},"function":{"name":"plugin_manager","arguments":"{\"action\":\"install\",\"path\":\".capri/plugins/same-turn\"}"}}]}}]}
 
 data: [DONE]
 
@@ -5192,6 +5913,7 @@ data: [DONE]
         let (sender, _receiver) = mpsc::unbounded_channel();
         run_route(state, thread, route, sender, CancellationToken::new()).await;
         assert!(saw_plugin_tool.load(Ordering::SeqCst));
+        assert!(saw_thought_signature.load(Ordering::SeqCst));
         let stored = store.state.lock().await;
         let assistant = stored.threads[0]
             .messages

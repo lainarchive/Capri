@@ -26,6 +26,41 @@ pub struct State {
     pub plugins: Vec<PluginRecord>,
     #[serde(default)]
     pub automations: Vec<Automation>,
+    #[serde(default)]
+    pub model_context_lengths: BTreeMap<String, BTreeMap<String, u64>>,
+    #[serde(default)]
+    pub voice: VoiceSettings,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct VoiceSettings {
+    pub provider_id: Option<String>,
+    pub model: String,
+}
+
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Self {
+            provider_id: None,
+            model: "whisper-1".into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoStatus {
+    #[default]
+    Pending,
+    InProgress,
+    Done,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TodoItem {
+    pub text: String,
+    pub status: TodoStatus,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -179,6 +214,10 @@ pub struct Thread {
     pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub todos: Vec<TodoItem>,
     pub route: Vec<RouteEntry>,
     pub messages: Vec<ChatMessage>,
     pub created_at: u64,
@@ -197,6 +236,8 @@ impl Thread {
             effort: None,
             agent_id: None,
             automation_id: None,
+            parent_thread_id: None,
+            todos: Vec::new(),
             route,
             messages: Vec::new(),
             created_at: now,

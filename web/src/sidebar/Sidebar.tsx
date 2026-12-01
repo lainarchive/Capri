@@ -25,6 +25,7 @@ import { DiskChip } from "./DiskChip";
 import { CpuChip } from "./CpuChip";
 import { matchesSearch, searchKey } from "../lib/textMatch";
 import type { PluginManagerEntry } from "../lib/protocol";
+import { transparentPanelSrcdoc } from "./panelSrcdoc";
 
 const sessionBackground = (target: EventTarget) => target instanceof Element && !target.closest(".ss-row, .tg-h, button, input, textarea, select, a, [contenteditable], [role=menu], [role=menuitem]");
 
@@ -145,7 +146,7 @@ export function Sidebar() {
           {panelContent && (
             <div className="plugin-panel-content">
               <div className="side-sh">{panelContent.title}</div>
-              <iframe title={panelContent.title} srcDoc={panelContent.html} sandbox="allow-scripts" />
+              <iframe title={panelContent.title} srcDoc={transparentPanelSrcdoc(panelContent.html)} sandbox="allow-scripts" />
             </div>
           )}
         </section>

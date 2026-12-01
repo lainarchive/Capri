@@ -12,6 +12,7 @@ import { loadTrees } from "./trees";
 import { HandoverCard, handBots, type HandoverFrom } from "../handover/HandoverCard";
 import { SessionMenu, MENU_W_PX, menuHeight } from "../sessions/SessionsSection";
 import { NEEDS_ICON } from "../needs/NeedsTab";
+import { threadKey } from "../threads/types";
 import "./panel.css";
 
 export type PanelTab = "details" | "terminal" | "schedule" | "worktrees" | "diff" | "runs" | "needs";
@@ -507,34 +508,82 @@ export function WorktreesTab({ bot, onOpenDiff }: { bot: Bot; onOpenDiff: (path:
 }
 
 export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; onPick: (p: string) => void }) {
+  const store = useStore();
   const trees = useLoad(`w:${bot.name}`, () => loadTrees(bot.name));
   const target = path ?? trees.data?.worktrees[0]?.path ?? null;
-  const diff = useLoad(`d:${bot.name}:${target ?? ""}`, () =>
-    target ? act().panelDiff(bot.name, target) : Promise.resolve(null as WorktreeDiff | null),
+  const session = store.ui.thread;
+  const chat = store.chats[session ? threadKey(bot.name, session) : bot.name];
+  const diff = useLoad(`d:${bot.name}:${target ?? ""}:${chat?.sessionId ?? ""}`, () =>
+    act().panelDiff(bot.name, target ?? undefined, chat?.sessionId ?? undefined),
   );
   const lines = useMemo(() => (diff.data?.patch ?? "").split("\n"), [diff.data]);
   const fresh = useMemo(() => (diff.data?.files ?? []).filter((f) => f.untracked), [diff.data]);
+  const [undoError, setUndoError] = useState("");
+  const undo = async () => {
+    if (!diff.data?.turn_id || !chat?.sessionId) return;
+    setUndoError("");
+    try {
+      await act().undoTurn(bot.name, chat.sessionId, diff.data.turn_id);
+      diff.reload();
+    } catch (error) {
+      const message = String(error);
+      if (message.includes("changed after this turn") && window.confirm("Files have changed since this turn. Force undo and overwrite those changes?")) {
+        try {
+          await act().undoTurn(bot.name, chat.sessionId, diff.data.turn_id, true);
+          diff.reload();
+        } catch (forcedError) {
+          setUndoError(String(forcedError));
+        }
+      } else {
+        setUndoError(message);
+      }
+    }
+  };
   if (!trees.data) return <Loading error={trees.error} />;
-  if (!target) return <div className="pn-empty">{t("pn.noTrees", { bot: bot.display_name })}</div>;
+  if (!target && !chat?.sessionId) return <div className="pn-empty">{t("pn.noTrees", { bot: bot.display_name })}</div>;
   const d = diff.data;
   return (
     <div className="pn-body" data-testid="panel-diff">
-      <div className="pn-pick">
-        <select value={target} onChange={(e) => onPick(e.target.value)} aria-label={t("pn.worktree")} data-testid="panel-diff-pick">
-          {trees.data.worktrees.map((w) => (
-            <option key={w.path} value={w.path}>
-              {w.branch || t("pn.detachedAt", { sha: w.head.slice(0, 7) })} · {w.repo}
-            </option>
-          ))}
-        </select>
-        <Refresh onClick={diff.reload} />
-      </div>
+      {target && trees.data.worktrees.length > 0 && (
+        <div className="pn-pick">
+          <select value={target} onChange={(e) => onPick(e.target.value)} aria-label={t("pn.worktree")} data-testid="panel-diff-pick">
+            {trees.data.worktrees.map((w) => (
+              <option key={w.path} value={w.path}>
+                {w.branch || t("pn.detachedAt", { sha: w.head.slice(0, 7) })} · {w.repo}
+              </option>
+            ))}
+          </select>
+          <Refresh onClick={diff.reload} />
+        </div>
+      )}
       {!d ? (
         <Loading error={diff.error} />
       ) : (
         <>
+          {d.turn_files && (
+            <section className="pn-turn-diff" data-testid="turn-diff">
+              <div className="pn-sec">
+                {t("pn.turnChanges")}
+                <span>{d.turn_files.length === 1 ? t("pn.file1") : t("pn.files", { n: d.turn_files.length })}</span>
+                {d.turn_id && <button type="button" className="ui-btn" onClick={() => void undo()}>{t("pn.undoTurn")}</button>}
+              </div>
+              {undoError && <div className="pn-empty" role="alert">{undoError}</div>}
+              {d.turn_files.map((file) => (
+                <div key={file.path} className="pn-turn-file">
+                  <div className="df-f">{file.path}</div>
+                  <pre className="pn-diff">
+                    {file.lines.map((line, index) => (
+                      <span key={index} className={`df-l ${line.startsWith("@@") ? "h" : line.startsWith("+") ? "a" : line.startsWith("-") ? "d" : ""}`}>
+                        {line || " "}{index < file.lines.length - 1 ? "\n" : ""}
+                      </span>
+                    ))}
+                  </pre>
+                </div>
+              ))}
+            </section>
+          )}
           <div className="pn-sec">
-            {d.scope === "uncommitted" ? t("pn.uncommitted") : t("pn.lastCommit")}
+            {d.scope === "turn" ? t("pn.workspaceChanges") : d.scope === "uncommitted" ? t("pn.uncommitted") : t("pn.lastCommit")}
             <span>
               {d.files.length === 1 ? t("pn.file1") : t("pn.files", { n: d.files.length })} · +{d.files.reduce((a, f) => a + f.add, 0)} −
               {d.files.reduce((a, f) => a + f.del, 0)}

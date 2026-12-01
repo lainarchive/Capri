@@ -32,6 +32,7 @@ const ROUTES: Key = "wr.offRemote";
 export const REMOTE_OPS: Record<PageOp, OpRule> = {
   hello: ok("no fields"),
   "bots.list": ok("no fields"),
+  "chat.undo": { send: "never", key: HERE, why: "undo restores files in this computer's project folder" },
   "chat.open": ok("bot name only"),
   "chat.send": ok("text the person typed; reply_to is a session id the server listed"),
   "chat.interrupt": ok("bot and session ids"),

@@ -66,6 +66,7 @@ export function useVoiceMic({ bot, offline, insert, focusBox }: {
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const [line, setLine] = useState<Line | null>(null);
   const [ask, setAsk] = useState<VoiceInfo | null>(null);
+  const [configured, setConfigured] = useState(false);
   const [now, setNow] = useState(0);
   const take = useRef<Take | null>(null);
   const gen = useRef(0);
@@ -73,6 +74,17 @@ export function useVoiceMic({ bot, offline, insert, focusBox }: {
   const insertRef = useRef(insert);
   insertRef.current = insert;
   const btn = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    let current = true;
+    setConfigured(false);
+    if (bot) void s.voiceInfo(bot.name).then(
+      (info) => current && setConfigured(info.configured === true),
+      () => current && setConfigured(false),
+    );
+    return () => {
+      current = false;
+    };
+  }, [bot?.name, s.voiceInfo]);
   // read aloud is off while this composer's microphone opens, records or waits for its transcript (speech.ts)
   const busyNow = phase.kind !== "idle";
   useEffect(() => setMicBusy(busyNow), [busyNow]);
@@ -133,7 +145,7 @@ export function useVoiceMic({ bot, offline, insert, focusBox }: {
     };
   }, []);
 
-  if (!bot) return { button: null, line: null, recording: false, busy: false, stop: () => {}, cancel: () => {} };
+  if (!bot || !configured) return { button: null, line: null, recording: false, busy: false, stop: () => {}, cancel: () => {} };
   const off: Key | null = bot.host ? "voice.offPeer" : remote ? "voice.offRemote" : !supported ? "voice.noApi" : null;
 
   const finish = async (my: number) => {
@@ -238,7 +250,7 @@ export function useVoiceMic({ bot, offline, insert, focusBox }: {
     setLine(null);
     if (voiceAllowed("mic", bot.name)) return void open();
     voiceInfoOnce(bot.name, s.voiceInfo).then(
-      (info) => (info.supported ? setAsk(info) : setLine({ kind: "fail", head: "voice.errUnsupported", said: info.line })),
+      (info) => (info.configured ? setAsk(info) : setLine({ kind: "fail", head: "voice.errNoProvider", said: info.line })),
       (e: unknown) => setLine({ kind: "fail", ...voiceFailure(e) }),
     );
   };

@@ -57,6 +57,7 @@ export function Chat() {
         <Composer
           key={bot.name}
           bot={bot}
+          voice={bot}
           commands={botCommands}
           skills
           plugins

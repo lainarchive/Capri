@@ -345,7 +345,7 @@ export function NeedsStrip({ asks, prs = [] }: { asks: Ask[]; prs?: FailingThrea
                   <span className="needs-tag">{t("needs.automation")}</span>
                   <span className="needs-age">{age(item.ts, now)}</span>
                 </span>
-                <span className="needs-q" title={item.summary}>{item.name}: {item.summary}</span>
+                <span className="needs-q" title={item.error || item.summary}>{item.name}: {item.summary}</span>
               </span>
             </button>
           ))}

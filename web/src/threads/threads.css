@@ -72,6 +72,9 @@
   color: var(--body);
   cursor: pointer;
 }
+.th-row.th-child {
+  margin-left: 14px;
+}
 .th-open:focus-visible {
   outline: 2px solid var(--muted);
   outline-offset: -2px;

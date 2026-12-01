@@ -3,11 +3,13 @@ pub mod apps;
 pub mod automation;
 pub mod bridge;
 pub mod command_path;
+pub mod checkpoint;
 pub mod mcp;
 pub mod plugin;
 pub mod provider;
 pub mod server;
 pub mod store;
+pub mod voice;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

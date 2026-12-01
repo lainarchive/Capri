@@ -311,6 +311,7 @@ export type AutomationNeed = {
   automation_id: string;
   name: string;
   summary: string;
+  error?: string;
   thread: string;
   ts: number;
 };
@@ -537,6 +538,7 @@ export interface Chat {
   /** What the route sends for `reasoning` when Hermes says so (`reasoning_wire`); "" when it does not. */
   reasoningWire: string;
   mode?: ChatMode;
+  todos?: PlanItem[];
   loaded: boolean;
   sessionId: string | null;
   turnSeq: number;
@@ -1262,6 +1264,7 @@ function applyOpened(chat: Chat, opened: ChatOpenResult, now: number, bot: strin
     reasoning: res.reasoning,
     reasoningWire: res.reasoning_wire ?? "",
     mode: res.mode ?? chat.mode ?? "build",
+    todos: res.todos ?? chat.todos ?? [],
     loaded: true,
     sessionId: res.session_id,
     stale: false,
@@ -1515,7 +1518,10 @@ function reduceEvent(state: AppState, ev: BridgeEvent, now: number): AppState {
       );
     }
     case "plan":
-      return touchChat(state, bot, (c) => patchTurn(c, (t) => ({ ...t, plan: parsePlan(ev.items) })));
+      return touchChat(state, bot, (c) => {
+        const plan = parsePlan(ev.items);
+        return { ...patchTurn(c, (t) => ({ ...t, plan })), todos: plan };
+      });
     case "rewound":
       return touchChat(state, bot, (c) => rewind(c));
     case "tool.start":
@@ -1833,6 +1839,7 @@ function reduceEvent(state: AppState, ev: BridgeEvent, now: number): AppState {
           automation_id: ev.routine_id,
           name: ev.name,
           summary: ev.summary ?? "",
+          ...(ev.error ? { error: ev.error } : {}),
           thread: ev.thread,
           ts: ev.ts,
         };
@@ -2680,7 +2687,8 @@ export interface Actions {
   /** Side panel reads (never cached in the store; the panel keeps its own copy). */
   panelTerminal(bot: string): Promise<{ runs: TerminalRun[] }>;
   panelWorktrees(bot: string): Promise<{ worktrees: Worktree[] }>;
-  panelDiff(bot: string, path: string): Promise<WorktreeDiff>;
+  panelDiff(bot: string, path?: string, session?: string, turn_id?: string): Promise<WorktreeDiff>;
+  undoTurn(bot: string, session?: string, turn_id?: string, force?: boolean): Promise<OpMap["chat.undo"]["result"]>;
   /** A file the bot sent (`MEDIA:` line); never cached in the store. */
   readMedia(bot: string, path: string, info?: boolean): Promise<MediaFile>;
   /** Runs tab reads (read-only: nothing here retries or cancels a run). */
@@ -2694,7 +2702,7 @@ export interface Actions {
   /** A SESSIONS chat's title from the agent's own session files (`cli.title`). */
   cliTitle(agent: "claude" | "codex", session: string, cwd?: string): Promise<{ title: string; model?: string; started?: number }>;
   /** Subscription usage meters (sidebar); the meter keeps its own copy. */
-  usage(): Promise<{ providers: UsageProvider[] }>;
+  usage(bot?: string, session?: string): Promise<OpMap["usage.read"]["result"]>;
   /** TERMINALS folder headers' git state (rule 62, folderGit.ts): the stamps of `folders`, then one folder's read. */
   gitStamps(folders: string[]): Promise<{ stamps: Record<string, string | null> }>;
   gitStatus(folder: string): Promise<{ state: FolderGitState | null; later?: boolean }>;
@@ -3457,6 +3465,8 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       });
       bridge.onAny((ev) => {
         dispatch({ type: "event", ev, now: now() });
+        if (ev.event === "tool.end" && ev.name === "plugin_manager" && ev.ok)
+          window.dispatchEvent(new Event("capri-plugins-change"));
         // a removed thread's late events (its turn's end) leave no blank chat behind
         if (ev.session && goneThreads.has(folderKey(ev.bot, ev.session))) dispatch({ type: "chat.forget", bot: folderKey(ev.bot, ev.session) });
         for (const l of [...bridgeListeners]) l(ev);
@@ -3969,7 +3979,10 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
     avatarOf: (bot) => bridge.request("bots.avatar", { bot }),
     panelTerminal: (bot) => bridge.request("panel.terminal", { bot }),
     panelWorktrees: (bot) => bridge.request("panel.worktrees", { bot }),
-    panelDiff: (bot, path) => bridge.request("panel.diff", { bot, path }),
+    panelDiff: (bot, path, session, turn_id) =>
+      bridge.request("panel.diff", { bot, ...(path ? { path } : {}), ...(session ? { session } : {}), ...(turn_id ? { turn_id } : {}) }),
+    undoTurn: (bot, session, turn_id, force) =>
+      bridge.request("chat.undo", { bot, ...(session ? { session } : {}), ...(turn_id ? { turn_id } : {}), ...(force ? { force } : {}) }),
     readMedia: (bot, path, info) => bridge.request("media.read", info ? { bot, path, info } : { bot, path }),
     runsList: (bot) => bridge.request("runs.list", { bot }),
     runsGet: (bot, run) => bridge.request("runs.get", { bot, run }),
@@ -3977,7 +3990,7 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
     threadPrs: (bot, thread, fresh) => threadReq("thread.prs", { bot, thread, ...(fresh ? { fresh } : {}) }),
     runsCli: (params = {}) => bridge.request("runs.cli", params),
     cliTitle: (agent, session, cwd) => bridge.request("cli.title", { agent, session, ...(cwd ? { cwd } : {}) }),
-    usage: () => bridge.request("usage.read", {}),
+    usage: (bot, session) => bridge.request("usage.read", { ...(bot ? { bot } : {}), ...(session ? { session } : {}) }),
     gitStamps: (folders) => bridge.request("term.git_stamps", { folders }),
     gitStatus: (folder) => bridge.request("term.git_status", { folder }),
     accounts: () => bridge.request("accounts.list", {}),

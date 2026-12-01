@@ -1,3 +1,28 @@
+.ew-todos ul {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0 0 12px;
+  list-style: none;
+}
+
+.ew-todos li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.ew-todos li[data-status="completed"] {
+  color: var(--text-muted);
+}
+
+.ew-todos li > span {
+  flex: none;
+  color: var(--accent);
+}
 /* Elsewhere: header places chip, read-only away line + peek, Details panel lists. Ported from the sketch. */
 
 /* header chip */

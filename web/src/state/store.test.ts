@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { answerSlot, answerSoFar, activityText, chatRoute, chatTarget, createStore, folderKey, setChatRoute, initialState, reduce, replyChipFor, selectTimeline, type Action, type AppState, type BridgeLike, type MessageItem } from "./store";
 import type { Away, BridgeEvent, ChatOpenResult } from "../lib/protocol";
 import { setDraft } from "../app/drafts";
@@ -519,6 +519,7 @@ describe("unread", () => {
       ts: T0 / 1000,
       thread: "thread-1",
       summary: "Three README bullets.",
+      error: "full provider diagnostic",
     }]);
     expect(s.automationNeeds).toEqual([{
       id: `auto-1:${T0 / 1000}`,
@@ -526,6 +527,7 @@ describe("unread", () => {
       automation_id: "auto-1",
       name: "Morning summary",
       summary: "Three README bullets.",
+      error: "full provider diagnostic",
       thread: "thread-1",
       ts: T0 / 1000,
     }]);
@@ -718,6 +720,26 @@ describe("store", () => {
       expect.arrayContaining(["elsewhere.list", "routines.list", "automations.list", "platforms.list"]),
     );
     expect(s.models.kami.current.model).toBe("Opus 5.5");
+  });
+
+  it("refreshes plugin panels after the Creator plugin manager changes plugins", async () => {
+    const f = fakeBridge();
+    const store = createStore(f.bridge, { now: () => T0 });
+    const events = new EventTarget();
+    let changes = 0;
+    const onChange = () => changes++;
+    vi.stubGlobal("window", events);
+    events.addEventListener("capri-plugins-change", onChange);
+    try {
+      await store.actions.init();
+      f.emit({ event: "tool.end", bot: "kami", tool_id: "plugin", name: "plugin_manager", ok: true, ms: 1 });
+      expect(changes).toBe(1);
+      f.emit({ event: "tool.end", bot: "kami", tool_id: "terminal", name: "terminal", ok: true, ms: 1 });
+      expect(changes).toBe(1);
+    } finally {
+      events.removeEventListener("capri-plugins-change", onChange);
+      vi.unstubAllGlobals();
+    }
   });
 
   it("a bot outside the list that bots.list reads offline (not attached yet) is still asked for its waiting prompts", async () => {

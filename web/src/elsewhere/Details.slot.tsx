@@ -10,6 +10,7 @@ import { shortTime } from "../app/time";
 import { Avatar, CloseIcon, IconButton, SourceIcon } from "../ui";
 import logo from "../assets/capri-mark.png";
 import { awayTime, cadence, isFailure, nextRun, sourceList, sourceName, statusText } from "./format";
+import { ContextMeter } from "../chat/ContextMeter";
 import {
   DiffTab,
   onPanelRowDoubleClick,
@@ -146,7 +147,21 @@ function DetailsTab({ bot, open, head }: { bot: Bot; open: boolean; head: JSXChi
           {tr("pn.edit")}
         </button>
       </div>
+      <ContextMeter bot={bot} />
       <div className="ew-scroll">
+        {!!chat?.todos?.length && (
+          <section className="ew-todos" data-testid="todos-panel">
+            <div className="ew-sec">{tr("pn.plan")} <span>{chat.todos.length}</span></div>
+            <ul>
+              {chat.todos.map((todo, index) => (
+                <li key={`${index}-${todo.text}`} data-status={todo.status}>
+                  <span aria-hidden>{todo.status === "completed" ? "✓" : todo.status === "in_progress" ? "●" : "○"}</span>
+                  {todo.text}
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
         <div className="ew-sec" data-testid="where-sec">
           {tr("pn.where", { bot: bot.display_name })}
           <span>{away.length + 1}</span>

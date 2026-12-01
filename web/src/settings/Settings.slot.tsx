@@ -27,6 +27,7 @@ import { AgentsPage } from "./agents/AgentsPage";
 import { ProvidersPage } from "./providers/ProvidersPage";
 import { McpPage } from "./providers/McpPage";
 import { ComputerPage } from "./computer/ComputerPage";
+import { VoicePage } from "./voice/VoicePage";
 import { AvatarEditor, BotFacts, NameEditor, PictureActions, placeName, useBotInfo, usePictureEditor } from "./BotIdentity";
 import { BotSections } from "./BotSections";
 import { BackupModel } from "./BackupModel";
@@ -47,6 +48,7 @@ const APP_PAGES: { id: string; label: Key }[] = [
   { id: "terminal", label: "set.terminal" },
   { id: "agents", label: "set.agents" },
   { id: "providers", label: "set.providers" },
+  { id: "voice", label: "set.voice" },
   { id: "mcp", label: "set.mcp" },
 ];
 
@@ -237,6 +239,8 @@ export default function Settings({ page }: SlotProps["settings"]) {
           <ProvidersPage />
         ) : current === "mcp" ? (
           <McpPage />
+        ) : current === "voice" ? (
+          <VoicePage />
         ) : current === "computer" ? (
           <ComputerPage />
         ) : (

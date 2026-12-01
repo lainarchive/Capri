@@ -622,8 +622,10 @@ export interface ComputerDriverRun {
 export type VoiceWhere = "local" | "online" | "auto" | "edge" | "off" | "other";
 
 export interface VoiceInfo {
-  /** This Hermes can take a voice request (ticket minting and the audio routes); `line` says why not. */
+  /** Speech output is available; transcription-only Capri does not support read-aloud. */
   supported: boolean;
+  /** A configured OpenAI-compatible provider can receive a transcription request. */
+  configured?: boolean;
   line: string;
   stt: { enabled: boolean; provider: string; where: VoiceWhere };
   tts: { provider: string; where: VoiceWhere };
@@ -726,6 +728,7 @@ export interface ChatOpenResult {
   /** As ModelCurrent's: what the route sends for `reasoning`. */
   reasoning_wire?: string;
   mode?: ChatMode;
+  todos?: PlanItem[];
 }
 
 /** A Hermes chat the bridge created in a picked folder (SESSIONS > oh-my-hermes). */
@@ -922,7 +925,11 @@ export interface OpMap {
   /** Side panel, all read-only: the bot's latest terminal runs, the git worktrees it worked in, one diff. */
   "panel.terminal": { params: { bot: string }; result: { runs: TerminalRun[] } };
   "panel.worktrees": { params: { bot: string }; result: { worktrees: Worktree[] } };
-  "panel.diff": { params: { bot: string; path: string }; result: WorktreeDiff };
+  "panel.diff": { params: { bot: string; path?: string; session?: string; turn_id?: string }; result: WorktreeDiff };
+  "chat.undo": {
+    params: { bot: string; session?: string; turn_id?: string; force?: boolean };
+    result: { turn_id: string; files: DiffFile[] };
+  };
   /** TERMINALS folder headers' git state (BOUNDARY rule 62), on this computer only: a stamp of what git last wrote in
    *  each folder's repository (null outside one), and one read-only `git status` of a folder (null: nothing to show;
    *  `later`: the bridge's own floor or pool held it back). */
@@ -946,7 +953,7 @@ export interface OpMap {
   /** The title a Claude Code or Codex conversation has in the agent's own session files (`""` when none yet). */
   "cli.title": { params: { agent: "claude" | "codex"; session: string; cwd?: string }; result: { title: string; model?: string; started?: number } };
   /** Subscription usage of the CLIs on this machine, from their own session files (read-only). */
-  "usage.read": { params: Record<string, never>; result: { providers: UsageProvider[] } };
+  "usage.read": { params: { bot?: string; session?: string }; result: { providers: UsageProvider[]; context: ContextMeter | null } };
   /** The coding CLIs on this computer with their logins: the CLI's own home first, then omher's added ones. */
   "accounts.list": { params: Record<string, never>; result: { groups: AccountGroup[] } };
   /** A bot's Hermes credential pool (`hermes -p <bot> auth list`, BOUNDARY rule 73): rows only, nothing token-shaped. */
@@ -1054,6 +1061,14 @@ export interface UsageProvider {
   accounts?: UsageAccount[];
 }
 
+export interface ContextMeter {
+  input_tokens: number;
+  output_tokens: number;
+  last_prompt_tokens: number;
+  context_length: number | null;
+  percent: number | null;
+}
+
 export interface UsageAccount {
   email: string;
   label: string;
@@ -1118,6 +1133,8 @@ export interface WorktreeDiff {
   files: { path: string; add: number; del: number; untracked?: boolean }[];
   patch: string;
   truncated: boolean;
+  turn_id?: string;
+  turn_files?: DiffFile[];
 }
 
 export type Op = keyof OpMap;
@@ -1283,6 +1300,8 @@ export type BridgeEvent =
       ts: number;
       thread?: string | null;
       summary?: string;
+      /** Full run error; `summary` is intentionally capped for the Needs strip. */
+      error?: string;
       /** A bot-chat automation's run that handed its result to this Bot Chat: the answer arrives as a `message`
        *  with `watch`, so the run itself draws no line. A silent run sends no `routine.ran` at all. */
       delivered?: string;

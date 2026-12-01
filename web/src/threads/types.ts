@@ -6,6 +6,7 @@ import type { LostTurn } from "../lib/protocol";
  *  restarts); its events arrive tagged `session: <thread>` and land in the store under `fold:<bot>:<thread>`. */
 export interface ThreadRow {
   thread: string;
+  parent_thread_id?: string | null;
   /** Without the `omher · ` prefix; "" until the first message names it. */
   title: string;
   cwd: string;
@@ -32,6 +33,8 @@ export interface ThreadOpenResult {
   model: string;
   provider: string;
   reasoning: string;
+  todos?: import("../lib/protocol").PlanItem[];
+  mode?: import("../lib/protocol").ChatMode;
 }
 
 export interface ThreadOps {
@@ -45,7 +48,7 @@ export interface ThreadOps {
 }
 
 export type ThreadEvent =
-  | { event: "thread.added"; bot: string; thread: string; title: string }
+  | { event: "thread.added"; bot: string; thread: string; title: string; parent_thread_id?: string | null }
   | { event: "thread.removed"; bot: string; thread: string }
   /** The bot's main-chat answer (`message`) held an ```omher-thread``` block: the bridge opened `thread` for it and
    *  sent the block's task there. The main chat shows one link line under that answer. */

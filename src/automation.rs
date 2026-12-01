@@ -45,6 +45,8 @@ pub struct Automation {
     pub next_run: Option<u64>,
     #[serde(default)]
     pub last_status: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 fn enabled() -> bool {
@@ -134,7 +136,9 @@ fn next_run<Tz: TimeZone>(schedule: &Schedule, now: DateTime<Tz>) -> Option<Date
         }
         Schedule::Daily(time) | Schedule::Weekdays(time) | Schedule::Weekly(_, time) => {
             for offset in 0..=14 {
-                let date = now.date_naive().checked_add_signed(ChronoDuration::days(offset))?;
+                let date = now
+                    .date_naive()
+                    .checked_add_signed(ChronoDuration::days(offset))?;
                 if !schedule_matches_day(schedule, date.weekday()) {
                     continue;
                 }
@@ -165,7 +169,9 @@ fn resolve_local<Tz: TimeZone>(timezone: Tz, mut local: NaiveDateTime) -> Option
             chrono::LocalResult::Ambiguous(first, second) => {
                 return Some(if first <= second { first } else { second });
             }
-            chrono::LocalResult::None => local = local.checked_add_signed(ChronoDuration::minutes(1))?,
+            chrono::LocalResult::None => {
+                local = local.checked_add_signed(ChronoDuration::minutes(1))?
+            }
         }
     }
     None
@@ -329,22 +335,17 @@ async fn run_automation(store: Store, automation: Automation) {
     let mut reply = String::new();
     let mut completed = false;
     while let Some(line) = receiver.recv().await {
-        let Ok(event) = serde_json::from_str::<serde_json::Value>(
-            line.trim_start_matches("data: ").trim(),
-        ) else {
+        let Ok(event) =
+            serde_json::from_str::<serde_json::Value>(line.trim_start_matches("data: ").trim())
+        else {
             continue;
         };
         match event.get("type").and_then(serde_json::Value::as_str) {
             Some("approval") => {
                 needs_you = true;
                 if let Some(call_id) = event.get("id").and_then(serde_json::Value::as_str) {
-                    let _ = crate::api::respond_bridge_approval(
-                        &state,
-                        &thread_id,
-                        call_id,
-                        false,
-                    )
-                    .await;
+                    let _ = crate::api::respond_bridge_approval(&state, &thread_id, call_id, false)
+                        .await;
                 }
             }
             Some("error") => {
@@ -384,7 +385,10 @@ fn completion_result(
     } else if let Some(error) = error {
         ("error", error)
     } else if !completed {
-        ("error", "Automation run ended before a final response.".to_owned())
+        (
+            "error",
+            "Automation run ended before a final response.".to_owned(),
+        )
     } else {
         ("done", reply)
     }
@@ -405,9 +409,11 @@ async fn finish(
             .find(|current| current.id == automation.id)
         {
             current.last_status = Some(status.to_owned());
+            current.last_error = (status == "error").then(|| summary.clone());
             let _ = store.save(&stored).await;
         }
     }
+    let error = (status == "error").then(|| summary.clone());
     let summary = summary.chars().take(200).collect::<String>();
     store.publish_event(serde_json::json!({
         "event":"routine.ran",
@@ -417,7 +423,8 @@ async fn finish(
         "status":status,
         "ts":now_ms() as f64 / 1000.0,
         "thread":thread_id,
-        "summary":summary
+        "summary":summary,
+        "error":error
     }));
     store.publish_event(serde_json::json!({
         "event":"automations.update",
@@ -444,12 +451,33 @@ mod tests {
 
     #[test]
     fn parses_each_schedule_form_and_rejects_invalid_inputs() {
-        assert!(matches!(Schedule::parse("daily 09:00"), Ok(Schedule::Daily(_))));
-        assert!(matches!(Schedule::parse("weekdays 09:00"), Ok(Schedule::Weekdays(_))));
-        assert!(matches!(Schedule::parse("weekly mon,wed 09:00"), Ok(Schedule::Weekly(_, _))));
-        assert_eq!(Schedule::parse("every 5 minutes"), Ok(Schedule::EveryMinutes(5)));
-        assert_eq!(Schedule::parse("every 2 hours"), Ok(Schedule::EveryHours(2)));
-        for invalid in ["daily 25:00", "weekly mon,nope 09:00", "every 4 minutes", "every 0 hours", "hourly"] {
+        assert!(matches!(
+            Schedule::parse("daily 09:00"),
+            Ok(Schedule::Daily(_))
+        ));
+        assert!(matches!(
+            Schedule::parse("weekdays 09:00"),
+            Ok(Schedule::Weekdays(_))
+        ));
+        assert!(matches!(
+            Schedule::parse("weekly mon,wed 09:00"),
+            Ok(Schedule::Weekly(_, _))
+        ));
+        assert_eq!(
+            Schedule::parse("every 5 minutes"),
+            Ok(Schedule::EveryMinutes(5))
+        );
+        assert_eq!(
+            Schedule::parse("every 2 hours"),
+            Ok(Schedule::EveryHours(2))
+        );
+        for invalid in [
+            "daily 25:00",
+            "weekly mon,nope 09:00",
+            "every 4 minutes",
+            "every 0 hours",
+            "hourly",
+        ] {
             assert!(Schedule::parse(invalid).is_err(), "{invalid}");
         }
     }
@@ -458,18 +486,27 @@ mod tests {
     fn next_run_covers_calendar_and_interval_schedules() {
         let now = at(New_York, "2024-03-08", "10:00");
         assert_eq!(
-            next_run(&Schedule::Daily(parse_time("09:00").expect("time")), now).expect("next").date_naive(),
+            next_run(&Schedule::Daily(parse_time("09:00").expect("time")), now)
+                .expect("next")
+                .date_naive(),
             NaiveDate::from_ymd_opt(2024, 3, 9).expect("date")
         );
         assert_eq!(
-            next_run(&Schedule::Weekdays(parse_time("09:00").expect("time")), now).expect("next").date_naive(),
+            next_run(&Schedule::Weekdays(parse_time("09:00").expect("time")), now)
+                .expect("next")
+                .date_naive(),
             NaiveDate::from_ymd_opt(2024, 3, 11).expect("date")
         );
         assert_eq!(
             next_run(
-                &Schedule::Weekly(vec![Weekday::Mon, Weekday::Wed], parse_time("09:00").expect("time")),
+                &Schedule::Weekly(
+                    vec![Weekday::Mon, Weekday::Wed],
+                    parse_time("09:00").expect("time")
+                ),
                 now
-            ).expect("next").date_naive(),
+            )
+            .expect("next")
+            .date_naive(),
             NaiveDate::from_ymd_opt(2024, 3, 11).expect("date")
         );
         assert_eq!(
@@ -513,6 +550,7 @@ mod tests {
             last_run: None,
             next_run: Some(next_run),
             last_status: None,
+            last_error: None,
         }
     }
 
@@ -520,7 +558,11 @@ mod tests {
     fn due_jobs_are_claimed_once_and_missed_runs_reschedule_without_catch_up() {
         let now = Local::now();
         let now_ms = u64::try_from(now.timestamp_millis()).expect("timestamp");
-        let mut jobs = vec![automation("every 5 minutes", true, now_ms.saturating_sub(86_400_000))];
+        let mut jobs = vec![automation(
+            "every 5 minutes",
+            true,
+            now_ms.saturating_sub(86_400_000),
+        )];
         let claimed = claim_due(&mut jobs, now);
         assert_eq!(claimed.len(), 1);
         assert!(jobs[0].next_run.is_some_and(|next| next > now_ms));
@@ -531,7 +573,11 @@ mod tests {
     fn paused_jobs_are_not_claimed() {
         let now = Local::now();
         let now_ms = u64::try_from(now.timestamp_millis()).expect("timestamp");
-        let mut jobs = vec![automation("every 5 minutes", false, now_ms.saturating_sub(1))];
+        let mut jobs = vec![automation(
+            "every 5 minutes",
+            false,
+            now_ms.saturating_sub(1),
+        )];
         assert!(claim_due(&mut jobs, now).is_empty());
     }
 
@@ -567,7 +613,45 @@ mod tests {
         assert_eq!(event["routine_id"], job.id);
         assert_eq!(event["status"], "needs_you");
         assert_eq!(event["thread"], "thread-1");
-        assert_eq!(event["summary"].as_str().expect("summary").chars().count(), 200);
-        assert_eq!(store.state.lock().await.automations[0].last_status.as_deref(), Some("needs_you"));
+        assert_eq!(
+            event["summary"].as_str().expect("summary").chars().count(),
+            200
+        );
+        assert_eq!(
+            store.state.lock().await.automations[0]
+                .last_status
+                .as_deref(),
+            Some("needs_you")
+        );
+    }
+
+    #[tokio::test]
+    async fn automation_errors_are_persisted_and_emitted_in_full() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let job = automation("every 5 minutes", true, 0);
+        store.state.lock().await.automations.push(job.clone());
+        let mut events = store.subscribe_events();
+        let error = "provider failed with a detailed diagnostic".repeat(20);
+        finish(
+            &store,
+            &job,
+            Some("thread-1".into()),
+            "error",
+            error.clone(),
+        )
+        .await;
+        let event = events.recv().await.expect("Needs event");
+        assert_eq!(
+            event["summary"].as_str().expect("summary").chars().count(),
+            200
+        );
+        assert_eq!(event["error"], error);
+        assert_eq!(
+            store.state.lock().await.automations[0]
+                .last_error
+                .as_deref(),
+            Some(error.as_str())
+        );
     }
 }

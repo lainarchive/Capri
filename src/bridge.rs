@@ -885,7 +885,23 @@ async fn dispatch(
         "models.options" => models_options(state, bot_param(request)?).await,
         "fallback.get" => fallback_get(state, bot_param(request)?).await,
         "fallback.set" => fallback_set(state, request).await,
-        "usage.read" => Ok(json!({"providers":[]})),
+        "voice.info" => Ok(crate::api::bridge_voice_info(state).await),
+        "voice.transcribe" => {
+            let data = request
+                .get("data_base64")
+                .and_then(Value::as_str)
+                .ok_or(("bad_request", "Audio data is required.".into()))?;
+            let mime = request
+                .get("mime")
+                .and_then(Value::as_str)
+                .ok_or(("bad_request", "Audio MIME type is required.".into()))?;
+            crate::api::bridge_voice_transcribe(state, data, mime)
+                .await
+                .map_err(|error| ("upstream", error))
+        }
+        "usage.read" => usage_read(state, request).await,
+        "panel.diff" => turn_diff(state, request).await,
+        "chat.undo" => undo_chat_turn(state, runtime, request).await,
         "commands.list" => Ok(json!({"commands":[
             {"name":"new","description":"Start a new chat","prefix":"/"},
             {"name":"model","description":"Change the model","prefix":"/"},
@@ -1012,9 +1028,18 @@ async fn dispatch(
         "apps.presets" => Ok(crate::apps::presets()),
         "apps.install" => {
             let input = crate::apps::InstallInput {
-                preset: request.get("preset").and_then(Value::as_str).map(str::to_owned),
-                name: request.get("name").and_then(Value::as_str).map(str::to_owned),
-                folder: request.get("folder").and_then(Value::as_str).map(str::to_owned),
+                preset: request
+                    .get("preset")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                name: request
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                folder: request
+                    .get("folder")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 env: request
                     .get("env")
                     .cloned()
@@ -1032,7 +1057,9 @@ async fn dispatch(
             let server = crate::apps::install(&state.store, input)
                 .await
                 .map_err(apps_bridge_error)?;
-            state.store.publish_event(json!({"event":"apps.update","bot":""}));
+            state
+                .store
+                .publish_event(json!({"event":"apps.update","bot":""}));
             Ok(json!({"id":server.id,"name":server.name}))
         }
         "apps.toggle" => {
@@ -1044,7 +1071,9 @@ async fn dispatch(
             crate::apps::toggle(&state.store, &id, enabled)
                 .await
                 .map_err(apps_bridge_error)?;
-            state.store.publish_event(json!({"event":"apps.update","bot":""}));
+            state
+                .store
+                .publish_event(json!({"event":"apps.update","bot":""}));
             Ok(json!({"id":id,"enabled":enabled}))
         }
         "apps.remove" => {
@@ -1052,7 +1081,9 @@ async fn dispatch(
             crate::apps::remove(&state.store, &id)
                 .await
                 .map_err(apps_bridge_error)?;
-            state.store.publish_event(json!({"event":"apps.update","bot":""}));
+            state
+                .store
+                .publish_event(json!({"event":"apps.update","bot":""}));
             Ok(json!({"id":id}))
         }
         "apps.tools" => {
@@ -1151,10 +1182,19 @@ async fn add_automation(state: &AppState, request: &Value) -> Result<Value, Brid
         .ok_or(("bad_request", "An automation schedule is required.".into()))?;
     let schedule = crate::automation::Schedule::parse(schedule_text)
         .map_err(|error| ("bad_request", error))?;
-    let mode = match request.get("mode").and_then(Value::as_str).unwrap_or("plan") {
+    let mode = match request
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("plan")
+    {
         "plan" => crate::automation::AutomationMode::Plan,
         "build" => crate::automation::AutomationMode::Build,
-        _ => return Err(("bad_request", "Automation mode must be plan or build.".into())),
+        _ => {
+            return Err((
+                "bad_request",
+                "Automation mode must be plan or build.".into(),
+            ));
+        }
     };
     let now = chrono::Local::now();
     let next_run = crate::automation::next_run_local(&schedule, now)
@@ -1177,6 +1217,7 @@ async fn add_automation(state: &AppState, request: &Value) -> Result<Value, Brid
         last_run: None,
         next_run,
         last_status: None,
+        last_error: None,
     };
     let id = automation.id.clone();
     stored.automations.push(automation.clone());
@@ -1185,7 +1226,9 @@ async fn add_automation(state: &AppState, request: &Value) -> Result<Value, Brid
         .save(&stored)
         .await
         .map_err(|error| ("internal", error.to_string()))?;
-    state.store.publish_event(json!({"event":"automations.update","bot":bot_id}));
+    state
+        .store
+        .publish_event(json!({"event":"automations.update","bot":bot_id}));
     Ok(json!({"automation":automation,"id":id}))
 }
 
@@ -1208,7 +1251,9 @@ async fn set_automation_enabled(
         .save(&stored)
         .await
         .map_err(|error| ("internal", error.to_string()))?;
-    state.store.publish_event(json!({"event":"automations.update","bot":bot}));
+    state
+        .store
+        .publish_event(json!({"event":"automations.update","bot":bot}));
     Ok(json!({"id":id,"enabled":enabled}))
 }
 
@@ -1303,6 +1348,7 @@ async fn thread_list(
             json!({
                 "thread":thread.id,
                 "title":thread.title,
+                "parent_thread_id":thread.parent_thread_id,
                 "cwd":thread.project_dir.as_deref().unwrap_or(""),
                 "started_at":thread.created_at as f64 / 1000.0,
                 "running":active.contains(&thread.id),
@@ -1427,7 +1473,20 @@ async fn thread_open(
         "running":runtime.inner.lock().await.active.contains(&thread.id),
         "model":route.map(|route| route.model.clone()).unwrap_or_default(),
         "provider":route.map(|route| route.provider_id.clone()).unwrap_or_default(),
-        "reasoning":""
+        "reasoning":"",
+        "mode":match thread.mode {
+            crate::store::Mode::Build => "build",
+            crate::store::Mode::Plan => "plan",
+            crate::store::Mode::Creator => "creator"
+        },
+        "todos":thread.todos.iter().map(|todo| json!({
+            "text":todo.text,
+            "status":match todo.status {
+                crate::store::TodoStatus::Pending => "pending",
+                crate::store::TodoStatus::InProgress => "in_progress",
+                crate::store::TodoStatus::Done => "completed"
+            }
+        })).collect::<Vec<_>>()
     }))
 }
 
@@ -1892,7 +1951,15 @@ async fn chat_open(state: &AppState, request: &Value) -> Result<Value, (&'static
     let result = json!({
         "session_id":session,"messages":messages,"running":false,
         "model":model,"provider":provider,"reasoning":"","reasoning_wire":"",
-        "mode":match thread.mode { Mode::Build => "build", Mode::Plan => "plan", Mode::Creator => "creator" }
+        "mode":match thread.mode { Mode::Build => "build", Mode::Plan => "plan", Mode::Creator => "creator" },
+        "todos":thread.todos.iter().map(|todo| json!({
+            "text":todo.text,
+            "status":match todo.status {
+                crate::store::TodoStatus::Pending => "pending",
+                crate::store::TodoStatus::InProgress => "in_progress",
+                crate::store::TodoStatus::Done => "completed"
+            }
+        })).collect::<Vec<_>>()
     });
     state
         .store
@@ -1983,6 +2050,27 @@ fn translate_core_event(
             if !ok {
                 value["error"] = json!(text("output"));
             }
+            vec![value]
+        }
+        "tool_diff" => {
+            let mut value = event("tool.diff");
+            value["tool_id"] = source.get("id").cloned().unwrap_or(Value::Null);
+            value["files"] = source.get("files").cloned().unwrap_or_else(|| json!([]));
+            vec![value]
+        }
+        "plan" => {
+            let mut value = event("plan");
+            value["items"] = source.get("items").cloned().unwrap_or_else(|| json!([]));
+            vec![value]
+        }
+        "thread_added" => {
+            let mut value = event("thread.added");
+            value["thread"] = source.get("thread").cloned().unwrap_or(Value::Null);
+            value["title"] = source.get("title").cloned().unwrap_or(Value::Null);
+            value["parent_thread_id"] = source
+                .get("parent_thread_id")
+                .cloned()
+                .unwrap_or(Value::Null);
             vec![value]
         }
         "approval" => {
@@ -2101,6 +2189,193 @@ fn changes_to_diff(changes: &[Value]) -> Value {
     )
 }
 
+async fn turn_diff(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let bot = bot_param(request)?;
+    let thread_id = crate::bridge::chat_thread_id(
+        state,
+        &bot,
+        request.get("session").and_then(Value::as_str),
+        false,
+    )
+    .await?;
+    let (thread, turn_id) = {
+        let stored = state.store.state.lock().await;
+        let thread = stored
+            .threads
+            .iter()
+            .find(|thread| thread.id == thread_id)
+            .cloned()
+            .ok_or(("not_found", "Chat not found.".into()))?;
+        let turn_id = request
+            .get("turn_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                thread
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == "user")
+                    .map(|message| message.id.clone())
+            })
+            .ok_or(("not_found", "No turn is available.".into()))?;
+        (thread, turn_id)
+    };
+    let files = crate::checkpoint::turn_diff(state.store.data_dir(), &thread.id, &turn_id)
+        .await
+        .map_err(|error| ("internal", error.to_string()))?;
+    Ok(json!({
+        "path":thread.project_dir.as_deref().unwrap_or(""),
+        "branch":"",
+        "repo":"",
+        "scope":"turn",
+        "files":[],
+        "patch":"",
+        "truncated":false,
+        "turn_id":turn_id,
+        "turn_files":files
+    }))
+}
+
+async fn undo_chat_turn(
+    state: &AppState,
+    runtime: &BridgeRuntime,
+    request: &Value,
+) -> Result<Value, BridgeError> {
+    let bot = bot_param(request)?;
+    let thread_id = crate::bridge::chat_thread_id(
+        state,
+        &bot,
+        request.get("session").and_then(Value::as_str),
+        false,
+    )
+    .await?;
+    if runtime.inner.lock().await.active.contains(&thread_id) {
+        return Err(("busy", "Stop the chat before undoing a turn.".into()));
+    }
+    let (thread, turn_id) = {
+        let stored = state.store.state.lock().await;
+        let thread = stored
+            .threads
+            .iter()
+            .find(|thread| thread.id == thread_id)
+            .cloned()
+            .ok_or(("not_found", "Chat not found.".into()))?;
+        let turn_id = request
+            .get("turn_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                thread
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == "user")
+                    .map(|message| message.id.clone())
+            })
+            .ok_or(("not_found", "No turn is available to undo.".into()))?;
+        if !thread
+            .messages
+            .iter()
+            .any(|message| message.id == turn_id && message.role == "user")
+        {
+            return Err(("not_found", "Turn not found.".into()));
+        }
+        (thread, turn_id)
+    };
+    let project_dir = thread
+        .project_dir
+        .as_deref()
+        .ok_or(("bad_request", "This chat has no project folder.".into()))?;
+    let force = request
+        .get("force")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let result = crate::checkpoint::undo_turn(
+        state.store.data_dir(),
+        &thread.id,
+        &turn_id,
+        project_dir,
+        force,
+    )
+    .await
+    .map_err(|error| {
+        let code = match error {
+            crate::Error::Busy(_) => "busy",
+            crate::Error::Invalid(_) => "bad_request",
+            _ => "internal",
+        };
+        (code, error.to_string())
+    })?;
+    Ok(json!({"turn_id":turn_id,"files":result.files}))
+}
+
+async fn usage_read(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let Some(bot) = request.get("bot").and_then(Value::as_str) else {
+        return Ok(json!({"providers":[],"context":null}));
+    };
+    let thread_id = crate::bridge::chat_thread_id(
+        state,
+        bot,
+        request.get("session").and_then(Value::as_str),
+        false,
+    )
+    .await?;
+    let stored = state.store.state.lock().await;
+    let Some(thread) = stored.threads.iter().find(|thread| thread.id == thread_id) else {
+        return Ok(json!({"providers":[],"context":null}));
+    };
+    let context_length = thread
+        .route
+        .first()
+        .and_then(|route| stored.model_context_lengths.get(&route.provider_id))
+        .and_then(|models| {
+            thread
+                .route
+                .first()
+                .and_then(|route| models.get(&route.model))
+        })
+        .copied();
+    Ok(json!({
+        "providers":[],
+        "context":context_meter(thread, context_length)
+    }))
+}
+
+fn context_meter(thread: &crate::store::Thread, context_length: Option<u64>) -> Value {
+    let input_tokens = thread
+        .messages
+        .iter()
+        .filter_map(|message| message.usage)
+        .fold(0u64, |total, usage| total.saturating_add(usage.input));
+    let output_tokens = thread
+        .messages
+        .iter()
+        .filter_map(|message| message.usage)
+        .fold(0u64, |total, usage| total.saturating_add(usage.output));
+    let last_prompt_tokens = thread
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "assistant")
+        .and_then(|message| message.usage)
+        .map_or(0, |usage| usage.input);
+    let percent = context_length.map(|length| {
+        if length == 0 {
+            0
+        } else {
+            ((u128::from(last_prompt_tokens) * 100) / u128::from(length)).min(100) as u64
+        }
+    });
+    json!({
+        "input_tokens":input_tokens,
+        "output_tokens":output_tokens,
+        "last_prompt_tokens":last_prompt_tokens,
+        "context_length":context_length,
+        "percent":percent
+    })
+}
+
 fn mode_command(name: &str) -> (Mode, &'static str) {
     match name {
         "plan" => (Mode::Plan, "Plan"),
@@ -2136,6 +2411,46 @@ mod tests {
         assert_eq!(mode_command("creator").1, "Creator");
         assert_eq!(mode_command("plan").1, "Plan");
         assert_eq!(mode_command("build").1, "Build");
+    }
+
+    #[test]
+    fn context_meter_counts_tokens_and_omits_percentage_without_a_window() {
+        let mut thread = crate::store::Thread::new("Thread".into(), None, Vec::new());
+        for (id, role, input, output) in [
+            ("user", "user", None, None),
+            ("assistant-1", "assistant", Some(120), Some(30)),
+            ("assistant-2", "assistant", Some(80), Some(20)),
+        ] {
+            thread.messages.push(crate::store::ChatMessage {
+                id: id.into(),
+                role: role.into(),
+                content: String::new(),
+                provider_id: None,
+                provider_name: None,
+                model: None,
+                duration_ms: None,
+                notes: Vec::new(),
+                tools: Vec::new(),
+                usage: input
+                    .zip(output)
+                    .map(|(input, output)| crate::store::Usage { input, output }),
+                attachments: Vec::new(),
+                images: Vec::new(),
+                changes: Vec::new(),
+                kind: None,
+                created_at: 0,
+            });
+        }
+        let with_window = context_meter(&thread, Some(1000));
+        assert_eq!(with_window["input_tokens"], 200);
+        assert_eq!(with_window["output_tokens"], 50);
+        assert_eq!(with_window["last_prompt_tokens"], 80);
+        assert_eq!(with_window["context_length"], 1000);
+        assert_eq!(with_window["percent"], 8);
+        let without_window = context_meter(&thread, None);
+        assert_eq!(without_window["context_length"], Value::Null);
+        assert_eq!(without_window["percent"], Value::Null);
+        assert_eq!(without_window["last_prompt_tokens"], 80);
     }
 
     async fn mock_chat_state(

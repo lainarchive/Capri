@@ -114,6 +114,7 @@ export function AutomationsPage() {
                         <span className={`automation-status${automation.enabled ? " on" : ""}`}>{automation.last_status ?? (automation.enabled ? t("auto.statusScheduled") : t("auto.statusPaused"))}</span>
                       </div>
                       <p>{automation.prompt}</p>
+                      {automation.last_error && <p className="automation-error" role="alert" data-testid={`automation-error-${automation.id}`}>{automation.last_error}</p>}
                       <div className="automation-meta">
                         <span>{owner?.display_name ?? automation.bot}</span>
                         <span>{automation.schedule}</span>
