@@ -1,6 +1,6 @@
 //! Closing the window keeps omher running (Settings › General "When the window closes", on by default): the close
 //! (red button, Alt+F4, ⌘W reaching the window) hides the window instead, and a tray / menu bar icon offers
-//! "Open Relay", "Report a problem…" and "Quit Relay". The terminal processes keep running while the window is hidden.
+//! "Open Capri", "Report a problem…" and "Quit Capri". The terminal processes keep running while the window is hidden.
 //! Real quits stay real: ⌘Q, the app menu's Quit, the tray's Quit and the updater's restart all go through the
 //! normal exit (`RunEvent::Exit` in lib.rs), which stops the bridge and kills every pty. With the setting off, the
 //! close quits as before.
@@ -67,7 +67,7 @@ pub fn item(id: &str) -> Item {
     }
 }
 
-/// Show and focus the main window (tray click, "Open Relay", the Dock icon, a second launch).
+/// Show and focus the main window (tray click, "Open Capri", the Dock icon, a second launch).
 pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -91,12 +91,12 @@ pub fn window_event<R: Runtime>(window: &tauri::Window<R>, event: &WindowEvent) 
 pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-    let open = MenuItem::with_id(app, OPEN_ID, "Open Relay", true, None::<&str>)?;
+    let open = MenuItem::with_id(app, OPEN_ID, "Open Capri", true, None::<&str>)?;
     let report = MenuItem::with_id(app, REPORT_ID, "Report a problem…", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, QUIT_ID, "Quit Relay", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, QUIT_ID, "Quit Capri", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &report, &PredefinedMenuItem::separator(app)?, &quit])?;
     let mut b = TrayIconBuilder::with_id("omher-tray")
-        .tooltip("Relay")
+        .tooltip("Capri")
         .menu(&menu)
         // macOS: a click opens the menu (the menu bar way); Windows and Linux: a click opens the window
         .show_menu_on_left_click(cfg!(target_os = "macos"))

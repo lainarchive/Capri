@@ -2873,7 +2873,7 @@ mod tests {
     async fn host_guard_rejects_external_hosts_and_allows_loopback_and_configured_hosts() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let store = Store::open(directory.path()).await.expect("store");
-        let app = router(store, vec!["relay.example".into()]).expect("router");
+        let app = router(store, vec!["capri.example".into()]).expect("router");
 
         assert_eq!(
             request_health(app.clone(), Some("evil.example")).await,
@@ -2888,7 +2888,7 @@ mod tests {
             StatusCode::OK
         );
         assert_eq!(
-            request_health(app.clone(), Some("relay.example:5173")).await,
+            request_health(app.clone(), Some("capri.example:5173")).await,
             StatusCode::OK
         );
         assert_eq!(
@@ -3711,7 +3711,7 @@ mod tests {
             app,
             "POST",
             "/api/threads/thread/shell",
-            Some(json!({"command":"echo relay-shell"})),
+            Some(json!({"command":"echo capri-shell"})),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -3720,7 +3720,7 @@ mod tests {
         assert_eq!(message["role"], "user");
         assert_eq!(message["kind"], "shell");
         assert!(message["content"].as_str().is_some_and(|text| {
-            text.starts_with("$ echo relay-shell\n") && text.contains("relay-shell")
+            text.starts_with("$ echo capri-shell\n") && text.contains("capri-shell")
         }));
         let stored = store.state.lock().await;
         let saved = serde_json::to_value(&stored.threads[0].messages[0]).expect("stored message");

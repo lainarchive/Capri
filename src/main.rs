@@ -1,26 +1,26 @@
 use std::{error::Error, net::SocketAddr, path::PathBuf};
 
-use relay::server;
+use capri::server;
 use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() {
     if let Err(error) = run().await {
-        eprintln!("Relay failed: {error}");
+        eprintln!("Capri failed: {error}");
         std::process::exit(1);
     }
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
-    let access_token = parse_access_token(std::env::var("RELAY_TOKEN").ok())?;
-    let address = std::env::var("RELAY_ADDR")
+    let access_token = parse_access_token(std::env::var("CAPRI_TOKEN").ok())?;
+    let address = std::env::var("CAPRI_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:8787".into())
         .parse::<SocketAddr>()?;
     let data_dir = server::default_data_dir()?;
-    let web_dir = std::env::var_os("RELAY_WEB_DIR")
+    let web_dir = std::env::var_os("CAPRI_WEB_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("./web/dist"));
-    let allowed_hosts = std::env::var("RELAY_ALLOWED_HOSTS")
+    let allowed_hosts = std::env::var("CAPRI_ALLOWED_HOSTS")
         .unwrap_or_default()
         .split(',')
         .map(str::trim)
@@ -29,7 +29,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .collect();
     let app = server::app(&data_dir, &web_dir, allowed_hosts, access_token).await?;
     let listener = TcpListener::bind(address).await?;
-    println!("Relay listening on http://{address}");
+    println!("Capri listening on http://{address}");
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -38,7 +38,7 @@ fn parse_access_token(value: Option<String>) -> Result<Option<String>, std::io::
     match value {
         Some(token) if token.trim().is_empty() => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "RELAY_TOKEN is empty",
+            "CAPRI_TOKEN is empty",
         )),
         value => Ok(value),
     }
@@ -56,6 +56,6 @@ mod tests {
     #[test]
     fn empty_access_token_fails() {
         let error = parse_access_token(Some(" \t ".into())).unwrap_err();
-        assert_eq!(error.to_string(), "RELAY_TOKEN is empty");
+        assert_eq!(error.to_string(), "CAPRI_TOKEN is empty");
     }
 }

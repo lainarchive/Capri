@@ -1,7 +1,7 @@
 //! Which agent CLI runs in the foreground of a terminal session, so the session's row can show that CLI's mark.
 //!
 //! The classification is pure ([`agent_for_exe`], [`agent_for_process`]) and reads the agent tables that decide
-//! what Relay starts (`sessions::AGENTS`, `sessions::LAYOUTS`, `acp_agents::ACP_LIST`) plus the few CLIs people run
+//! what Capri starts (`sessions::AGENTS`, `sessions::LAYOUTS`, `acp_agents::ACP_LIST`) plus the few CLIs people run
 //! themselves ([`OTHER_PROGRAMS`], [`OTHER_PACKAGES`]). [`Probe`] reads one process (unix: the terminal's foreground
 //! process group leader; Windows: the session program's process tree, `outermost_agent`) with no shelling out; the
 //! per-session poller is `Sessions::watch_foreground`. A shell, an unknown program, or a name that other programs share
@@ -12,7 +12,7 @@ use std::path::Path;
 use crate::acp_agents::ACP_LIST;
 use crate::sessions::{holds, parts_of, AGENTS, LAYOUTS};
 
-/// CLIs Relay does not start itself but a person runs in a terminal: program name -> mark id.
+/// CLIs Capri does not start itself but a person runs in a terminal: program name -> mark id.
 const OTHER_PROGRAMS: [(&str, &str); 4] = [("cursor-agent", "cursor"), ("amp", "amp"), ("goose", "goose"), ("aider", "aider")];
 
 /// npm / bun packages of agents without a [`LAYOUTS`] row: `node_modules/<package>` in a program's real path.

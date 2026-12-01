@@ -56,7 +56,7 @@ try {
 // added in 0.2.8, show their full install lines under More agents; copying is text only and installs nothing. Chat
 // agents answer their first message with the preview note; oh-my-hermes opens a staged folder chat of the current
 // bot (host.ts folder.open; the story answers it). A session in the agent's own terminal is held back (guard.ts).
-w.__omherMockAgents = ["claude", "codex", "omh"];
+w.__omherMockAgents = ["claude", "codex", "pi"];
 // TERMINALS (0.2.12): the staged folder's git branch on its header.
 w.__omherBranches = { "/Users/you/code/web-app": "feature/search-filters" };
 // Tasks (0.2.12): the in-page task host's staged GitHub issues and pull requests for acme/web-app (the desktop app

@@ -80,7 +80,7 @@ describe("what a card offers for each state", () => {
     expect(card(mcp(app("asana", "available", "oauth", ["DEMO_SECRET"])))).toContain("Asks for DEMO_SECRET");
     expect(card(mcp(app("asana", "installed", "oauth", ["DEMO_SECRET"])))).not.toContain("Asks for");
     const s = card({ kind: "skill", tier: "work", skill: skill("google-workspace", "available") });
-    expect(s).toContain("Ships with Relay");
+    expect(s).toContain("Ships with Capri");
     expect(s).toContain("Skill");
     expect(buttons(s)).toEqual([]);
     expect(card({ kind: "skill", tier: "work", skill: skill("obsidian", "disabled") })).toContain("Turned off");

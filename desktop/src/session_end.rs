@@ -816,7 +816,7 @@ mod tests {
         ("agent_chat.rs", "command_for", Site::Gated),
         ("agent_state.rs", "run_list", Site::Gated),
         ("appimage.rs", "open", Site::Gated),
-        ("claude_usage.rs", "run_user", Site::Allowed("the status line relay: a Relay process Claude Code starts, not the app, and it holds no state that ends")),
+        ("claude_usage.rs", "run_user", Site::Allowed("the status line capri: a Capri process Claude Code starts, not the app, and it holds no state that ends")),
         ("dsh_chat.rs", "command_with", Site::Gated),
         ("file_links.rs", "open_link", Site::Gated),
         ("folder_open.rs", "open_terminal", Site::Gated),

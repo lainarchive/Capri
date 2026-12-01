@@ -1048,27 +1048,27 @@ pub fn terminal_keeper(args: &[std::ffi::OsString]) -> Option<i32> {
     keep::keeper_main(args)
 }
 
-/// `omher --statusline-relay <account>` (a TERMINALS Claude Code's status line, `claude_usage.rs`): records the usage
+/// `omher --statusline-capri <account>` (a TERMINALS Claude Code's status line, `claude_usage.rs`): records the usage
 /// Claude Code reports, runs the person's own status line and returns its exit code. No app start-up happens.
-pub fn statusline_relay(args: &[std::ffi::OsString]) -> Option<i32> {
-    if args.get(1)?.to_str()? != claude_usage::RELAY_FLAG {
+pub fn statusline_capri(args: &[std::ffi::OsString]) -> Option<i32> {
+    if args.get(1)?.to_str()? != claude_usage::CAPRI_FLAG {
         return None;
     }
-    Some(claude_usage::relay_main(args))
+    Some(claude_usage::capri_main(args))
 }
 
-/// `omher --claude-hook-relay` (a TERMINALS Claude Code's hooks, `claude_hooks.rs`, rule 66): keeps the event's name,
+/// `omher --claude-hook-capri` (a TERMINALS Claude Code's hooks, `claude_hooks.rs`, rule 66): keeps the event's name,
 /// the conversation id, a permission request's tool name and the time, prints nothing and exits 0. No app start-up
 /// happens.
-pub fn claude_hook_relay(args: &[std::ffi::OsString]) -> Option<i32> {
+pub fn claude_hook_capri(args: &[std::ffi::OsString]) -> Option<i32> {
     if args.get(1)?.to_str()? != claude_hooks::HOOK_FLAG {
         return None;
     }
-    Some(claude_hooks::relay_main())
+    Some(claude_hooks::capri_main())
 }
 
-fn start_relay_server<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(String, u16), Box<dyn std::error::Error>> {
-    let data_dir = relay::server::default_data_dir()?;
+fn start_capri_server<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(String, u16), Box<dyn std::error::Error>> {
+    let data_dir = capri::server::default_data_dir()?;
     let resource_dir = app.path().resource_dir()?;
     let bundled_web = resource_dir.join("web");
     #[cfg(debug_assertions)]
@@ -1088,7 +1088,7 @@ fn start_relay_server<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(String, 
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
     let token = Uuid::new_v4().to_string();
-    let router = tauri::async_runtime::block_on(relay::server::app(
+    let router = tauri::async_runtime::block_on(capri::server::app(
         &data_dir,
         &web_dir,
         Vec::new(),
@@ -1100,13 +1100,13 @@ fn start_relay_server<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(String, 
         let listener = match tokio::net::TcpListener::from_std(listener) {
             Ok(listener) => listener,
             Err(error) => {
-                eprintln!("Relay server failed: {error}");
+                eprintln!("Capri server failed: {error}");
                 handle.exit(1);
                 return;
             }
         };
         if let Err(error) = axum::serve(listener, router).await {
-            eprintln!("Relay server failed: {error}");
+            eprintln!("Capri server failed: {error}");
             handle.exit(1);
         }
     });
@@ -1255,7 +1255,7 @@ pub fn run() {
                 }
             }
             // the main window, made at the frame it was left at (tauri.conf.json does not make it: window_state.rs)
-            let (url, port) = start_relay_server(app.handle())?;
+            let (url, port) = start_capri_server(app.handle())?;
             window_state::make_main(app.handle(), user_home().ok(), url.parse()?, port)?;
             // Linux: WebKitGTK's media capture is off until the webview's `enable-media-stream` is on (rule 54)
             #[cfg(target_os = "linux")]
@@ -1275,7 +1275,7 @@ pub fn run() {
             if let Err(e) = tray::build(app.handle()) {
                 // no tray (a Linux desktop without one): the close quits, as before
                 app.state::<tray::TrayState>().set_hides(false);
-                eprintln!("Relay: no tray icon: {e}");
+                eprintln!("Capri: no tray icon: {e}");
             }
             // omher://terminal/<id> links: the one omher was opened with, and each one after
             app.manage(term_link::TermLinks);
@@ -1307,7 +1307,7 @@ pub fn run() {
     let app = match app {
         Ok(app) => app,
         Err(error) => {
-            eprintln!("Relay failed to start: {error}");
+            eprintln!("Capri failed to start: {error}");
             return;
         }
     };
@@ -1393,10 +1393,10 @@ mod tests {
     }
 
     #[test]
-    fn only_the_relay_flag_as_the_first_argument_skips_the_app() {
+    fn only_the_capri_flag_as_the_first_argument_skips_the_app() {
         let args = |a: &[&str]| a.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
-        for other in [&["omher"][..], &["omher", "omher://terminal/abcdefgh23"], &["omher", "--statusline-relayx"], &["omher", "x", "--statusline-relay"]] {
-            assert_eq!(super::statusline_relay(&args(other)), None, "{other:?}");
+        for other in [&["omher"][..], &["omher", "omher://terminal/abcdefgh23"], &["omher", "--statusline-caprix"], &["omher", "x", "--statusline-capri"]] {
+            assert_eq!(super::statusline_capri(&args(other)), None, "{other:?}");
         }
     }
 

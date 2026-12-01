@@ -225,8 +225,8 @@ describe("verifySignature", () => {
   it("decodes the key omher pins today", () => {
     const conf = JSON.parse(readFileSync(new URL("../../desktop/tauri.conf.json", import.meta.url), "utf8"));
     const cfg = readUpdaterConfig(conf);
-    expect(cfg.repo).toBe("lainarchive/relay-workspace");
-    expect(cfg.endpoint).toBe("https://github.com/lainarchive/relay-workspace/releases/latest/download/latest.json");
+    expect(cfg.repo).toBe("lainarchive/capri");
+    expect(cfg.endpoint).toBe("https://github.com/lainarchive/capri/releases/latest/download/latest.json");
     // the pinned key is not the test key, so a fixture can never verify as an omher build
     expect(() => verifySignature(PAYLOAD, SIG, cfg.pubkey)).toThrow(/pins key/);
   });

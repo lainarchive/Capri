@@ -1,10 +1,10 @@
 [package]
-name = "relay-desktop"
+name = "capri-desktop"
 version = "0.2.0"
 edition = "2021"
 
 [lib]
-name = "relay_desktop"
+name = "capri_desktop"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
@@ -12,7 +12,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
-relay = { package = "relay-workspace", path = ".." }
+capri = { package = "capri", path = ".." }
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -31,7 +31,7 @@ tauri-plugin-process = "2"
 tokio = { version = "1", default-features = false, features = ["net", "rt-multi-thread"] }
 uuid = { version = "1", features = ["v4"] }
 url = "2"
-# relay://terminal/<id> links: the OS hands them to Relay (term_link.rs takes only that shape)
+# capri://terminal/<id> links: the OS hands them to Capri (term_link.rs takes only that shape)
 tauri-plugin-deep-link = "2"
 # Settings › Terminal › Import from…: iTerm2 / Apple Terminal prefs (term_import.rs); already in the tree via tauri
 plist = "1"
@@ -53,7 +53,7 @@ ring = "0.17"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# Windows and Linux: a link opened while Relay runs starts a second Relay; this hands its link to the first one.
+# Windows and Linux: a link opened while Capri runs starts a second Capri; this hands its link to the first one.
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 

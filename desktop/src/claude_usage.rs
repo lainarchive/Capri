@@ -5,10 +5,10 @@
 //! * a chat session's stream-json `rate_limit_event` (`rate_limit_info.unifiedWindows.<window>.utilization`, 0..1),
 //!   read by the chat spawner ([`UsageTap`] in agent_chat.rs), on every system;
 //! * the JSON a TERMINALS Claude Code hands its status line command on stdin (`rate_limits.<window>.used_percentage`,
-//!   0..100), on macOS and on Linux outside an AppImage only ([`RelayHost::enabled`]), and only for a person who has
+//!   0..100), on macOS and on Linux outside an AppImage only ([`CapriHost::enabled`]), and only for a person who has
 //!   a status line of their own ([`terminal_args`]). There omher starts an interactive Claude Code with `--settings`
-//!   whose `statusLine` runs this binary as a relay
-//!   (`omher --statusline-relay <account>`, [`relay_main`]): it records the `rate_limits` part, then runs the person's
+//!   whose `statusLine` runs this binary as a capri
+//!   (`omher --statusline-capri <account>`, [`capri_main`]): it records the `rate_limits` part, then runs the person's
 //!   own `statusLine` command (resolved as Claude Code resolves it) with the same stdin and prints its output
 //!   unchanged. Without a status line of their own, on Windows and inside an AppImage, no `--settings` is added.
 //!
@@ -25,8 +25,8 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
-/// The first argument that turns the omher binary into the status line relay (checked in `main` before Tauri starts).
-pub const RELAY_FLAG: &str = "--statusline-relay";
+/// The first argument that turns the omher binary into the status line capri (checked in `main` before Tauri starts).
+pub const CAPRI_FLAG: &str = "--statusline-capri";
 /// The account name of Claude Code's own login on this computer (no `CLAUDE_CONFIG_DIR` from omher).
 pub const DEFAULT_ACCOUNT: &str = "default";
 /// A temporary record file older than this was left by a write that never finished, and is removed.
@@ -220,7 +220,7 @@ pub fn record_chat_line(home: &Path, account: &str, line: &str) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// TERMINALS: the status line relay (macOS, and Linux outside an AppImage)
+// TERMINALS: the status line capri (macOS, and Linux outside an AppImage)
 // ---------------------------------------------------------------------------------------------
 
 fn read_settings(path: &Path) -> Option<Map<String, Value>> {
@@ -260,15 +260,15 @@ pub fn user_status_line(project: Option<&Path>, config_dir: &Path) -> Option<Map
     }
     let line = line?;
     let command = line.get("command").and_then(Value::as_str).unwrap_or("");
-    // a line that is omher's own relay would only call itself
-    if command.trim().is_empty() || command.contains(RELAY_FLAG) {
+    // a line that is omher's own capri would only call itself
+    if command.trim().is_empty() || command.contains(CAPRI_FLAG) {
         return None;
     }
     Some(line)
 }
 
 /// One word for `sh`, quoted the way Claude Code quotes (plain when it is all `[A-Za-z0-9_./:=@+,-]`, `''` when
-/// empty, else single quotes with `'` as `'"'"'`). The hook relay's command is quoted the same way (claude_hooks.rs).
+/// empty, else single quotes with `'` as `'"'"'`). The hook capri's command is quoted the same way (claude_hooks.rs).
 pub(crate) fn sh_quote(s: &str) -> String {
     if s.is_empty() {
         return "''".into();
@@ -279,7 +279,7 @@ pub(crate) fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
 }
 
-/// The `--settings` JSON a TERMINALS Claude Code starts with: a `statusLine` that runs the relay at `exe` for
+/// The `--settings` JSON a TERMINALS Claude Code starts with: a `statusLine` that runs the capri at `exe` for
 /// `account`, with the person's own padding (a non-negative integer), refresh interval (a number of at least 1) and
 /// vim-indicator choice (a boolean) from `user`, so the line looks the same; any other value is dropped. `None` for an
 /// account name omher does not give.
@@ -289,7 +289,7 @@ pub fn terminal_settings(exe: &Path, account: &str, user: Option<&Map<String, Va
     }
     let mut line = Map::new();
     line.insert("type".into(), json!("command"));
-    line.insert("command".into(), json!(format!("{} {RELAY_FLAG} {account}", sh_quote(&exe.to_string_lossy()))));
+    line.insert("command".into(), json!(format!("{} {CAPRI_FLAG} {account}", sh_quote(&exe.to_string_lossy()))));
     let get = |k: &str| user.and_then(|u| u.get(k));
     if let Some(p) = get("padding").and_then(Value::as_u64) {
         line.insert("padding".into(), json!(p));
@@ -307,8 +307,8 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
-/// Where a TERMINALS Claude Code runs, for the relay: the home folder, this executable, and the system.
-pub struct RelayHost {
+/// Where a TERMINALS Claude Code runs, for the capri: the home folder, this executable, and the system.
+pub struct CapriHost {
     pub home: Option<PathBuf>,
     pub exe: Option<PathBuf>,
     /// omher's own `CLAUDE_CONFIG_DIR`, which a session without an omher account inherits.
@@ -317,9 +317,9 @@ pub struct RelayHost {
     pub appimage: bool,
 }
 
-impl RelayHost {
-    pub fn current() -> RelayHost {
-        RelayHost {
+impl CapriHost {
+    pub fn current() -> CapriHost {
+        CapriHost {
             home: home_dir(),
             exe: std::env::current_exe().ok(),
             claude_config: std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()).map(PathBuf::from),
@@ -329,7 +329,7 @@ impl RelayHost {
     }
 
     /// macOS, and Linux outside an AppImage. Windows (cmd.exe and PowerShell quoting, Git Bash or WSL's `bash`, a GUI
-    /// executable) and an AppImage (its image mounted again on every refresh) get no relay.
+    /// executable) and an AppImage (its image mounted again on every refresh) get no capri.
     pub fn enabled(&self) -> bool {
         !self.windows && !self.appimage
     }
@@ -346,12 +346,12 @@ fn config_dir(home: &Path, account_env: &[(String, String)], inherited: Option<&
         .unwrap_or_else(|| home.join(".claude"))
 }
 
-/// The arguments a TERMINALS session of `agent_id` in `cwd` with `account_env` gets for the relay: `--settings <json>`
-/// (the flag, then the JSON as one argument) only for Claude Code, on a system where the relay runs, when the person
-/// already has a status line of their own, resolved as the relay resolves it ([`user_status_line`]). Without one
+/// The arguments a TERMINALS session of `agent_id` in `cwd` with `account_env` gets for the capri: `--settings <json>`
+/// (the flag, then the JSON as one argument) only for Claude Code, on a system where the capri runs, when the person
+/// already has a status line of their own, resolved as the capri resolves it ([`user_status_line`]). Without one
 /// nothing is added, so nothing on screen changes (Claude Code keeps a row for any configured status line, even an
 /// empty one), and that session's usage is recorded from chats only.
-pub fn terminal_args(agent_id: &str, cwd: &Path, account_env: &[(String, String)], host: &RelayHost) -> Vec<OsString> {
+pub fn terminal_args(agent_id: &str, cwd: &Path, account_env: &[(String, String)], host: &CapriHost) -> Vec<OsString> {
     if agent_id != "claude" || !host.enabled() {
         return Vec::new();
     }
@@ -380,7 +380,7 @@ pub fn with_shell_prefix(prefix: Option<&str>, command: &str) -> String {
 }
 
 /// Run the person's status line `command` with `input` on stdin, as Claude Code would (`/bin/sh -c`, after
-/// `CLAUDE_CODE_SHELL_PREFIX` when set): its stdout and exit code (stderr goes where the relay's goes). `None` when the
+/// `CLAUDE_CODE_SHELL_PREFIX` when set): its stdout and exit code (stderr goes where the capri's goes). `None` when the
 /// shell could not start.
 pub fn run_user(command: &str, input: &[u8], prefix: Option<&str>) -> Option<(Vec<u8>, i32)> {
     let mut cmd = Command::new("/bin/sh");
@@ -402,10 +402,10 @@ pub fn run_user(command: &str, input: &[u8], prefix: Option<&str>) -> Option<(Ve
     Some((out, code))
 }
 
-/// The relay itself: record `input`'s `rate_limits` for `account` (none without a valid account, and never failing
+/// The capri itself: record `input`'s `rate_limits` for `account` (none without a valid account, and never failing
 /// the line), then run the person's own status line command, resolved for the input's project, with the same input.
 /// Its output and exit code, or nothing and 0 when they have no status line.
-pub fn relay(input: &[u8], home: &Path, account: Option<&str>, config_dir: &Path, cwd: Option<&Path>, prefix: Option<&str>) -> (Vec<u8>, i32) {
+pub fn capri(input: &[u8], home: &Path, account: Option<&str>, config_dir: &Path, cwd: Option<&Path>, prefix: Option<&str>) -> (Vec<u8>, i32) {
     let parsed = serde_json::from_slice::<Value>(input).ok();
     if let (Some(v), Some(account)) = (&parsed, account.filter(|a| valid_account(a))) {
         let (v, home, account) = (v.clone(), home.to_path_buf(), account.to_string());
@@ -428,9 +428,9 @@ pub fn relay(input: &[u8], home: &Path, account: Option<&str>, config_dir: &Path
     run_user(command, input, prefix).unwrap_or((Vec::new(), 1))
 }
 
-/// `omher --statusline-relay <account>`: read stdin, [`relay`], print what the person's command printed, exit with its
+/// `omher --statusline-capri <account>`: read stdin, [`capri`], print what the person's command printed, exit with its
 /// code. Runs before any app start-up. An account omher does not give records nothing; the line still runs.
-pub fn relay_main(args: &[OsString]) -> i32 {
+pub fn capri_main(args: &[OsString]) -> i32 {
     let mut input = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut input);
     let account = args.get(2).and_then(|a| a.to_str());
@@ -438,7 +438,7 @@ pub fn relay_main(args: &[OsString]) -> i32 {
     let config = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(".claude"));
     let cwd = std::env::current_dir().ok();
     let prefix = std::env::var("CLAUDE_CODE_SHELL_PREFIX").ok();
-    let (out, code) = relay(&input, &home, account, &config, cwd.as_deref(), prefix.as_deref());
+    let (out, code) = capri(&input, &home, account, &config, cwd.as_deref(), prefix.as_deref());
     let mut stdout = std::io::stdout();
     let _ = stdout.write_all(&out);
     let _ = stdout.flush();
@@ -460,8 +460,8 @@ mod tests {
         serde_json::from_str(&std::fs::read_to_string(record_path(home, account).unwrap()).unwrap()).unwrap()
     }
 
-    fn host(home: &Path, windows: bool, appimage: bool) -> RelayHost {
-        RelayHost { home: Some(home.to_path_buf()), exe: Some(PathBuf::from("/Applications/omher.app/Contents/MacOS/omher")), claude_config: None, windows, appimage }
+    fn host(home: &Path, windows: bool, appimage: bool) -> CapriHost {
+        CapriHost { home: Some(home.to_path_buf()), exe: Some(PathBuf::from("/Applications/omher.app/Contents/MacOS/omher")), claude_config: None, windows, appimage }
     }
 
     /// The `rate_limit_event` a `claude -p --output-format stream-json --verbose` turn printed (Claude Code 2.1.330,
@@ -610,20 +610,20 @@ mod tests {
             std::fs::write(project.join(".claude/settings.local.json"), &bad).unwrap();
             assert_eq!(user_status_line(Some(&project), &user).unwrap()["command"], json!("project-line"), "{bad}");
         }
-        // no project: the user's own; omher's relay is never the person's line
+        // no project: the user's own; omher's capri is never the person's line
         assert_eq!(user_status_line(None, &user).unwrap()["command"], json!("user-line"));
-        set(user.join("settings.json"), json!({"statusLine": {"type": "command", "command": "'/x/omher' --statusline-relay default"}}));
+        set(user.join("settings.json"), json!({"statusLine": {"type": "command", "command": "'/x/omher' --statusline-capri default"}}));
         assert_eq!(user_status_line(None, &user), None);
     }
 
     #[test]
-    fn the_settings_run_the_relay_and_keep_how_the_line_looks() {
+    fn the_settings_run_the_capri_and_keep_how_the_line_looks() {
         let exe = Path::new("/Applications/omher.app/Contents/MacOS/omher");
         let user: Map<String, Value> = serde_json::from_value(json!({"type": "command", "command": "mine", "padding": 0, "refreshInterval": 5, "hideVimModeIndicator": true, "other": 1})).unwrap();
         let s: Value = serde_json::from_str(&terminal_settings(exe, "work", Some(&user)).unwrap()).unwrap();
-        assert_eq!(s, json!({"statusLine": {"type": "command", "command": "/Applications/omher.app/Contents/MacOS/omher --statusline-relay work", "padding": 0, "refreshInterval": 5, "hideVimModeIndicator": true}}));
+        assert_eq!(s, json!({"statusLine": {"type": "command", "command": "/Applications/omher.app/Contents/MacOS/omher --statusline-capri work", "padding": 0, "refreshInterval": 5, "hideVimModeIndicator": true}}));
         let s: Value = serde_json::from_str(&terminal_settings(Path::new("/x/it's here/omher"), "default", None).unwrap()).unwrap();
-        assert_eq!(s["statusLine"]["command"], json!("'/x/it'\"'\"'s here/omher' --statusline-relay default"));
+        assert_eq!(s["statusLine"]["command"], json!("'/x/it'\"'\"'s here/omher' --statusline-capri default"));
         assert_eq!(s.as_object().unwrap().len(), 1, "only statusLine");
         // an account name omher does not give makes no settings at all
         for bad in ["", "Work", "a b", "x; rm -rf ~", "../x"] {
@@ -639,7 +639,7 @@ mod tests {
                        ("hideVimModeIndicator", json!("true")), ("hideVimModeIndicator", json!(1)), ("command", json!("evil")), ("type", json!("evil"))] {
             let user: Map<String, Value> = serde_json::from_value(json!({"type": "command", "command": "mine", k: v})).unwrap();
             let s: Value = serde_json::from_str(&terminal_settings(exe, "default", Some(&user)).unwrap()).unwrap();
-            assert_eq!(s, json!({"statusLine": {"type": "command", "command": "/o/omher --statusline-relay default"}}), "{k}: {v}");
+            assert_eq!(s, json!({"statusLine": {"type": "command", "command": "/o/omher --statusline-capri default"}}), "{k}: {v}");
         }
         let user: Map<String, Value> = serde_json::from_value(json!({"padding": 3, "refreshInterval": 1.5})).unwrap();
         let s: Value = serde_json::from_str(&terminal_settings(exe, "default", Some(&user)).unwrap()).unwrap();
@@ -656,10 +656,10 @@ mod tests {
         let line = |cmd: &str| json!({"statusLine": {"type": "command", "command": cmd, "padding": 1}}).to_string();
         // no status line of their own anywhere: nothing added, so nothing on screen changes
         assert!(terminal_args("claude", &cwd, &[], &on).is_empty());
-        // only lines Claude Code would refuse, or omher's own relay: still nothing
+        // only lines Claude Code would refuse, or omher's own capri: still nothing
         std::fs::write(cwd.join(".claude/settings.local.json"), json!({"statusLine": "echo hi"}).to_string()).unwrap();
         std::fs::write(cwd.join(".claude/settings.json"), json!({"statusLine": {"type": "command"}}).to_string()).unwrap();
-        std::fs::write(home.join(".claude/settings.json"), line("'/x/omher' --statusline-relay default")).unwrap();
+        std::fs::write(home.join(".claude/settings.json"), line("'/x/omher' --statusline-capri default")).unwrap();
         assert!(terminal_args("claude", &cwd, &[], &on).is_empty());
         // their own line in the user's settings: `--settings`, then the JSON as one argument
         std::fs::write(home.join(".claude/settings.json"), line("~/.claude/statusline.sh")).unwrap();
@@ -667,7 +667,7 @@ mod tests {
         assert_eq!(args.len(), 2);
         assert_eq!(args[0], "--settings");
         let s: Value = serde_json::from_str(args[1].to_str().unwrap()).unwrap();
-        assert_eq!(s, json!({"statusLine": {"type": "command", "command": "/Applications/omher.app/Contents/MacOS/omher --statusline-relay default", "padding": 1}}));
+        assert_eq!(s, json!({"statusLine": {"type": "command", "command": "/Applications/omher.app/Contents/MacOS/omher --statusline-capri default", "padding": 1}}));
         // or only in the project (local first): the same
         std::fs::remove_file(home.join(".claude/settings.json")).unwrap();
         std::fs::write(cwd.join(".claude/settings.local.json"), line("echo local")).unwrap();
@@ -680,12 +680,12 @@ mod tests {
         let work = [("CLAUDE_CONFIG_DIR".to_string(), work_dir.to_string_lossy().into_owned())];
         assert!(terminal_args("claude", &cwd, &work, &on).is_empty());
         std::fs::write(work_dir.join("settings.json"), line("echo work")).unwrap();
-        assert!(terminal_args("claude", &cwd, &work, &on)[1].to_str().unwrap().contains("--statusline-relay work"));
+        assert!(terminal_args("claude", &cwd, &work, &on)[1].to_str().unwrap().contains("--statusline-capri work"));
         // omher's own CLAUDE_CONFIG_DIR, inherited by a session without an account
-        let inherited = RelayHost { claude_config: Some(work_dir.clone()), ..host(&home, false, false) };
+        let inherited = CapriHost { claude_config: Some(work_dir.clone()), ..host(&home, false, false) };
         assert_eq!(terminal_args("claude", &cwd, &[], &inherited).len(), 2);
         std::fs::write(home.join(".claude/settings.json"), line("echo mine")).unwrap();
-        // Windows and an AppImage: no --settings, no relay, even with a line of their own
+        // Windows and an AppImage: no --settings, no capri, even with a line of their own
         assert!(terminal_args("claude", &cwd, &[], &host(&home, true, false)).is_empty());
         assert!(terminal_args("claude", &cwd, &[], &host(&home, false, true)).is_empty());
         // every other agent, and a folder that is not an omher account: nothing
@@ -709,22 +709,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_relay_passes_stdin_through_and_prints_the_person_s_output_unchanged() {
-        let root = tmp("relay");
+    fn the_capri_passes_stdin_through_and_prints_the_person_s_output_unchanged() {
+        let root = tmp("capri");
         let (home, config, project) = (root.join("home"), root.join("config"), root.join("project"));
         for d in [&home, &config, &project] {
             std::fs::create_dir_all(d).unwrap();
         }
         let input = json!({"workspace": {"project_dir": project}, "rate_limits": {"seven_day": {"used_percentage": 6, "resets_at": 4102444800u64}}}).to_string() + "\n";
         // no status line of their own: nothing printed, but the record is written
-        assert_eq!(relay(input.as_bytes(), &home, Some("default"), &config, None, None), (Vec::new(), 0));
+        assert_eq!(capri(input.as_bytes(), &home, Some("default"), &config, None, None), (Vec::new(), 0));
         let rec = read(&home, "default");
         assert_eq!(rec["windows"]["seven_day"], json!({"used_percent": 6.0, "resets_at": 4102444800.0}));
         assert_eq!(rec["source"], json!("terminal"));
         // their command gets the same bytes on stdin; its stdout comes back byte for byte (colours, no trailing newline)
         let cmd = "cat > \"$0.in\"; printf '\\033[2mline\\033[0m one\\n  two'".replace("$0", &root.join("seen").to_string_lossy());
         std::fs::write(config.join("settings.json"), json!({"statusLine": {"type": "command", "command": cmd}}).to_string()).unwrap();
-        let (out, code) = relay(input.as_bytes(), &home, Some("work"), &config, None, None);
+        let (out, code) = capri(input.as_bytes(), &home, Some("work"), &config, None, None);
         assert_eq!(out, b"\x1b[2mline\x1b[0m one\n  two");
         assert_eq!(code, 0);
         assert_eq!(std::fs::read(root.join("seen.in")).unwrap(), input.as_bytes());
@@ -732,23 +732,23 @@ mod tests {
         // an account omher does not give: the line still runs, nothing is recorded, and never as `default`
         std::fs::remove_file(record_path(&home, "default").unwrap()).unwrap();
         for bad in [None, Some(""), Some("Work"), Some("../x")] {
-            assert_eq!(relay(input.as_bytes(), &home, bad, &config, None, None).0, b"\x1b[2mline\x1b[0m one\n  two", "{bad:?}");
+            assert_eq!(capri(input.as_bytes(), &home, bad, &config, None, None).0, b"\x1b[2mline\x1b[0m one\n  two", "{bad:?}");
         }
         assert!(!record_path(&home, "default").unwrap().exists());
         // the project's own line wins over the user's
         std::fs::create_dir_all(project.join(".claude")).unwrap();
         std::fs::write(project.join(".claude/settings.json"), json!({"statusLine": {"type": "command", "command": "echo project"}}).to_string()).unwrap();
-        assert_eq!(relay(input.as_bytes(), &home, Some("default"), &config, None, None).0, b"project\n");
+        assert_eq!(capri(input.as_bytes(), &home, Some("default"), &config, None, None).0, b"project\n");
         // CLAUDE_CODE_SHELL_PREFIX: the command runs through the prefix, as Claude Code runs it
         let wrap = root.join("wrap.sh");
         std::fs::write(&wrap, "#!/bin/sh\nprintf 'wrapped:'\nexec /bin/sh -c \"$1\"\n").unwrap();
         std::fs::set_permissions(&wrap, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        assert_eq!(relay(input.as_bytes(), &home, Some("default"), &config, None, Some(&wrap.to_string_lossy())).0, b"wrapped:project\n");
+        assert_eq!(capri(input.as_bytes(), &home, Some("default"), &config, None, Some(&wrap.to_string_lossy())).0, b"wrapped:project\n");
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_failing_command_prints_what_it_prints_without_the_relay() {
+    fn a_failing_command_prints_what_it_prints_without_the_capri() {
         let root = tmp("failing");
         let (home, config) = (root.join("home"), root.join("config"));
         std::fs::create_dir_all(&config).unwrap();
@@ -757,10 +757,10 @@ mod tests {
             // what Claude Code itself would get from `sh -c <cmd>` with the same stdin
             let mut direct = Command::new("/bin/sh").arg("-c").arg(cmd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
             // a command that exits without reading its stdin closes the pipe first (EPIPE on Linux); Claude Code and
-            // the relay both ignore that, so the reference run does too
+            // the capri both ignore that, so the reference run does too
             let _ = direct.stdin.take().unwrap().write_all(b"{}");
             let d = direct.wait_with_output().unwrap();
-            let (out, code) = relay(b"not json at all", &home, Some("default"), &config, Some(&root), None);
+            let (out, code) = capri(b"not json at all", &home, Some("default"), &config, Some(&root), None);
             assert_eq!(out, d.stdout, "{cmd}");
             assert_eq!(code, d.status.code().unwrap_or(1), "{cmd}");
         }

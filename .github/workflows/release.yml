@@ -42,7 +42,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         with:
-          name: relay-windows
+          name: capri-windows
           path: |
             desktop/target/release/bundle/**/*.exe
             desktop/target/release/bundle/**/*.msi
@@ -75,5 +75,5 @@ jobs:
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
           tagName: ${{ github.ref_name }}
-          releaseName: Relay ${{ github.ref_name }}
+          releaseName: Capri ${{ github.ref_name }}
           releaseDraft: false

@@ -458,7 +458,7 @@ impl WindowState {
         let Some(next) = merge(g.saved.as_ref(), seen) else { return };
         if let Some(home) = &self.home {
             if let Err(e) = write(home, &next) {
-                eprintln!("Relay: window frame not saved: {e}");
+                eprintln!("Capri: window frame not saved: {e}");
                 return;
             }
         }
@@ -525,7 +525,7 @@ pub fn make_main<R: Runtime>(app: &AppHandle<R>, home: Option<PathBuf>, url: Url
                     .on_navigation({
                         let opener = opener.clone();
                         move |url| {
-                            if is_relay_url(url, port) {
+                            if is_capri_url(url, port) {
                                 true
                             } else {
                                 open_external_url(&opener, url);
@@ -534,7 +534,7 @@ pub fn make_main<R: Runtime>(app: &AppHandle<R>, home: Option<PathBuf>, url: Url
                         }
                     })
                     .on_new_window(move |url, _| {
-                        if is_relay_url(&url, port) {
+                        if is_capri_url(&url, port) {
                             NewWindowResponse::Allow
                         } else {
                             open_external_url(&new_window_opener, &url);
@@ -567,7 +567,7 @@ pub fn make_main<R: Runtime>(app: &AppHandle<R>, home: Option<PathBuf>, url: Url
     let window = match b.build() {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("Relay: the window could not be made at its saved frame ({e}); making the default window");
+            eprintln!("Capri: the window could not be made at its saved frame ({e}); making the default window");
             make_builder()?.build()?
         }
     };
@@ -622,13 +622,13 @@ pub fn make_main<R: Runtime>(app: &AppHandle<R>, home: Option<PathBuf>, url: Url
     Ok(())
 }
 
-fn is_relay_url(url: &Url, port: u16) -> bool {
+fn is_capri_url(url: &Url, port: u16) -> bool {
     url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port() == Some(port)
 }
 
 fn open_external_url<R: Runtime>(app: &AppHandle<R>, url: &Url) {
     if let Err(error) = app.opener().open_url(url.as_str(), None::<&str>) {
-        eprintln!("Relay could not open external link: {error}");
+        eprintln!("Capri could not open external link: {error}");
     }
 }
 

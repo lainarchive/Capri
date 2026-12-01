@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { t } from "../i18n";
 import { createLine, refusalLine } from "./NewBot";
 
-describe("the New agent card's refusals use Relay wording", () => {
+describe("the New agent card's refusals use Capri wording", () => {
   it("does not echo Hermes, OMH, or bot terminology from stable failure codes", () => {
     const lines = [
       createLine({ outcome: "failed", reason: "no_hermes", line: "Hermes is not on this computer." }, "x"),

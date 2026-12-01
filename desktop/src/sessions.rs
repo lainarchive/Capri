@@ -1107,11 +1107,11 @@ impl Sessions {
         env.extend(terminal_env(agent_id, link)?);
         let (mut argv, path_env) = launch_for(agent_id)?;
         argv.extend(extra);
-        // Claude Code's status line runs omher's relay, which records the usage it reports and runs the person's own
+        // Claude Code's status line runs omher's capri, which records the usage it reports and runs the person's own
         // status line unchanged (`claude_usage.rs`; Claude Code with the person's own status line, on macOS and Linux
         // outside an AppImage); with the hooks switch on, the same `--settings` also holds hooks that run omher's hook
-        // relay (`claude_hooks.rs`, rule 66)
-        let host = crate::claude_usage::RelayHost::current();
+        // capri (`claude_hooks.rs`, rule 66)
+        let host = crate::claude_usage::CapriHost::current();
         argv.extend(crate::claude_hooks::with_hooks(crate::claude_usage::terminal_args(agent_id, cwd, account_env, &host), agent_id, hooks, &host));
         let id = self.spawn(argv, cwd, Some(path_env), &env, cols, rows, sink)?;
         // what this session's Claude Code holds, as this shell started it (rule 70's tie)

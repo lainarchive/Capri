@@ -1,6 +1,6 @@
 //! The generic Agent Client Protocol agents as DATA: one row each, and no code path anywhere else names one.
 //!
-//! Each row says everything Relay needs to offer the agent: its id (which is also its program), its name, the one
+//! Each row says everything Capri needs to offer the agent: its id (which is also its program), its name, the one
 //! fixed argument that starts its ACP server, the command a person runs to sign it in, the install line the menu
 //! shows, its mark (a file in `src/assets/agents`) and whether a Restart continues its conversation. The shell keeps
 //! this, the authoritative copy: [`crate::sessions::agent`] and [`crate::sessions::chat_args`] read it to decide what

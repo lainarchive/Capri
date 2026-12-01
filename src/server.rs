@@ -25,7 +25,7 @@ pub async fn app(
         .is_some_and(|token| !valid_cookie_token(token))
     {
         return Err(crate::Error::Invalid(
-            "RELAY_TOKEN must use cookie-safe characters.".into(),
+            "CAPRI_TOKEN must use cookie-safe characters.".into(),
         ));
     }
     let store = Store::open(data_dir).await?;
@@ -70,7 +70,7 @@ async fn token_bootstrap(
         return next.run(request).await;
     }
     let cookie_name = format!(
-        "relay_token_{}",
+        "capri_token_{}",
         access_token
             .chars()
             .filter(char::is_ascii_alphanumeric)
@@ -108,7 +108,7 @@ async fn token_guard(
             cookies
                 .split(';')
                 .filter_map(|cookie| cookie.trim().split_once('='))
-                .any(|(name, value)| name.starts_with("relay_token") && value == access_token)
+                .any(|(name, value)| name.starts_with("capri_token") && value == access_token)
         });
     if authorized {
         next.run(request).await
@@ -118,18 +118,18 @@ async fn token_guard(
 }
 
 pub fn default_data_dir() -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("RELAY_DATA_DIR") {
+    if let Some(path) = std::env::var_os("CAPRI_DATA_DIR") {
         return Ok(PathBuf::from(path));
     }
     #[cfg(windows)]
     if let Some(path) = std::env::var_os("APPDATA") {
-        return Ok(PathBuf::from(path).join("Relay"));
+        return Ok(PathBuf::from(path).join("Capri"));
     }
     if let Some(path) = std::env::var_os("XDG_DATA_HOME") {
-        return Ok(PathBuf::from(path).join("relay"));
+        return Ok(PathBuf::from(path).join("capri"));
     }
     std::env::var_os("HOME")
-        .map(|path| PathBuf::from(path).join(".local/share/relay"))
+        .map(|path| PathBuf::from(path).join(".local/share/capri"))
         .ok_or_else(|| crate::Error::Invalid("HOME is not set.".into()))
 }
 
@@ -151,7 +151,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let web_dir = directory.path().join("web");
         std::fs::create_dir(&web_dir).expect("web directory");
-        std::fs::write(web_dir.join("index.html"), "Relay").expect("index file");
+        std::fs::write(web_dir.join("index.html"), "Capri").expect("index file");
         let app = app(
             &directory.path().join("data"),
             &web_dir,
@@ -184,19 +184,19 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(
-            api_health(app.clone(), Some("relay_token=wrong")).await,
+            api_health(app.clone(), Some("capri_token=wrong")).await,
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(
             api_health(
                 app.clone(),
-                Some("relay_token_other12=other12; relay_token_secret=secret")
+                Some("capri_token_other12=other12; capri_token_secret=secret")
             )
             .await,
             StatusCode::OK
         );
         assert_eq!(
-            api_health(app, Some("relay_token_secret=secret")).await,
+            api_health(app, Some("capri_token_secret=secret")).await,
             StatusCode::OK
         );
     }
@@ -220,7 +220,7 @@ mod tests {
                 .headers()
                 .get(header::SET_COOKIE)
                 .and_then(|value| value.to_str().ok()),
-            Some("relay_token_secret=secret; HttpOnly; SameSite=Strict; Path=/")
+            Some("capri_token_secret=secret; HttpOnly; SameSite=Strict; Path=/")
         );
         assert_eq!(
             response
@@ -253,7 +253,7 @@ mod tests {
             .and_then(|value| value.to_str().ok())
             .expect("set-cookie header");
         let cookie = set_cookie.split(';').next().expect("cookie pair");
-        assert_eq!(cookie, "relay_token_abcsecre=a=b=c-secret");
+        assert_eq!(cookie, "capri_token_abcsecre=a=b=c-secret");
         assert_eq!(api_health(app, Some(cookie)).await, StatusCode::OK);
     }
 }

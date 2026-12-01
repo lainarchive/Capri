@@ -456,7 +456,7 @@ impl Updates {
     fn quit_with(&self, by_os: bool, home: Option<&Path>, install: impl FnOnce(&Held) -> Result<(), tauri_plugin_updater::Error>) {
         if let Some(h) = quit_install(&self.stash, by_os) {
             if let Err(e) = install(&h) {
-                eprintln!("Relay: the update did not install at quit: {e}");
+                eprintln!("Capri: the update did not install at quit: {e}");
                 if let Some(home) = home {
                     let _ = write_failed(home, &failed_record(&h.update.version, &e, Some(home)));
                 }
@@ -531,7 +531,7 @@ impl Updates {
 pub fn quit_install<T>(stash: &Stash<T>, by_os: bool) -> Option<T> {
     let held = stash.take_for_quit();
     if by_os && held.is_some() {
-        eprintln!("Relay: the computer is ending the session, so the update waits for the next launch");
+        eprintln!("Capri: the computer is ending the session, so the update waits for the next launch");
         return None;
     }
     held
@@ -554,13 +554,13 @@ pub fn update_failed() -> Option<Failed> {
 #[tauri::command]
 pub async fn update_download(webview: Webview, updates: State<'_, Updates>, rid: tauri::ResourceId, on_event: Channel<Progress>) -> Result<(), String> {
     if matches!(updates.mode, Mode::Manual | Mode::Move) {
-        return Err("this copy of Relay is updated by hand".into());
+        return Err("this copy of Capri is updated by hand".into());
     }
     let update = (*webview.resources_table().get::<Update>(rid).map_err(|e| e.to_string())?).clone();
     // only an update the plugin's check found as the shell would have asked for it: no proxy, headers or other
     // platform's build that page script put into its check
     if !plain_check(update.proxy.is_some(), update.headers.len(), &update.target, std::env::consts::OS) {
-        return Err("not an update check this Relay made".into());
+        return Err("not an update check this Capri made".into());
     }
     updates
         .fetch(update, move |p| {
@@ -624,7 +624,7 @@ pub async fn update_install(app: AppHandle, updates: State<'_, Updates>, keep: O
     };
     let ask = app.clone();
     if !tauri::async_runtime::spawn_blocking(move || crate::session_end::quit_and_save(&ask)).await.unwrap_or(false) {
-        eprintln!("Relay: the page did not save within the wait before the update");
+        eprintln!("Capri: the page did not save within the wait before the update");
     }
     let stopped = cfg!(windows);
     if stopped {
@@ -680,7 +680,7 @@ fn keep_prepare(app: &AppHandle, rows: Vec<(u32, String)>) -> Option<Keeping> {
     }
     let home = crate::user_home().ok()?;
     let exe = crate::keep::this_exe()?;
-    let keeper = crate::keep::Keeper::start(&exe, &home).map_err(|e| eprintln!("Relay: no keeper for the terminals: {e}")).ok()?;
+    let keeper = crate::keep::Keeper::start(&exe, &home).map_err(|e| eprintln!("Capri: no keeper for the terminals: {e}")).ok()?;
     let sessions = app.try_state::<crate::Shell>()?.sessions.clone();
     let ids: Vec<u32> = rows.iter().map(|(id, _)| *id).collect();
     let held = sessions.hold(&ids, std::time::Duration::from_millis(500));

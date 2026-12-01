@@ -365,7 +365,7 @@ test("an approval the card answered no longer waits by Claude Code's hook record
   const a = await claudeRow(page);
   await showDialog(page, a.pty);
   await menuAt(page, a.pty, 0);
-  // the relay recorded the approval (its stamp a little after the dialog showed)
+  // the capri recorded the approval (its stamp a little after the dialog showed)
   const at = await page.evaluate(() => Date.now());
   await page.evaluate(([p, t]) => {
     const w = window as unknown as { __omherMockAgentFacts?: Record<number, unknown> };

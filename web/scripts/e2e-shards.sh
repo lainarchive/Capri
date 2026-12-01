@@ -3,8 +3,8 @@
 #
 # playwright.config.ts keeps `workers: 1` because each mock holds shared test state.
 # So instead of more workers, each shard is its own `playwright test` process with its own Vite dev server and
-# mock endpoints on its own port pair (RELAY_PORT / RELAY_MOCK_PORT), its own Vite dep-optimizer cache
-# (RELAY_VITE_CACHE_DIR, read by vite.config.ts: several dev servers optimizing into one node_modules/.vite at
+# mock endpoints on its own port pair (CAPRI_PORT / CAPRI_MOCK_PORT), its own Vite dep-optimizer cache
+# (CAPRI_VITE_CACHE_DIR, read by vite.config.ts: several dev servers optimizing into one node_modules/.vite at
 # once can race) and its own output dir. Inside a shard the files still run one at a time against its one mock.
 #
 # Each shard writes test-results/shard-<i>.log; once all have ended the logs are printed in order and the script
@@ -13,9 +13,9 @@ set -uo pipefail
 
 n="${1:-3}"
 shift || true
-# Optional: this runner is part P of T runners (RELAY_E2E_PART=P/T). Its N shards are the suite's shards
+# Optional: this runner is part P of T runners (CAPRI_E2E_PART=P/T). Its N shards are the suite's shards
 # (P-1)*N+1 .. P*N of T*N, so T runners of N shards each cover it once.
-part="${RELAY_E2E_PART:-1/1}"
+part="${CAPRI_E2E_PART:-1/1}"
 p="${part%/*}"
 t="${part#*/}"
 total=$((n * t))
@@ -25,8 +25,8 @@ mkdir -p test-results
 pids=()
 started=$(date +%s)
 for i in $(seq 1 "$n"); do
-  RELAY_PORT=$((5310 + 10 * i)) RELAY_MOCK_PORT=$((5311 + 10 * i)) \
-    RELAY_VITE_CACHE_DIR="node_modules/.vite-shard-$i" \
+  CAPRI_PORT=$((5310 + 10 * i)) CAPRI_MOCK_PORT=$((5311 + 10 * i)) \
+    CAPRI_VITE_CACHE_DIR="node_modules/.vite-shard-$i" \
     npm exec -- playwright test --shard="$(( (p - 1) * n + i ))/$total" --reporter=line --output "test-results/shard-$i" "$@" \
     > "test-results/shard-$i.log" 2>&1 &
   pids+=("$!")

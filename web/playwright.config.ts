@@ -1,13 +1,13 @@
 import { defineConfig } from "@playwright/test";
-// Each shard runs its own ports (RELAY_PORT for vite, RELAY_MOCK_PORT for test helpers) so
+// Each shard runs its own ports (CAPRI_PORT for vite, CAPRI_MOCK_PORT for test helpers) so
 // parallel e2e runs never collide. Defaults are for a person running `npm run e2e` alone.
-const port = Number(process.env.RELAY_PORT || 5307);
-const mock = Number(process.env.RELAY_MOCK_PORT || 5308);
+const port = Number(process.env.CAPRI_PORT || 5307);
+const mock = Number(process.env.CAPRI_MOCK_PORT || 5308);
 export default defineConfig({
   testDir: "e2e",
-  // RELAY_E2E_SKIP: spec files this run leaves out, space-separated (CI's Linux runners leave out the specs that
+  // CAPRI_E2E_SKIP: spec files this run leaves out, space-separated (CI's Linux runners leave out the specs that
   // measure text against the macOS and Windows UI fonts; the macOS job runs those).
-  testIgnore: (process.env.RELAY_E2E_SKIP ?? "").split(/\s+/).filter(Boolean).map((f) => `**/${f.replace(/^e2e\//, "")}`),
+  testIgnore: (process.env.CAPRI_E2E_SKIP ?? "").split(/\s+/).filter(Boolean).map((f) => `**/${f.replace(/^e2e\//, "")}`),
   timeout: 30_000,
   // One mock bridge holds shared state (calls log, running turn): spec files must not run against it at once.
   workers: 1,
@@ -26,8 +26,8 @@ export default defineConfig({
         {
           origin: `http://127.0.0.1:${port}`,
           localStorage: [
-            { name: "relay.onboarded", value: "1" },
-            { name: "relay.roster", value: JSON.stringify([]) },
+            { name: "capri.onboarded", value: "1" },
+            { name: "capri.roster", value: JSON.stringify([]) },
           ],
         },
       ],
@@ -36,6 +36,6 @@ export default defineConfig({
   webServer: [
     { command: `node e2e/mock-bridge.mjs --port ${mock}`, port: mock, reuseExistingServer: false },
     { command: `npm exec vite -- --host 127.0.0.1 --port ${port} --strictPort`, port, reuseExistingServer: false,
-      env: { VITE_RELAY_BRIDGE: `ws://127.0.0.1:${mock}/?token=e2e` } },
+      env: { VITE_CAPRI_BRIDGE: `ws://127.0.0.1:${mock}/?token=e2e` } },
   ],
 });

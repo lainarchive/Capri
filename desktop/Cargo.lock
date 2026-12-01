@@ -445,6 +445,62 @@ dependencies = [
 ]
 
 [[package]]
+name = "capri"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "reqwest 0.12.28",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "sse-stream",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tower-http",
+ "url",
+ "uuid",
+ "which",
+ "winreg 0.56.0",
+]
+
+[[package]]
+name = "capri-desktop"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "capri",
+ "getrandom 0.3.4",
+ "icu_normalizer",
+ "libc",
+ "open",
+ "plist",
+ "portable-pty",
+ "regex",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-deep-link",
+ "tauri-plugin-dialog",
+ "tauri-plugin-notification",
+ "tauri-plugin-opener",
+ "tauri-plugin-process",
+ "tauri-plugin-single-instance",
+ "tauri-plugin-updater",
+ "tokio",
+ "url",
+ "uuid",
+ "webkit2gtk",
+ "zeroize",
+]
+
+[[package]]
 name = "cargo-platform"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3299,62 +3355,6 @@ name = "regex-syntax"
 version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
-
-[[package]]
-name = "relay-desktop"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "axum",
- "getrandom 0.3.4",
- "icu_normalizer",
- "libc",
- "open",
- "plist",
- "portable-pty",
- "regex",
- "relay-workspace",
- "ring",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tauri",
- "tauri-build",
- "tauri-plugin-deep-link",
- "tauri-plugin-dialog",
- "tauri-plugin-notification",
- "tauri-plugin-opener",
- "tauri-plugin-process",
- "tauri-plugin-single-instance",
- "tauri-plugin-updater",
- "tokio",
- "url",
- "uuid",
- "webkit2gtk",
- "zeroize",
-]
-
-[[package]]
-name = "relay-workspace"
-version = "0.1.0"
-dependencies = [
- "axum",
- "futures-util",
- "reqwest 0.12.28",
- "rmcp",
- "serde",
- "serde_json",
- "sse-stream",
- "thiserror 2.0.21",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "tower-http",
- "url",
- "uuid",
- "which",
- "winreg 0.56.0",
-]
 
 [[package]]
 name = "reqwest"

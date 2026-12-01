@@ -23,7 +23,7 @@ const HOOKS: Record<string, [string, string][]> = {
   "src/sessions/host.ts": [
     [
       "this.say(`(mock ${agentDef(this.agent).label}) You said: ${text}${pics}`, 360);",
-      'this.say(`This session is a preview, so ${agentDef(this.agent).label} did not run. Download omher to start a real one in your own folder.`, 360);',
+      'this.say(`This session is a preview, so ${agentDef(this.agent).label} did not run. Download Capri to start a real one in your own folder.`, 360);',
     ],
     // the TERMINALS cards' screens: the CLI's own banner (no "(mock)"), in the staged /Users/you folders
     [
@@ -33,12 +33,6 @@ const HOOKS: Record<string, [string, string][]> = {
     ['    return "/home/you";', '    return "/Users/you";'],
     // the mock `/late` command's status line carried a real memory id; the public bundle gets a neutral one
     ['text: "mem:demo-00000000 9d ago (+1)" }', 'text: "mem:you-00000000 9d ago (+1)" }'],
-  ],
-  // the in-page SSH peer host (Connect over SSH): a neutral user in its staged denial line and remote Python path
-  "src/peers/host.ts": [
-    ['line: "demo@denied: Permission denied (publickey,password)." }', 'line: "you@denied: Permission denied (publickey,password)." }'],
-    ['fail.line.replace("demo@denied", host)', 'fail.line.replace("you@denied", host)'],
-    ['python: "/home/demo/.hermes/tools/python-3.14.9/bin/python3",', 'python: "/home/you/.hermes/tools/python-3.14.9/bin/python3",'],
   ],
   // the Shell card's login shell: a plain prompt, no "(mock)" line
   "src/terminal/host.ts": [
