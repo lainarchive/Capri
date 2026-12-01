@@ -1,6 +1,7 @@
 pub mod api;
 pub mod mcp;
 pub mod provider;
+pub mod server;
 pub mod store;
 
 #[derive(Debug, thiserror::Error)]
