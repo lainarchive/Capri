@@ -6,7 +6,10 @@
   "build": {
     "beforeDevCommand": "npm --prefix ../web run dev -- --host 127.0.0.1",
     "devUrl": "http://localhost:5207",
-    "beforeBuildCommand": "npm --prefix ../web ci && npm --prefix ../web run build",
+    "beforeBuildCommand": {
+      "script": "npm ci && npm run build",
+      "cwd": "../web"
+    },
     "frontendDist": "../web/dist"
   },
   "app": {

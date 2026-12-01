@@ -3277,7 +3277,7 @@ data: [DONE]
         let stored = store.state.lock().await;
         let assistant = stored.threads[0].messages.last().expect("assistant answer");
         assert_eq!(assistant.content, "I will not run that command.");
-        assert_eq!(assistant.tools[0].ok, false);
+        assert!(!assistant.tools[0].ok);
         assert!(!project.join("denied.txt").exists());
         server.abort();
     }
