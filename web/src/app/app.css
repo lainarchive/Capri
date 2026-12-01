@@ -275,3 +275,57 @@ html[data-theme="dark"][data-palette="tahoe"] .details {
   font-size: 12px;
   color: var(--quiet);
 }
+
+/* app.css, not chat.css: the start pane shows before the lazy chat module loads */
+.agent-start {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 10px;
+  padding: 0 24px;
+  text-align: center;
+}
+.agent-start-mark {
+  width: 56px;
+  height: 56px;
+  margin-bottom: 8px;
+  border-radius: 16px;
+  display: grid;
+  place-items: center;
+  background: var(--g-accent, var(--accent));
+  color: #fff;
+  font-size: 28px;
+  font-weight: 800;
+  box-shadow: 0 12px 40px color-mix(in srgb, var(--accent) 45%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+.agent-start h1 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+.agent-start p {
+  margin: 0;
+  max-width: 340px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.agent-start button {
+  margin-top: 10px;
+  padding: 8px 18px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 999px;
+  background: var(--g-accent, var(--accent));
+  color: #fff;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 6px 20px color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.agent-start button:hover { filter: brightness(1.08); }
+.agent-start button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }

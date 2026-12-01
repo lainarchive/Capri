@@ -88,7 +88,8 @@ export function App() {
             <SessionView />
           </Suspense>
         ) : (
-          <div className="chat-empty" data-testid="agent-start">
+          <div className="agent-start" data-testid="agent-start">
+            <span className="agent-start-mark" aria-hidden="true">C</span>
             <h1>{t("app.empty.title")}</h1>
             <p>{t("app.empty.body")}</p>
             <button type="button" onClick={() => openNewChatMenu()}>{t("app.empty.newChat")}</button>
