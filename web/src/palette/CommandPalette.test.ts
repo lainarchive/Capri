@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { activatePaletteItem, fuzzyRank, rankPalette, type PaletteItem } from "./CommandPalette";
+import { activatePaletteItem, fuzzyRank, layoutActionLabel, rankPalette, type PaletteItem } from "./CommandPalette";
 
 describe("command palette", () => {
   it("ranks fuzzy subsequences and keeps recent items first", () => {
@@ -36,5 +36,11 @@ describe("command palette", () => {
     const item: PaletteItem = { id: "thread:x", group: "Threads", label: "Thread", search: "", run: () => open("bot", "thread") };
     activatePaletteItem(item);
     expect(open).toHaveBeenCalledWith("bot", "thread");
+  });
+
+  it("names each layout action with its display name", () => {
+    expect(layoutActionLabel("omher")).toBe("Switch to Omher layout");
+    expect(layoutActionLabel("codex")).toBe("Switch to Codex layout");
+    expect(layoutActionLabel("rail")).toBe("Switch to Rail layout");
   });
 });

@@ -17,6 +17,13 @@ export interface PaletteItem {
   hint?: string;
 }
 
+type Layout = "omher" | "codex" | "rail";
+
+export function layoutActionLabel(layout: Layout): string {
+  const names = { omher: t("look.omher"), codex: t("look.codex"), rail: t("look.rail") };
+  return t("palette.switchToLayout", { layout: names[layout] });
+}
+
 export function fuzzyRank(text: string, query: string): number | null {
   const haystack = text.toLocaleLowerCase();
   const needle = query.toLocaleLowerCase().trim();
@@ -112,7 +119,7 @@ export function CommandPalette() {
     result.push(page("apps", t("nav.apps"), () => s.openApps()));
     if (s.ui.look.missionControl) result.push(page("mission", t("mission.title"), () => s.openMission()));
     result.push({ id: "new-thread", group: t("palette.actions"), label: t("palette.newThread"), search: "new chat", run: () => openNewChatMenu() });
-    for (const layout of ["omher", "codex", "rail"] as const) result.push({ id: `layout:${layout}`, group: t("palette.actions"), label: `${t("palette.layout")} ${layout}`, search: layout, run: () => s.setLook({ layout }) });
+    for (const layout of ["omher", "codex", "rail"] as const) result.push({ id: `layout:${layout}`, group: t("palette.actions"), label: layoutActionLabel(layout), search: layout, run: () => s.setLook({ layout }) });
     result.push({ id: "details", group: t("palette.actions"), label: t("palette.details"), search: "panel", run: () => s.togglePanel() });
     result.push({ id: "terminal", group: t("palette.actions"), label: t("palette.terminal"), search: "shell", run: toggleTerminal });
     if (s.ui.look.reviewMode && s.ui.thread && s.selectedBot) result.push({ id: "review", group: t("palette.actions"), label: t("palette.review"), search: "git changes", run: () => s.setReviewMode(s.selectedBot!, s.ui.thread!, !s.ui.reviewMode[threadKey(s.selectedBot!, s.ui.thread!)] ) });

@@ -480,6 +480,7 @@
 .git-review-grid {
   display: grid;
   flex: 1;
+  width: 100%;
   min-width: 0;
   min-height: 0;
   grid-template-columns: 260px minmax(0, 1fr);
@@ -492,15 +493,19 @@
 }
 .git-review-tree .pn-tree-indent { margin-inline-start: 8px; padding-inline-start: 5px; }
 .git-review-diff {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
   min-width: 0;
   min-height: 0;
   overflow: auto;
   padding: 8px;
   overscroll-behavior: contain;
 }
+.git-review-diff > .dv { width: 100%; min-width: 0; grid-template-columns: minmax(0, 1fr); }
 .git-review-diff .dv,
-.git-review-diff .dv-file { min-width: 0; }
-.git-review-diff .dv-body { max-height: none; overflow: auto; }
+.git-review-diff .dv-file { width: 100%; min-width: 0; }
+.git-review-diff .dv-body { width: 100%; min-width: 0; max-height: none; overflow: auto; }
 .git-review-diff .dv-l:not(.hunk) { display: block; box-sizing: border-box; width: max-content; min-width: 100%; white-space: pre; overflow-wrap: normal; }
 
 /* long commands: four rendered rows until "Show all" */

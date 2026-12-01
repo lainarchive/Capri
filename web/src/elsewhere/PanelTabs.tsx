@@ -316,6 +316,10 @@ export function usesGitWorkspace(layout: string): boolean {
   return layout === "codex" || layout === "rail";
 }
 
+export function ReviewEmptyState() {
+  return <div className="pn-empty">{t("pn.noChangesYet")}</div>;
+}
+
 function Refresh({ onClick }: { onClick: () => void }) {
   return (
     <button type="button" className="pn-ref" onClick={onClick} title={t("pn.refresh")} aria-label={t("pn.refresh")}>
@@ -563,6 +567,44 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
       }
     }
   };
+  if (gitWorkspace) {
+    if (!chat?.sessionId) return <div className="pn-body" data-testid="panel-diff"><ReviewEmptyState /></div>;
+    return (
+      <div className="pn-body" data-testid="panel-diff">
+        {reviewFiles.length > 0 && (
+          <section className="pn-turn-diff" data-testid="turn-diff" data-turn={review?.id}>
+            <div className="pn-sec">
+              {t("pn.turnChanges")}
+              <span>{reviewFiles.length === 1 ? t("pn.file1") : t("pn.files", { n: reviewFiles.length })}</span>
+            </div>
+            <DiffView files={reviewFiles} />
+          </section>
+        )}
+        {git.data ? (
+          <GitWorkspace
+            status={git.data}
+            compareUrl={compareUrl}
+            onRevert={async (file) => {
+              if (!chat.sessionId || !window.confirm(t("pn.confirmRevert", { file }))) return;
+              await act().threadGitRevert(bot.name, chat.sessionId, file);
+              git.reload();
+            }}
+            onCommit={async (message) => {
+              if (!chat.sessionId) return;
+              await act().threadGitCommit(bot.name, chat.sessionId, message);
+              git.reload();
+            }}
+            onPush={async () => {
+              if (!chat.sessionId) return;
+              const result = await act().threadGitPush(bot.name, chat.sessionId);
+              setCompareUrl(result.compare_url);
+            }}
+          />
+        ) : <Loading error={git.error} />}
+        <div className="pn-foot">{t("pn.foot", { bot: bot.display_name })}</div>
+      </div>
+    );
+  }
   if (shouldWaitForWorktrees(trees.data, chat?.sessionId)) return <Loading error={trees.error} />;
   if (!target && !chat?.sessionId) return <div className="pn-empty">{t("pn.noTrees", { bot: bot.display_name })}</div>;
   const d = diff.data;
@@ -614,40 +656,14 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
               ))}
             </section>
           )}
-          {gitWorkspace ? (
-              git.data ? (
-                <GitWorkspace
-                  status={git.data}
-                  compareUrl={compareUrl}
-                  onRevert={async (file) => {
-                    if (!chat?.sessionId || !window.confirm(t("pn.confirmRevert", { file }))) return;
-                    await act().threadGitRevert(bot.name, chat.sessionId, file);
-                    git.reload();
-                  }}
-                  onCommit={async (message) => {
-                    if (!chat?.sessionId) return;
-                    await act().threadGitCommit(bot.name, chat.sessionId, message);
-                    git.reload();
-                  }}
-                  onPush={async () => {
-                    if (!chat?.sessionId) return;
-                    const result = await act().threadGitPush(bot.name, chat.sessionId);
-                    setCompareUrl(result.compare_url);
-                  }}
-                />
-              ) : <Loading error={git.error} />
-            ) : (
-              <>
-                <div className="pn-sec">
-                  {d.scope === "turn" ? t("pn.workspaceChanges") : d.scope === "uncommitted" ? t("pn.uncommitted") : t("pn.lastCommit")}
-                  <span>
-                    {d.files.length === 1 ? t("pn.file1") : t("pn.files", { n: d.files.length })} · +{d.files.reduce((a, f) => a + f.add, 0)} −
-                    {d.files.reduce((a, f) => a + f.del, 0)}
-                  </span>
-                </div>
-                {d.files.length === 0 && <div className="pn-empty">{d.scope === "turn" ? t("pn.noChangesYet") : t("pn.nothing")}</div>}
-              </>
-            )}
+          <div className="pn-sec">
+            {d.scope === "turn" ? t("pn.workspaceChanges") : d.scope === "uncommitted" ? t("pn.uncommitted") : t("pn.lastCommit")}
+            <span>
+              {d.files.length === 1 ? t("pn.file1") : t("pn.files", { n: d.files.length })} · +{d.files.reduce((a, f) => a + f.add, 0)} −
+              {d.files.reduce((a, f) => a + f.del, 0)}
+            </span>
+          </div>
+          {d.files.length === 0 && <div className="pn-empty">{d.scope === "turn" ? t("pn.noChangesYet") : t("pn.nothing")}</div>}
           {!gitWorkspace && fresh.length > 0 && (
             <div className="pn-new" data-testid="panel-diff-untracked">
               <div className="df-f">
@@ -786,7 +802,7 @@ export function GitWorkspace({
     <section className="git-review" data-testid="git-workspace">
       <header className="git-review-head">
         <span className="codex-chip git-branch">{status.branch}</span>
-        <span>{status.files.length} {t("pn.files", { n: status.files.length })} <i>+{totals.added}</i> <i>−{totals.removed}</i></span>
+        <span>{t("pn.files", { n: status.files.length })} <i>+{totals.added}</i> <i>−{totals.removed}</i></span>
         {actions(true)}
       </header>
       {error && <div className="git-error" role="alert">{error}</div>}

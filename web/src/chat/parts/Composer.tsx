@@ -18,6 +18,7 @@ import { useVoiceMic } from "../voice/useVoiceMic";
 import { insertTranscript } from "../voice/voice";
 import { ThreadAccess } from "./ThreadAccess";
 import { compareRouteFor } from "./compareRoute";
+import { compareRouteLabel } from "../../threads/compareLabels";
 
 const MAX_H = 200;
 
@@ -719,7 +720,7 @@ export function Composer({
         <div className="compare-picker-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && setCompareOpen(false)}>
           <section className="compare-picker" role="dialog" aria-modal="true" aria-labelledby="compare-picker-title" data-testid="compare-picker">
             <h2 id="compare-picker-title">{t("compare.title")}</h2>
-            <div className="compare-route-current">{t("compare.first")}: {currentRoute.provider} · {currentRoute.model}</div>
+            <div className="compare-route-current">{t("compare.first")}: {compareRouteLabel(currentRoute, modelOptions?.providers ?? [])}</div>
             <label>
               <span>{t("compare.prompt")}</span>
               <textarea aria-label={t("compare.prompt")} value={compareText} onChange={(event) => setCompareText(event.target.value)} />
@@ -732,7 +733,7 @@ export function Composer({
                 onChange={(event) => setSecondRoute(compareRoutes.find((route) => routeKey(route) === event.target.value) ?? null)}
               >
                 {compareRoutes.map((route) => (
-                  <option key={routeKey(route)} value={routeKey(route)}>{route.provider} · {route.model}</option>
+                  <option key={routeKey(route)} value={routeKey(route)}>{compareRouteLabel(route, modelOptions?.providers ?? [])}</option>
                 ))}
               </select>
             </label>

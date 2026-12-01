@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { GitWorkspace, shouldWaitForWorktrees, usesGitWorkspace } from "./PanelTabs";
+import { GitWorkspace, ReviewEmptyState, shouldWaitForWorktrees, usesGitWorkspace } from "./PanelTabs";
 
 describe("DiffTab worktree loading", () => {
   it("lets a thread diff load when Capri has no worktree list", () => {
@@ -35,7 +35,10 @@ describe("DiffTab worktree loading", () => {
 
   it("renders git.status files in the split Review workspace", () => {
     const html = renderToStaticMarkup(<GitWorkspace
-      status={{ branch: "main", ahead: 0, files: [{ path: "src/components/main.tsx", status: " M", added: 3, removed: 2 }] }}
+      status={{ branch: "main", ahead: 0, files: [
+        { path: "src/components/main.tsx", status: " M", added: 3, removed: 2 },
+        { path: "src/other.ts", status: " M", added: 4, removed: 0 },
+      ] }}
       compareUrl={null}
       selectedPath="src/components/main.tsx"
       fileDiff={{ path: "src/components/main.tsx", kind: "update", lines: ["@@ -1 +1 @@","-old","+new"], added: 1, removed: 1 }}
@@ -46,10 +49,20 @@ describe("DiffTab worktree loading", () => {
       reviewLayout
     />);
     expect(html).toContain("git-review-grid");
+    expect(html).toContain("<span>2 files");
+    expect(html).not.toContain(">2 2 files");
     expect(html).toContain("<summary>src</summary>");
     expect(html).toContain("<summary>components</summary>");
     expect(html).toContain("main.tsx");
     expect(html).toContain("data-old=\"1\"");
     expect(html).toContain("data-new=\"1\"");
+    expect(html).toContain("data-testid=\"review-file-diff\"");
+  });
+
+  it("shows the muted no-turn Review empty state", () => {
+    const html = renderToStaticMarkup(<ReviewEmptyState />);
+    expect(html).toContain("class=\"pn-empty\"");
+    expect(html).not.toContain("pn-empty bad");
+    expect(html).toContain("No changes yet");
   });
 });

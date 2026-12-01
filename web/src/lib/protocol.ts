@@ -682,6 +682,7 @@ export interface ModelProvider {
   slug: string;
   name: string;
   models: string[];
+  base_url?: string | null;
   /** The provider as a bot's backup chain compares it (Hermes' `normalize_provider`, BOUNDARY rule 71). */
   id?: string;
 }

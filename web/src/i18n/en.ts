@@ -765,7 +765,7 @@ export const en = {
   "palette.actions": "Actions",
   "palette.commands": "Slash commands",
   "palette.newThread": "New thread",
-  "palette.layout": "Switch layout",
+  "palette.switchToLayout": "Switch to {layout} layout",
   "palette.details": "Toggle Details",
   "palette.terminal": "Toggle terminal",
   "palette.review": "Toggle Review mode",

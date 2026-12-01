@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   keepCompare: vi.fn(),
   state: {
     chats: {},
+    models: {},
     ui: { thread: "a" },
   },
 }));
@@ -35,5 +36,24 @@ describe("CompareView", () => {
     const keep = header.props.children[3] as ReactElement<{ onClick: () => void }>;
     keep.props.onClick();
     expect(mocks.keepCompare).toHaveBeenCalledWith("capri", "b");
+  });
+
+  it("uses provider display names and host suffixes in the column headers", () => {
+    mocks.state.models = {
+      capri: {
+        providers: [
+          { slug: "p1", name: "Biggie", base_url: "https://api.biggie.example/v1", models: ["m1"] },
+          { slug: "p2", name: "Biggie", base_url: "https://biggie-proxy.example/v1", models: ["m2"] },
+        ],
+      },
+    };
+    const bot: Bot = { name: "capri", display_name: "Capri", provider: "p", model: "m", description: "", status: "online", running: false, is_default: true };
+    const rows: ThreadRow[] = [
+      { thread: "a", title: "Compare", cwd: "", started_at: 1, running: false, needs: false, message_count: 1, provider: "p1", model: "m1" },
+      { thread: "b", title: "Compare", cwd: "", started_at: 1, running: false, needs: false, message_count: 1, provider: "p2", model: "m2" },
+    ];
+    const html = renderToStaticMarkup(CompareView({ bot, rows }) as ReactElement);
+    expect(html).toContain("Biggie · api.biggie.example · m1");
+    expect(html).toContain("Biggie · biggie-proxy.example · m2");
   });
 });

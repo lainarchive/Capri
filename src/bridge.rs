@@ -2227,6 +2227,7 @@ async fn models_options(state: &AppState, bot: String) -> Result<Value, (&'stati
                 "id":provider.id,
                 "slug":provider.id,
                 "name":provider.name,
+                "base_url":provider.base_url,
                 "models":provider.models
             })
         })
