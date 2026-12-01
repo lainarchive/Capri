@@ -1783,7 +1783,10 @@ async fn thread_open(
                 "id":message.id,
                 "role":message.role,
                 "text":message.content,
-                "ts":message.created_at as f64 / 1000.0
+                "ts":message.created_at as f64 / 1000.0,
+                "duration_ms":message.duration_ms,
+                "tools":message.tools,
+                "changes":message.changes
             })
         })
         .collect::<Vec<_>>();
@@ -2388,7 +2391,15 @@ async fn chat_open(state: &AppState, request: &Value) -> Result<Value, (&'static
         .messages
         .iter()
         .map(|message| {
-            json!({"id":message.id,"role":message.role,"text":message.content,"ts":message.created_at as f64 / 1000.0})
+            json!({
+                "id":message.id,
+                "role":message.role,
+                "text":message.content,
+                "ts":message.created_at as f64 / 1000.0,
+                "duration_ms":message.duration_ms,
+                "tools":message.tools,
+                "changes":message.changes
+            })
         })
         .collect();
     let route = thread.route.first();

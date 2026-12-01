@@ -55,9 +55,10 @@ export function codexActivitySummary(turn: Turn, live: boolean, now: number, fal
   const groups: { category: string; count: number }[] = [];
   for (const step of turn.steps) {
     const kind = category(step);
+    const count = kind === "write" && step.diff?.length ? step.diff.length : 1;
     const last = groups[groups.length - 1];
-    if (last?.category === kind) last.count++;
-    else groups.push({ category: kind, count: 1 });
+    if (last?.category === kind) last.count += count;
+    else groups.push({ category: kind, count });
   }
   const keys: Record<string, [Key, Key]> = {
     explore: ["codex.explored", "codex.exploredOne"],

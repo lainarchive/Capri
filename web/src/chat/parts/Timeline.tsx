@@ -54,7 +54,7 @@ function changedTurnForAnswer(items: TimelineItem[], answer: MessageItem, at: nu
   return turn;
 }
 
-function ChangedFilesCard({ turn }: { turn: Turn }) {
+export function ChangedFilesCard({ turn }: { turn: Turn }) {
   const s = useStore();
   const files = changedFiles(turn);
   const counts = changedFileCounts(files);

@@ -3,14 +3,25 @@ import { useStore } from "../state/store";
 import { GitWorkspace } from "../elsewhere/PanelTabs";
 import { t } from "../i18n";
 import type { GitStatus } from "../threads/types";
+import type { DiffFile } from "../lib/protocol";
+import { DiffView } from "../chat/activity/Work";
+
+export function parseReviewDiff(path: string, patch: string, status = " M", added = 0, removed = 0): DiffFile {
+  const lines = patch.split(/\r?\n/).filter((line) =>
+    line.startsWith("@@") || line.startsWith("\\") || line.startsWith("+") && !line.startsWith("+++") ||
+    line.startsWith("-") && !line.startsWith("---") || line.startsWith(" "),
+  );
+  const code = status.includes("?") || status.includes("A") ? "add" : status.includes("D") ? "delete" : "update";
+  return { path, kind: code, lines, added, removed };
+}
 
 export async function loadThreadReview(
   status: () => Promise<GitStatus>,
   diff: (path: string) => Promise<{ diff: string }>,
 ) {
   const git = await status();
-  const path = git.files[0]?.path ?? null;
-  return { status: git, path, diff: path ? (await diff(path)).diff : "" };
+  const file = git.files[0];
+  return { status: git, path: file?.path ?? null, diff: file ? parseReviewDiff(file.path, (await diff(file.path)).diff, file.status, file.added, file.removed) : null };
 }
 
 export function ThreadReview({ bot, thread }: { bot: string; thread: string }) {
@@ -19,7 +30,7 @@ export function ThreadReview({ bot, thread }: { bot: string; thread: string }) {
   const [status, setStatus] = useState<GitStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
-  const [diff, setDiff] = useState("");
+  const [diff, setDiff] = useState<DiffFile | null>(null);
   const [compareUrl, setCompareUrl] = useState<string | null>(null);
   const signature = chat?.turn?.steps.flatMap((step) => step.diff?.map((file) => file.path) ?? []).join("|") ?? "";
   const fallback = chat?.lastTurn?.steps.flatMap((step) => step.diff ?? []) ?? [];
@@ -35,22 +46,24 @@ export function ThreadReview({ bot, thread }: { bot: string; thread: string }) {
   useEffect(() => { void reload(); }, [bot, thread, signature, chat?.lastTurn?.id]);
   useEffect(() => {
     if (!selected) return;
-    void s.threadGitDiff(bot, thread, selected).then((result) => setDiff(result.diff)).catch((reason) => setDiff(String(reason)));
-  }, [bot, thread, selected, signature, s.threadGitDiff]);
+    let active = true;
+    const file = status?.files.find((row) => row.path === selected);
+    void s.threadGitDiff(bot, thread, selected).then((result) => active && setDiff(parseReviewDiff(selected, result.diff, file?.status, file?.added, file?.removed))).catch(() => active && setDiff(null));
+    return () => { active = false; };
+  }, [bot, thread, selected, signature, status, s.threadGitDiff]);
   if (!status) return error && fallback.length
-    ? <section className="thread-review" data-testid="thread-review-fallback">{fallback.map((file) => <details key={file.path}><summary>{file.path}</summary><pre className="pn-diff">{file.lines.join("\n")}</pre></details>)}</section>
+    ? <section className="thread-review" data-testid="thread-review-fallback"><DiffView files={fallback} /></section>
     : error ? <div role="alert" className="thread-review-error">{error}</div> : <div className="thread-review" />;
   return <div className="thread-review">
-    <GitWorkspace status={status} compareUrl={compareUrl}
+    <GitWorkspace status={status} compareUrl={compareUrl} reviewLayout
       selectedPath={selected} fileDiff={diff} onSelectFile={setSelected}
       onRevert={async (path) => {
         if (!window.confirm(t("pn.confirmRevert", { file: path }))) return;
         await s.threadGitRevert(bot, thread, path);
         await reload();
       }}
-      onCommit={async () => {
-        const message = window.prompt(t("pn.commitMessage"));
-        if (message?.trim()) await s.threadGitCommit(bot, thread, message);
+      onCommit={async (message) => {
+        await s.threadGitCommit(bot, thread, message);
         await reload();
       }}
       onPush={async () => {

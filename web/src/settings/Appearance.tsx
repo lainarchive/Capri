@@ -4,6 +4,7 @@ import { useStore, PALETTES, BUBBLE_STYLES, type BubbleStyle, type Layout, type 
 import { Seg } from "../chat/model/Seg";
 import { t, tx, type Key } from "../i18n";
 import { Toggle } from "../pages/kit";
+import { isMacPlatform } from "../lib/power";
 
 const PALETTE_NAME: Record<Exclude<Palette, "omh" | "tahoe">, Key> = {
   graphite: "look.graphite",
@@ -35,6 +36,7 @@ const opts = <V extends string>(list: { value: V; label: Key }[]) => list.map((o
 export function Appearance() {
   const s = useStore();
   const look = s.ui.look;
+  const shortcut = isMacPlatform();
   return (
     <div className="ap" data-testid="appearance">
       <div className="ap-preview" aria-hidden="true" data-testid="appearance-preview">
@@ -85,7 +87,10 @@ export function Appearance() {
           ["commandPalette", "look.commandPalette"],
         ] as const).map(([key, label]) => (
           <div className="st-row" key={key}>
-            <div className="st-k"><b>{t(label)}</b></div>
+            <div className="st-k">
+              <b>{t(label)}</b>
+              <span>{key === "reviewMode" ? t("look.reviewModeHint") : tx(key === "missionControl" ? "look.missionControlHint" : "look.commandPaletteHint", { shortcut: key === "missionControl" ? (shortcut ? "⌘⇧M" : "Ctrl+Shift+M") : (shortcut ? "⌘K" : "Ctrl+K") })}</span>
+            </div>
             <div className="st-v"><Toggle on={look[key]} label={t(label)} onChange={(on) => s.setLook({ [key]: on })} testId={`look-${key}`} /></div>
           </div>
         ))}

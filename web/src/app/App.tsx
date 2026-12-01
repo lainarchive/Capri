@@ -44,6 +44,9 @@ export function App() {
   useEffect(() => {
     void startPower();
   }, []);
+  useEffect(() => {
+    if (s.ui.view !== "mission" && s.ui.missionPanelOpen !== null) s.restoreMissionPanel();
+  }, [s.ui.view, s.ui.missionPanelOpen, s.restoreMissionPanel]);
 
   const bot = s.bots.find((b) => b.name === s.selectedBot) ?? null;
   const view = s.ui.view === "mission" && !s.ui.look.missionControl ? "chat" : s.ui.view;

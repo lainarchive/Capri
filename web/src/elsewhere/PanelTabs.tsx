@@ -1,7 +1,7 @@
 // Right panel tabs next to Details: Terminal, Schedule, Worktrees, Diff. Everything here is read-only:
 // the bot runs things, omher shows what it ran and what it changed.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
-import type { Bot, Routine, TerminalRun, Worktree, WorktreeDiff } from "../lib/protocol";
+import type { Bot, DiffFile, Routine, TerminalRun, Worktree, WorktreeDiff } from "../lib/protocol";
 import { getStore, useStore } from "../state/store";
 import { changedFiles } from "../chat/changedFiles";
 import { DiffView } from "../chat/activity/Work";
@@ -312,6 +312,10 @@ export function shouldWaitForWorktrees(data: { worktrees: Worktree[] } | null, s
   return !data && !session;
 }
 
+export function usesGitWorkspace(layout: string): boolean {
+  return layout === "codex" || layout === "rail";
+}
+
 function Refresh({ onClick }: { onClick: () => void }) {
   return (
     <button type="button" className="pn-ref" onClick={onClick} title={t("pn.refresh")} aria-label={t("pn.refresh")}>
@@ -524,7 +528,7 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
         .find((turn) => turn?.id === store.ui.reviewTurn)
     : undefined;
   const reviewFiles = review ? changedFiles(review) : [];
-  const gitWorkspace = store.ui.look.layout === "codex";
+  const gitWorkspace = usesGitWorkspace(store.ui.look.layout);
   const git = useLoad(`git:${gitWorkspace ? "codex" : "off"}:${bot.name}:${chat?.sessionId ?? ""}`, () =>
     gitWorkspace
       ? chat?.sessionId
@@ -620,10 +624,9 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
                     await act().threadGitRevert(bot.name, chat.sessionId, file);
                     git.reload();
                   }}
-                  onCommit={async () => {
+                  onCommit={async (message) => {
                     if (!chat?.sessionId) return;
-                    const message = window.prompt(t("pn.commitMessage"));
-                    if (message?.trim()) await act().threadGitCommit(bot.name, chat.sessionId, message);
+                    await act().threadGitCommit(bot.name, chat.sessionId, message);
                     git.reload();
                   }}
                   onPush={async () => {
@@ -642,7 +645,7 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
                     {d.files.reduce((a, f) => a + f.del, 0)}
                   </span>
                 </div>
-                {d.files.length === 0 && <div className="pn-empty">{t("pn.nothing")}</div>}
+                {d.files.length === 0 && <div className="pn-empty">{d.scope === "turn" ? t("pn.noChangesYet") : t("pn.nothing")}</div>}
               </>
             )}
           {!gitWorkspace && fresh.length > 0 && (
@@ -701,21 +704,57 @@ export function GitWorkspace({
   selectedPath,
   fileDiff,
   onSelectFile,
+  reviewLayout = false,
 }: {
   status: GitStatus;
   compareUrl: string | null;
-  onRevert: (path: string) => void;
-  onCommit: () => void;
-  onPush: () => void;
+  onRevert: (path: string) => void | Promise<void>;
+  onCommit: (message: string) => void | Promise<void>;
+  onPush: () => void | Promise<void>;
   selectedPath?: string | null;
-  fileDiff?: string;
+  fileDiff?: DiffFile | null;
   onSelectFile?: (path: string) => void;
+  reviewLayout?: boolean;
 }) {
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const run = async (action: () => void | Promise<void>) => {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try { await action(); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
+    finally { setBusy(false); }
+  };
+  const totals = status.files.reduce((sum, file) => ({ added: sum.added + file.added, removed: sum.removed + file.removed }), { added: 0, removed: 0 });
+  const statusCode = (value: string) => value.includes("?") ? "?" : value.includes("A") ? "A" : value.includes("D") ? "D" : value.includes("M") ? "M" : value.trim().slice(0, 1) || "M";
+  const actions = (compact = false) => <>
+    <input
+      className={`git-commit-message${compact ? " compact" : ""}`}
+      value={message}
+      placeholder={t("pn.commitMessage")}
+      aria-label={t("pn.commitMessage")}
+      onChange={(event) => setMessage(event.target.value)}
+      data-testid="git-commit-message"
+    />
+    <button type="button" className="codex-chip" disabled={!message.trim() || busy || !status.files.length} onClick={() => void run(async () => { await onCommit(message.trim()); setMessage(""); })} data-testid="git-commit">
+      {t("pn.commit")}
+    </button>
+    <button type="button" className="codex-chip" disabled={busy || !status.files.length} onClick={() => void run(onPush)} data-testid="git-push">{t("pn.push")}</button>
+    {compareUrl && <a className="git-compare-link" href={compareUrl} target="_blank" rel="noreferrer">{t("pn.compareGitHub")}</a>}
+  </>;
   const renderFiles = (files: GitStatus["files"]) => files.map((file) => (
-    <div key={file.path} className="pn-turn-file" data-testid="git-workspace-file">
-      {onSelectFile ? <button type="button" className="df-f" aria-expanded={selectedPath === file.path} onClick={() => onSelectFile(file.path)}>{file.path} <span>{file.status.trim() || "M"} · +{file.added} −{file.removed}</span></button> : <div className="df-f">{file.path}<span>+{file.added} −{file.removed}</span></div>}
-      <button type="button" className="ui-btn" onClick={() => onRevert(file.path)}>{t("pn.revert")}</button>
-      {selectedPath === file.path && fileDiff !== undefined && <pre className="pn-diff" data-testid="review-file-diff">{fileDiff}</pre>}
+    <div key={file.path} className={`git-file${selectedPath === file.path ? " selected" : ""}`} data-testid="git-workspace-file">
+      <button type="button" className="git-file-select" disabled={!onSelectFile} aria-expanded={selectedPath === file.path} onClick={() => onSelectFile?.(file.path)} title={file.path}>
+        <span className={`git-status git-status-${statusCode(file.status)}`}>{statusCode(file.status)}</span>
+        <span className="git-file-path">{file.path.split("/").at(-1)}</span>
+        <span className="git-file-counts"><i>+{file.added}</i> <i>−{file.removed}</i></span>
+      </button>
+      <button type="button" className="git-revert" title={t("pn.revert")} aria-label={`${t("pn.revert")} ${file.path}`} disabled={busy} onClick={() => void run(() => onRevert(file.path))}>
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 5.5H9a3.5 3.5 0 0 1 0 7H7" /><path d="m6.5 2.5-3 3 3 3" /></svg>
+      </button>
+      {!reviewLayout && selectedPath === file.path && fileDiff && <DiffView files={[fileDiff]} />}
     </div>
   ));
   type Directory = { folders: Map<string, Directory>; files: GitStatus["files"] };
@@ -733,27 +772,46 @@ export function GitWorkspace({
     }
     directory.files.push(file);
   }
-  const renderTree = (directory: Directory): ReactNode => <>
-    {Array.from(directory.folders.entries()).map(([folder, child]) => <details key={folder}><summary>{folder}</summary><div className="pn-tree-indent">{renderTree(child)}</div></details>)}
+  const renderTree = (directory: Directory, parent = ""): ReactNode => <>
+    {Array.from(directory.folders.entries()).map(([folder, child]) => {
+      const path = parent ? `${parent}/${folder}` : folder;
+      return <details key={path} open={!!selectedPath && (selectedPath === path || selectedPath.startsWith(`${path}/`))}>
+        <summary>{folder}</summary><div className="pn-tree-indent">{renderTree(child, path)}</div>
+      </details>;
+    })}
     {renderFiles(directory.files)}
   </>;
+  const files = onSelectFile ? renderTree(tree) : renderFiles(status.files);
+  if (reviewLayout) return (
+    <section className="git-review" data-testid="git-workspace">
+      <header className="git-review-head">
+        <span className="codex-chip git-branch">{status.branch}</span>
+        <span>{status.files.length} {t("pn.files", { n: status.files.length })} <i>+{totals.added}</i> <i>−{totals.removed}</i></span>
+        {actions(true)}
+      </header>
+      {error && <div className="git-error" role="alert">{error}</div>}
+      <div className="git-review-grid">
+        <nav className="git-review-tree" aria-label={t("pn.workspaceChanges")}>{files}</nav>
+        <div className="git-review-diff" data-testid="review-file-diff">
+          {fileDiff ? <DiffView files={[fileDiff]} /> : <div className="pn-empty">{t("pn.noChangesYet")}</div>}
+        </div>
+      </div>
+    </section>
+  );
   return (
-    <section data-testid="git-workspace">
+    <section className="git-workspace" data-testid="git-workspace">
       <div className="pn-sec">
         {t("pn.workspaceChanges")}
         <span>
-          {status.files.length === 1 ? t("pn.file1") : t("pn.files", { n: status.files.length })} · +{status.files.reduce((sum, file) => sum + file.added, 0)} −{status.files.reduce((sum, file) => sum + file.removed, 0)}
+          {status.files.length === 1 ? t("pn.file1") : t("pn.files", { n: status.files.length })} · <i>+{totals.added}</i> <i>−{totals.removed}</i>
         </span>
       </div>
-      {onSelectFile && <div className="pn-sec">{t("pn.branch")}: {status.branch}</div>}
-      {status.files.length === 0 ? <div className="pn-empty">{t("pn.nothing")}</div> : onSelectFile
-        ? renderTree(tree)
-        : renderFiles(status.files)}
-      <div className="pn-pick">
-        <button type="button" className="ui-btn" disabled={!status.files.length} onClick={onCommit}>{t("pn.commit")}</button>
-        <button type="button" className="ui-btn" onClick={onPush}>{t("pn.push")}</button>
-        {compareUrl && <a href={compareUrl} target="_blank" rel="noreferrer">{t("pn.compareGitHub")}</a>}
-      </div>
+      {status.files.length === 0 ? <div className="pn-empty">{t("pn.noChangesYet")}</div> : files}
+      {error && <div className="git-error" role="alert">{error}</div>}
+      <footer className="git-workspace-footer">
+        <span className="codex-chip git-branch">{status.branch}</span>
+        {actions()}
+      </footer>
     </section>
   );
 }

@@ -25,6 +25,10 @@ describe("Appearance layout", () => {
     expect(html).toContain("Mission Control");
     expect(html).toContain("Review mode");
     expect(html).toContain("Command palette");
+    expect(html).toContain("A grid of every live thread, Ctrl+Shift+M");
+    expect(html).toContain("Swap a thread");
+    expect(html).toContain("changed files");
+    expect(html).toContain("Ctrl+K to jump anywhere or run a command");
     expect(html.indexOf("Layout")).toBeLessThan(html.indexOf("Colour"));
   });
 });

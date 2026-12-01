@@ -2,7 +2,7 @@ import { useMemo, useState, type KeyboardEvent } from "react";
 import { selectAsks, selectSidebarBots, useStore } from "../state/store";
 import type { ThreadRow } from "../threads/types";
 import { rowStatus } from "../threads/ThreadTree";
-import { CalendarIcon, GearIcon, GridIcon, PlugIcon, PlusIcon, SearchIcon } from "../ui";
+import { Avatar, CalendarIcon, GearIcon, GridIcon, PlugIcon, PlusIcon, SearchIcon, TerminalIcon } from "../ui";
 import { t } from "../i18n";
 import { matchesSearch, searchKey } from "../lib/textMatch";
 import { NeedsStrip } from "./Needs";
@@ -157,15 +157,20 @@ export function CodexSidebar({ rail = false }: { rail?: boolean }) {
   };
 
   return (
-    <aside className="side codex-sidebar" data-testid="codex-sidebar" onKeyDown={moveTreeFocus}>
+    <aside className={`side codex-sidebar${rail ? " rail-sidebar" : ""}`} data-testid="codex-sidebar" onKeyDown={moveTreeFocus}>
       <div className="codex-side-head">
-        <div className="cap-brand">
-          <span className="cap-dots" aria-hidden="true"><i /><i /><i /></span>
-          <span className="cap-mark" aria-hidden="true">C</span>
-          <span>{t("app.brand")}</span>
-        </div>
+        {rail ? <div className="codex-rail-bot"><Avatar bot={bot?.name ?? ""} size={24} /><b>{bot?.display_name || bot?.name}</b></div> :
+          <div className="cap-brand">
+            <span className="cap-dots" aria-hidden="true"><i /><i /><i /></span>
+            <span className="cap-mark" aria-hidden="true">C</span>
+            <span>{t("app.brand")}</span>
+          </div>}
       </div>
-      <div className="codex-actions">
+      {rail ? <div className="codex-actions">
+        <button type="button" className={`codex-action${s.ui.view === "chat" && !s.ui.thread ? " on" : ""}`} onClick={() => bot && void s.selectBot(bot.name)}>
+          <Avatar bot={bot?.name ?? ""} size={17} /><span>{t("codex.mainChat")}</span>
+        </button>
+      </div> : <div className="codex-actions">
         <button type="button" className="codex-action" onClick={() => bot && void s.newThread(bot.name)}>
           <PlusIcon /><span>{t("codex.newThread")}</span>
         </button>
@@ -190,13 +195,10 @@ export function CodexSidebar({ rail = false }: { rail?: boolean }) {
         <button type="button" className={`codex-action${s.ui.view === "apps" ? " on" : ""}`} onClick={() => s.openApps()}>
           <GridIcon /><span>{t("nav.apps")}</span>
         </button>
-        {s.ui.look.layout === "rail" && <button type="button" className="codex-action" onClick={() => openNewSessionMenu()}>
-          <GridIcon /><span>{t("nav.terminals")}</span>
-        </button>}
         {s.ui.look.missionControl && <button type="button" className={`codex-action${s.ui.view === "mission" ? " on" : ""}`} onClick={() => s.openMission()}>
           <GridIcon /><span>{t("nav.mission")}</span>
         </button>}
-      </div>
+      </div>}
       <NeedsStrip asks={asks} />
       <div className="codex-projects">
         <div className="codex-section-label">{t("codex.projects")}</div>
@@ -229,7 +231,20 @@ export function CodexSidebar({ rail = false }: { rail?: boolean }) {
         <div className="codex-section-label">{t("codex.chats")}</div>
         {threadTree(groups.find(([cwd]) => !cwd)?.[1] ?? [])}
       </section>
-      <footer className="codex-side-foot">
+      {rail && <div className="codex-rail-actions">
+        <button type="button" className="codex-action" onClick={() => bot && void s.newThread(bot.name)}><PlusIcon /><span>{t("codex.newThread")}</span></button>
+        <button type="button" className="codex-action" onClick={() => openNewSessionMenu()}><TerminalIcon /><span>{t("nav.terminals")}</span></button>
+        <div className="codex-rail-links">
+          <button type="button" title={t("nav.plugins")} aria-label={t("nav.plugins")} className={s.ui.view === "plugins" ? "on" : ""} onClick={() => s.openPlugins()}><PlugIcon /></button>
+          <button type="button" title={t("nav.automations")} aria-label={t("nav.automations")} className={s.ui.view === "automations" ? "on" : ""} onClick={() => s.openAutomations()}><CalendarIcon /></button>
+          <button type="button" title={t("nav.apps")} aria-label={t("nav.apps")} className={s.ui.view === "apps" ? "on" : ""} onClick={() => s.openApps()}><GridIcon /></button>
+        </div>
+      </div>}
+      {rail && <footer className="codex-side-foot rail-side-foot">
+        <Usage />
+        <div className="codex-foot-actions"><UpdateButton /></div>
+      </footer>}
+      {!rail && <footer className="codex-side-foot">
         <label className="codex-bot-select">
           <span className="codex-bot-mark" aria-hidden="true">{(bot?.display_name ?? "C").slice(0, 1)}</span>
           <select aria-label={t("codex.bot")} value={bot?.name ?? ""} onChange={(event) => void s.selectBot(event.target.value)}>
@@ -241,7 +256,7 @@ export function CodexSidebar({ rail = false }: { rail?: boolean }) {
           <UpdateButton />
           <button type="button" title={t("nav.settings")} aria-label={t("nav.settings")} onClick={() => s.openSettings()}><GearIcon /></button>
         </div>
-      </footer>
+      </footer>}
         <SidebarResizer rail={rail} />
     </aside>
   );

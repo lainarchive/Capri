@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { GitWorkspace, shouldWaitForWorktrees } from "./PanelTabs";
+import { GitWorkspace, shouldWaitForWorktrees, usesGitWorkspace } from "./PanelTabs";
 
 describe("DiffTab worktree loading", () => {
   it("lets a thread diff load when Capri has no worktree list", () => {
@@ -9,6 +9,12 @@ describe("DiffTab worktree loading", () => {
 
   it("waits for worktrees when no chat session can supply a turn diff", () => {
     expect(shouldWaitForWorktrees(null)).toBe(true);
+  });
+
+  it("uses live thread Git status in Codex and Rail, but not Omher", () => {
+    expect(usesGitWorkspace("codex")).toBe(true);
+    expect(usesGitWorkspace("rail")).toBe(true);
+    expect(usesGitWorkspace("omher")).toBe(false);
   });
 
   it("renders the workspace files returned by git.status", () => {
@@ -22,5 +28,28 @@ describe("DiffTab worktree loading", () => {
     expect(html).toContain("data-testid=\"git-workspace-file\"");
     expect(html).toContain("src/main.rs");
     expect(html).toContain("1 file");
+    expect(html).toContain("git-status-M");
+    expect(html).toContain("+2");
+    expect(html).toContain("−1");
+  });
+
+  it("renders git.status files in the split Review workspace", () => {
+    const html = renderToStaticMarkup(<GitWorkspace
+      status={{ branch: "main", ahead: 0, files: [{ path: "src/components/main.tsx", status: " M", added: 3, removed: 2 }] }}
+      compareUrl={null}
+      selectedPath="src/components/main.tsx"
+      fileDiff={{ path: "src/components/main.tsx", kind: "update", lines: ["@@ -1 +1 @@","-old","+new"], added: 1, removed: 1 }}
+      onSelectFile={vi.fn()}
+      onRevert={vi.fn()}
+      onCommit={vi.fn()}
+      onPush={vi.fn()}
+      reviewLayout
+    />);
+    expect(html).toContain("git-review-grid");
+    expect(html).toContain("<summary>src</summary>");
+    expect(html).toContain("<summary>components</summary>");
+    expect(html).toContain("main.tsx");
+    expect(html).toContain("data-old=\"1\"");
+    expect(html).toContain("data-new=\"1\"");
   });
 });

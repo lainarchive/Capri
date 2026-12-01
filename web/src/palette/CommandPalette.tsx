@@ -5,6 +5,7 @@ import { parseCommands } from "../chat/parts/commands";
 import { openNewChatMenu } from "../sessions/SessionsSection";
 import { toggleTerminal } from "../terminal/state";
 import { t } from "../i18n";
+import { isMacPlatform } from "../lib/power";
 import "./palette.css";
 
 export interface PaletteItem {
@@ -13,6 +14,7 @@ export interface PaletteItem {
   label: string;
   search: string;
   run: () => void;
+  hint?: string;
 }
 
 export function fuzzyRank(text: string, query: string): number | null {
@@ -34,13 +36,44 @@ export function fuzzyRank(text: string, query: string): number | null {
 
 export function rankPalette(items: PaletteItem[], query: string, recent: string[] = []): PaletteItem[] {
   const recency = new Map(recent.map((id, index) => [id, index]));
-  return items.map((item, index) => ({ item, index, score: fuzzyRank(`${item.label} ${item.search}`, query) }))
-    .filter((entry): entry is { item: PaletteItem; index: number; score: number } => entry.score !== null)
-    .sort((a, b) => (recency.has(a.item.id) ? -1000 + recency.get(a.item.id)! : -a.score) - (recency.has(b.item.id) ? -1000 + recency.get(b.item.id)! : -b.score) || a.index - b.index)
+  const needle = query.toLocaleLowerCase().trim();
+  const rank = (item: PaletteItem): { tier: number; quality: number } | null => {
+    if (!needle) return { tier: 0, quality: 0 };
+    const candidates = [item.label, item.search].map((text) => text.toLocaleLowerCase().trim()).filter(Boolean);
+    if (candidates.some((text) => text === needle)) return { tier: 0, quality: 0 };
+    if (candidates.some((text) => text.startsWith(needle))) return { tier: 1, quality: 0 };
+    if (candidates.some((text) => text.split(/[\s/._-]+/).some((word) => word.startsWith(needle)))) return { tier: 2, quality: 0 };
+    if (candidates.some((text) => text.includes(needle))) return { tier: 3, quality: 0 };
+    const scores = candidates.map((text) => fuzzyRank(text, needle)).filter((score): score is number => score !== null);
+    return scores.length ? { tier: 4, quality: Math.max(...scores) } : null;
+  };
+  return items.map((item, index) => ({ item, index, rank: rank(item) }))
+    .filter((entry): entry is { item: PaletteItem; index: number; rank: { tier: number; quality: number } } => entry.rank !== null)
+    .sort((a, b) => a.rank.tier - b.rank.tier || b.rank.quality - a.rank.quality ||
+      (recency.get(a.item.id) ?? Infinity) - (recency.get(b.item.id) ?? Infinity) || a.index - b.index)
     .slice(0, 50).map(({ item }) => item);
 }
 
 export function activatePaletteItem(item: PaletteItem) { item.run(); }
+
+function PaletteIcon({ group }: { group: string }) {
+  return <svg className="palette-icon" viewBox="0 0 16 16" aria-hidden="true">
+    {group === t("palette.threads") ? <><path d="M3 2.5h7l3 3v8H3z" /><path d="M10 2.5v3h3M5.5 8h5M5.5 10.5h5" /></> :
+      group === t("palette.commands") ? <><path d="m3 4 4 4-4 4M9 12h4" /></> :
+        group === t("palette.bots") ? <><circle cx="8" cy="5" r="2.5" /><path d="M3 13c.5-2.3 2.2-3.5 5-3.5s4.5 1.2 5 3.5z" /></> :
+          group === t("palette.pages") ? <><path d="M3 2.5h7l3 3v8H3z" /><path d="M10 2.5v3h3M5.5 8h5M5.5 10.5h5" /></> :
+            <><path d="m4 8 3 3 5-6" /><circle cx="8" cy="8" r="6" /></>}
+  </svg>;
+}
+
+function paletteHint(item: PaletteItem): string {
+  const mac = isMacPlatform();
+  if (item.hint) return item.hint;
+  if (item.id === "mission") return mac ? "⌘⇧M" : "Ctrl+Shift+M";
+  if (item.id === "terminal") return "Ctrl+`";
+  if (item.id.startsWith("slash:")) return "Enter";
+  return "↵";
+}
 
 export function CommandPalette() {
   const s = useStore();
@@ -62,9 +95,9 @@ export function CommandPalette() {
     if (!s.ui.paletteOpen || !s.ui.look.commandPalette) return [];
     const result: PaletteItem[] = [];
     for (const owner of s.bots) {
-      for (const row of s.threads[owner.name] ?? []) result.push({ id: `thread:${owner.name}:${row.thread}`, group: t("palette.threads"), label: row.title, search: owner.display_name || owner.name, run: () => void s.openThread(owner.name, row.thread) });
+      for (const row of s.threads[owner.name] ?? []) result.push({ id: `thread:${owner.name}:${row.thread}`, group: t("palette.threads"), label: row.title, search: owner.display_name || owner.name, hint: owner.display_name || owner.name, run: () => void s.openThread(owner.name, row.thread) });
     }
-    for (const owner of selectSidebarBots(s)) result.push({ id: `bot:${owner.name}`, group: t("palette.bots"), label: owner.display_name || owner.name, search: owner.name, run: () => void s.selectBot(owner.name) });
+    for (const owner of selectSidebarBots(s)) result.push({ id: `bot:${owner.name}`, group: t("palette.bots"), label: owner.display_name || owner.name, search: owner.name, hint: owner.name, run: () => void s.selectBot(owner.name) });
     const page = (id: string, label: string, run: () => void): PaletteItem => ({ id, group: t("palette.pages"), label, search: label, run });
     result.push(page("settings", t("nav.settings"), () => s.openSettings()));
     result.push(page("settings:general", t("set.general"), () => s.openSettings("general")));
@@ -88,6 +121,12 @@ export function CommandPalette() {
     return result;
   }, [s, commands]);
   const shown = rankPalette(items, query, recent);
+  const groups = shown.reduce<{ name: string; items: { item: PaletteItem; index: number }[] }[]>((result, item, index) => {
+    const last = result.at(-1);
+    if (last?.name === item.group) last.items.push({ item, index });
+    else result.push({ name: item.group, items: [{ item, index }] });
+    return result;
+  }, []);
   useEffect(() => setActive(0), [query]);
   if (!s.ui.look.commandPalette || !s.ui.paletteOpen) return null;
   const close = () => { s.setPaletteOpen(false); setQuery(""); };
@@ -101,18 +140,26 @@ export function CommandPalette() {
   };
   return <div className="palette-backdrop" onMouseDown={(event) => event.target === event.currentTarget && close()}>
     <section role="dialog" aria-modal="true" aria-label={t("palette.title")} className="palette-dialog">
-      <input autoFocus value={query} aria-label={t("palette.title")} onChange={(event) => setQuery(event.target.value)}
+      <div className="palette-search">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5" /><path d="m10.5 10.5 3 3" /></svg>
+        <input autoFocus value={query} aria-label={t("palette.title")} placeholder={t("palette.search")} onChange={(event) => setQuery(event.target.value)}
         onKeyDown={(event) => {
           if (event.key === "Escape") { event.preventDefault(); close(); }
           if (event.key === "ArrowDown") { event.preventDefault(); setActive((index) => Math.min(shown.length - 1, index + 1)); }
           if (event.key === "ArrowUp") { event.preventDefault(); setActive((index) => Math.max(0, index - 1)); }
           if (event.key === "Enter") { event.preventDefault(); pick(shown[active]); }
         }} />
-      <div role="listbox" aria-label={t("palette.results")} aria-activedescendant={shown[active] ? `palette-${active}` : undefined}>
-        {shown.map((item, index) => <button id={`palette-${index}`} role="option" aria-selected={index === active} key={item.id} onMouseEnter={() => setActive(index)} onClick={() => pick(item)}>
-          <small>{item.group}</small><span>{item.label}</span>
-        </button>)}
+        <kbd>{t("palette.escape")}</kbd>
       </div>
+      <div role="listbox" aria-label={t("palette.results")} aria-activedescendant={shown[active] ? `palette-${active}` : undefined}>
+        {groups.map((group) => <div className="palette-group" key={group.name}>
+          <h2>{group.name}</h2>
+          {group.items.map(({ item, index }) => <button id={`palette-${index}`} role="option" aria-selected={index === active} key={item.id} onMouseEnter={() => setActive(index)} onClick={() => pick(item)}>
+            <PaletteIcon group={item.group} /><span className="palette-label">{item.label}</span><kbd>{paletteHint(item)}</kbd>
+          </button>)}
+        </div>)}
+      </div>
+      <footer className="palette-footer"><span><kbd>↑↓</kbd> {t("palette.navigate")}</span><span><kbd>↵</kbd> {t("palette.open")}</span><span><kbd>{t("palette.escape")}</kbd> {t("palette.close")}</span></footer>
     </section>
   </div>;
 }

@@ -2,14 +2,15 @@ import { describe, expect, it, vi } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { GitWorkspace } from "../elsewhere/PanelTabs";
-import { loadThreadReview } from "./ThreadReview";
+import { DiffView } from "../chat/activity/Work";
+import { loadThreadReview, parseReviewDiff } from "./ThreadReview";
 
 describe("thread review", () => {
   it("loads status and the first file diff from git operations", async () => {
     const status = vi.fn().mockResolvedValue({ branch: "work", ahead: 0, files: [{ path: "src/a.ts", status: " M", added: 2, removed: 1 }] });
     const diff = vi.fn().mockResolvedValue({ diff: "+new" });
     const result = await loadThreadReview(status, diff);
-    expect(result).toMatchObject({ path: "src/a.ts", diff: "+new" });
+    expect(result).toMatchObject({ path: "src/a.ts", diff: { path: "src/a.ts", lines: ["+new"] } });
     expect(status).toHaveBeenCalledOnce();
     expect(diff).toHaveBeenCalledWith("src/a.ts");
   });
@@ -19,7 +20,7 @@ describe("thread review", () => {
       status: { branch: "feature", ahead: 0, files: [{ path: "src/components/a.ts", status: " M", added: 2, removed: 1 }] },
       compareUrl: null,
       selectedPath: "src/components/a.ts",
-      fileDiff: "+new",
+      fileDiff: { path: "src/components/a.ts", kind: "update", lines: ["@@ -1 +1 @@", "-old", "+new"], added: 1, removed: 1 },
       onSelectFile: () => {},
       onRevert: () => {},
       onCommit: () => {},
@@ -29,6 +30,27 @@ describe("thread review", () => {
     expect(html).toContain("<summary>components</summary>");
     expect(html).toContain("src/components/a.ts");
     expect(html).toContain("feature");
-    expect(html).toContain("+new");
+    expect(html).toContain("data-kind=\"add\"");
+    expect(html).toContain("data-old=\"1\"");
+    expect(html).toContain("data-new=\"1\"");
+  });
+
+  it("drops Git headers and retains hunks for the shared numbered diff renderer", () => {
+    const diff = parseReviewDiff("src/a.ts", [
+      "diff --git a/src/a.ts b/src/a.ts",
+      "index 123..456 100644",
+      "--- a/src/a.ts",
+      "+++ b/src/a.ts",
+      "@@ -2,2 +2,3 @@",
+      " context",
+      "-old",
+      "+new",
+      "+extra",
+    ].join("\n"), " M", 2, 1);
+    expect(diff.lines).toEqual(["@@ -2,2 +2,3 @@", " context", "-old", "+new", "+extra"]);
+    const html = renderToStaticMarkup(createElement(DiffView, { files: [diff] }));
+    expect(html).not.toContain("diff --git");
+    expect(html).toContain("data-old=\"2\"");
+    expect(html).toContain("data-new=\"2\"");
   });
 });

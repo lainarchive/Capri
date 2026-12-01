@@ -19,6 +19,19 @@
   min-width: 0;
   font-size: 13px;
 }
+.codex-rail-bot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+}
+.codex-rail-bot b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
 .codex-actions {
   display: grid;
   gap: 2px;
@@ -275,6 +288,16 @@
   background: var(--pop);
   color: var(--ink);
 }
+.codex-rail-actions { display: grid; gap: 3px; margin-top: auto; }
+.codex-rail-links { display: flex; gap: 4px; padding: 2px 3px; }
+.codex-rail-links button { display: grid; place-items: center; width: 28px; height: 26px; border: 1px solid transparent; border-radius: 6px; color: var(--quiet); background: transparent; cursor: pointer; }
+.codex-rail-links button:hover,
+.codex-rail-links button.on { border-color: var(--line-soft); background: var(--pop); color: var(--ink); }
+.codex-rail-links svg { width: 14px; height: 14px; }
+.rail-side-foot { gap: 2px; padding-top: 2px; }
+.rail-side-foot .usage { padding-inline: 4px; }
+.rail-side-foot .codex-foot-actions { justify-content: flex-start; }
+.rail-sidebar { padding: 10px 9px 8px; }
 .codex-foot-actions svg {
   width: 15px;
   height: 15px;

@@ -31,7 +31,16 @@ export interface ThreadOpenResult {
   session_id: string;
   title: string;
   cwd: string;
-  messages: { id: string; role: "user" | "assistant"; text: string; ts: number; queued?: boolean }[];
+  messages: {
+    id: string;
+    role: "user" | "assistant";
+    text: string;
+    ts: number;
+    queued?: boolean;
+    duration_ms?: number | null;
+    tools?: { id: string; name: string; args: unknown; ok: boolean; output: string }[];
+    changes?: { path: string; before?: string | null; after: string }[];
+  }[];
   running: boolean;
   /** Turns of this thread Hermes lost in a restart (as `chat.open`'s). */
   lost?: LostTurn[];

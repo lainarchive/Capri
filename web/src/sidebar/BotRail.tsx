@@ -23,6 +23,7 @@ export function BotRail() {
   return (
     <div className="bot-rail-layout" data-testid="bot-rail">
       <nav className="bot-rail-icons" aria-label={t("nav.bots")}>
+        <div className="bot-rail-lights" aria-hidden="true"><i /><i /><i /></div>
         {bots.map((bot) => {
           const threadKeys = (s.threads[bot.name] ?? []).map((row) => threadKey(bot.name, row.thread));
           const needsCount = railNeedsCount(asks.map((ask) => ask.bot), bot.name, threadKeys);

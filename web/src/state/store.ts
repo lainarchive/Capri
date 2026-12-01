@@ -605,6 +605,9 @@ export interface Look {
 export const PALETTES: Palette[] = ["omh", "graphite", "ocean", "forest", "sunset", "rose", "tahoe"];
 export interface Ui {
   panelOpen: boolean;
+  missionPanelOpen: boolean | null;
+  missionPanelMax: boolean;
+  missionPanelTab: PanelTabId | null;
   panelTab: PanelTabId;
   reviewClosed: string[];
   reviewSeen: Record<string, string>;
@@ -938,6 +941,9 @@ export function initialState(): AppState {
     threads: {},
     ui: {
       panelOpen: false,
+      missionPanelOpen: null,
+      missionPanelMax: false,
+      missionPanelTab: null,
       panelTab: "details",
       reviewClosed: [],
       reviewSeen: {},
@@ -1223,6 +1229,73 @@ export function replyChipFor(a: Away): ReplyChip | null {
 }
 const SOURCE_NAMES: Record<string, string> = { slack: "Slack", discord: "Discord", telegram: "Telegram" };
 
+function transcriptActivity(message: Msg): ActivityItem | null {
+  if (message.role !== "assistant" || (!message.tools?.length && !message.changes?.length)) return null;
+  const at = message.ts * 1000;
+  const startedAt = at - (message.duration_ms ?? 0);
+  const steps: Step[] = (message.tools ?? []).map((tool, i) => {
+    const args = tool.args && typeof tool.args === "object" ? tool.args as Record<string, unknown> : {};
+    const detail = [args.path, args.command, args.query, args.pattern].find((value) => typeof value === "string");
+    return {
+      id: tool.id || `transcript:${message.id}:${i}`,
+      name: tool.name,
+      detail: typeof detail === "string" ? detail : "",
+      startedAt,
+      endedAt: at,
+      ok: tool.ok,
+      ...(!tool.ok && tool.output ? { error: tool.output } : {}),
+    };
+  });
+  const toLines = (text: string) => {
+    const lines = text.split(/\r?\n/);
+    if (lines.at(-1) === "") lines.pop();
+    return lines;
+  };
+  const diffs = (message.changes ?? []).map((change) => {
+    const before = toLines(change.before ?? "");
+    const after = toLines(change.after ?? "");
+    return {
+      path: change.path,
+      kind: before.length ? (after.length ? "update" as const : "delete" as const) : "add" as const,
+      lines: [...after.map((line) => `+${line}`), ...before.map((line) => `-${line}`)],
+      added: after.length,
+      removed: before.length,
+    };
+  });
+  if (diffs.length) {
+    const writers = steps.filter((step) => /^(write_file|patch|edit_file|delete_file|apply_patch)$/.test(step.name));
+    if (writers.length) {
+      const remaining = [...diffs];
+      for (const writer of writers) {
+        const matched = remaining.filter((file) => writer.detail === file.path || writer.detail.includes(file.path));
+        if (matched.length) {
+          writer.diff = [...(writer.diff ?? []), ...matched];
+          for (const file of matched) remaining.splice(remaining.indexOf(file), 1);
+        }
+      }
+      if (remaining.length) {
+        const lastWriter = writers[writers.length - 1]!;
+        lastWriter.diff = [...(lastWriter.diff ?? []), ...remaining];
+      }
+    } else steps.push({
+      id: `transcript:changes:${message.id}`,
+      name: "write_file",
+      detail: diffs.map((file) => file.path).join(", "),
+      startedAt,
+      endedAt: at,
+      ok: true,
+      diff: diffs,
+    });
+  }
+  const id = `transcript:${message.id}`;
+  return {
+    kind: "activity",
+    id,
+    ts: message.ts,
+    turn: { id, startedAt, endedAt: at, outcome: "done", status: "", steps, skills: [], streaming: "" },
+  };
+}
+
 /** `since`: when the chat.open request went out. A turn that started or ended after that is newer than the reply's
  *  `running`, which then changes nothing: the live events are the truth for it. */
 function applyOpened(chat: Chat, opened: ChatOpenResult, now: number, bot: string, since = Infinity): Chat {
@@ -1257,7 +1330,11 @@ function applyOpened(chat: Chat, opened: ChatOpenResult, now: number, bot: strin
   }
   let k = 0;
   const serverAll: ChatItem[] = opened.messages.flatMap((m): ChatItem[] => {
-    if (!m.kind) return [server[k++]];
+    if (!m.kind) {
+      const item = server[k++];
+      const activity = transcriptActivity(m);
+      return activity ? [activity, item] : [item];
+    }
     const it = teammates.get(m.id);
     return it ? [it] : [];
   });
@@ -1397,6 +1474,7 @@ export type Action =
   | { type: "ui.apps"; bot?: string | null }
   | { type: "ui.tasks" }
   | { type: "ui.mission" }
+  | { type: "ui.mission.restore" }
   | { type: "ui.palette"; open: boolean }
   | { type: "ui.reviewMode"; key: string; open: boolean }
   | { type: "ui.lang"; lang: Lang }
@@ -2218,7 +2296,34 @@ export function reduce(state: AppState, a: Action): AppState {
     case "ui.tasks":
       return { ...state, ui: { ...state.ui, view: "tasks", back: backOf(state.ui) } };
     case "ui.mission":
-      return { ...state, ui: { ...state.ui, view: "mission", back: backOf(state.ui) } };
+      return state.ui.view === "mission" ? state : {
+        ...state,
+        ui: {
+          ...state.ui,
+          view: "mission",
+          back: backOf(state.ui),
+          missionPanelOpen: state.ui.panelOpen,
+          missionPanelMax: state.ui.panelMax,
+          missionPanelTab: state.ui.panelTab,
+          panelOpen: false,
+          panelMax: false,
+        },
+      };
+    case "ui.mission.restore":
+      return state.ui.missionPanelOpen === null
+        ? state
+        : {
+            ...state,
+            ui: {
+              ...state.ui,
+              panelOpen: state.ui.missionPanelOpen,
+              panelMax: state.ui.missionPanelMax,
+              ...(state.ui.missionPanelTab ? { panelTab: state.ui.missionPanelTab } : {}),
+              missionPanelOpen: null,
+              missionPanelMax: false,
+              missionPanelTab: null,
+            },
+          };
     case "ui.palette":
       return { ...state, ui: { ...state.ui, paletteOpen: a.open } };
     case "ui.reviewMode":
@@ -2765,6 +2870,7 @@ export interface Actions {
   setTheme(theme: Theme): void;
   setLook(look: Partial<Look>): void;
   openMission(): void;
+  restoreMissionPanel(): void;
   setReviewMode(bot: string, thread: string, open: boolean): void;
   setPaletteOpen(open: boolean): void;
   prefillChat(chatKey: string, text: string): void;
@@ -3893,6 +3999,7 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
     },
     openTasks: () => dispatch({ type: "ui.tasks" }),
     openMission: () => dispatch({ type: "ui.mission" }),
+    restoreMissionPanel: () => dispatch({ type: "ui.mission.restore" }),
     setReviewMode(bot, thread, open) {
       const key = threadKey(bot, thread);
       const next = { ...state.ui.reviewMode, [key]: open };

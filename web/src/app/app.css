@@ -51,6 +51,35 @@ html[data-theme="dark"][data-palette="tahoe"] .details {
 [data-layout="rail"] .window.panel-open {
   grid-template-columns: calc(56px + var(--side-w)) minmax(0, 1fr) var(--panel-w);
 }
+html[data-layout="rail"] .codex-sidebar {
+  margin: 0;
+  border-radius: 0;
+  border-right: 1px solid var(--line-soft);
+}
+html[data-layout="rail"][data-theme="dark"][data-palette="tahoe"] .codex-sidebar {
+  margin: 0 !important;
+  border: 0 !important;
+  border-right: 1px solid var(--line-soft) !important;
+  border-radius: 0 !important;
+  background: var(--side) !important;
+  backdrop-filter: none !important;
+  box-shadow: none !important;
+}
+[data-layout="codex"] .pn-turn-diff .df-l,
+[data-layout="rail"] .pn-turn-diff .df-l {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+}
+[data-layout="codex"] .codex-changed-files .dv-l:not(.hunk),
+[data-layout="codex"] .pn-turn-diff .dv-l:not(.hunk) {
+  display: block;
+  box-sizing: border-box;
+  width: max-content;
+  min-width: 100%;
+  white-space: pre;
+  overflow-wrap: normal;
+}
 .main {
   display: flex;
   flex-direction: column;

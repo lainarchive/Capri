@@ -61,7 +61,7 @@ export default function DetailsPanel({ bot, open, onClose }: SlotProps["detailsP
           type="button"
           role="tab"
           aria-selected={tab === t.id}
-          title={t.id === "diff" && s.ui.look.layout === "codex" ? tr("pn.review") : t.label}
+          title={t.id === "diff" && s.ui.look.layout !== "omher" ? tr("pn.review") : t.label}
           className={`pn-tab${tab === t.id ? " on" : ""}`}
           onClick={() => {
             markTabPicked(s.ui.look.layout);
@@ -70,7 +70,7 @@ export default function DetailsPanel({ bot, open, onClose }: SlotProps["detailsP
           data-testid={`panel-tab-${t.id}`}
         >
           {TAB_ICON[t.id]}
-          {tab === t.id && <span>{t.id === "diff" && s.ui.look.layout === "codex" ? tr("pn.review") : t.label}</span>}
+          {tab === t.id && <span>{t.id === "diff" && s.ui.look.layout !== "omher" ? tr("pn.review") : t.label}</span>}
         </button>
       ))}
       <PanelMaxButton />

@@ -228,6 +228,10 @@ export interface Msg {
   bot_reply?: { delivery_id: string; status: string; target?: string; target_bot?: string };
   bot_in?: BotIncoming;
   process_done?: ProcessDone;
+  /** Stored tool calls and file changes, restored into the activity timeline after reopening a thread. */
+  duration_ms?: number | null;
+  tools?: { id: string; name: string; args: unknown; ok: boolean; output: string }[];
+  changes?: { path: string; before?: string | null; after: string }[];
 }
 
 /** A bot's `message_agent` call (rule 59): whom it is to as the bot wrote it, the bot of this computer that is when it
