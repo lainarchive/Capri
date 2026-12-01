@@ -12,6 +12,7 @@ async fn main() {
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
+    let access_token = parse_access_token(std::env::var("RELAY_TOKEN").ok())?;
     let address = std::env::var("RELAY_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:8787".into())
         .parse::<SocketAddr>()?;
@@ -26,12 +27,35 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .filter(|host| !host.is_empty())
         .map(str::to_owned)
         .collect();
-    let access_token = std::env::var("RELAY_TOKEN")
-        .ok()
-        .filter(|token| !token.is_empty());
     let app = server::app(&data_dir, &web_dir, allowed_hosts, access_token).await?;
     let listener = TcpListener::bind(address).await?;
     println!("Relay listening on http://{address}");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+fn parse_access_token(value: Option<String>) -> Result<Option<String>, std::io::Error> {
+    match value {
+        Some(token) if token.trim().is_empty() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "RELAY_TOKEN is empty",
+        )),
+        value => Ok(value),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_access_token;
+
+    #[test]
+    fn unset_access_token_disables_auth() {
+        assert_eq!(parse_access_token(None).unwrap(), None);
+    }
+
+    #[test]
+    fn empty_access_token_fails() {
+        let error = parse_access_token(Some(" \t ".into())).unwrap_err();
+        assert_eq!(error.to_string(), "RELAY_TOKEN is empty");
+    }
 }
