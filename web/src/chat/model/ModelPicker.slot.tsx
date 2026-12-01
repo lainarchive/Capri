@@ -19,7 +19,6 @@ import { filterRows, isCurrent, modelRows, vendorsPresent, type ModelRow } from 
 import { modelName } from "../../runs/format";
 import { t, tx } from "../../i18n";
 import { composing } from "../../lib/ime";
-import { useBotReady } from "../connect/ready";
 import { OPEN_MODEL_PICKER } from "../../lib/modelPickerEvent";
 
 export const slot = "modelPicker";
@@ -41,7 +40,6 @@ export default function ModelPicker({ bot, chat }: SlotProps["modelPicker"]) {
   // saved `none` on a route that cannot send it selects nothing
   const sent = sentLevel(reasoning, wire, opts?.reasoning_levels);
   const offline = bot.status === "offline";
-  const noAccount = useBotReady(bot.name).status === "not";
   const [query, setQuery] = useState("");
   const [vendor, setVendor] = useState("all");
   const [active, setActive] = useState(0);
@@ -165,10 +163,10 @@ export default function ModelPicker({ bot, chat }: SlotProps["modelPicker"]) {
       >
         <span
           className="mp-mk"
-          title={offline ? t("bot.offline") : noAccount ? t("cn.needs", { bot: bot.display_name }) : t("bot.online")}
+          title={offline ? t("bot.offline") : t("bot.online")}
         >
           <ModelIcon model={model} provider={provider} size={14} />
-          <span className={`mp-d${offline || noAccount ? "" : " live"}`} aria-hidden="true" data-testid="model-dot" />
+          <span className={`mp-d${offline ? "" : " live"}`} aria-hidden="true" data-testid="model-dot" />
         </span>
         <span className="mp-l" title={model || undefined} data-testid="model-label">
           {model ? modelName(model) : t("mp.pick")}
@@ -250,7 +248,7 @@ export default function ModelPicker({ bot, chat }: SlotProps["modelPicker"]) {
               <div className="mp-empty">{offline ? t("mp.offline", { bot: bot.display_name }) : t("mp.loading")}</div>
             ) : !shown.length ? (
               <div className="mp-empty" data-testid="model-empty">
-                {!empty ? t("mp.none") : t(noAccount ? "mp.noAccount" : "mp.noModels", { bot: bot.display_name })}
+                {!empty ? t("mp.none") : t("mp.noModels", { bot: bot.display_name })}
               </div>
             ) : (
               groups.map((g) => (

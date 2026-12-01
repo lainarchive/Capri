@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode, type WheelEvent } from "react";
 import { createPortal } from "react-dom";
 import type { MediaFile } from "../../lib/protocol";
-import { canOpenFiles, openMedia, revealLabel } from "../../lib/openMedia";
 import { useStore } from "../../state/store";
 import { fileName, fileSize, mediaKind, type MediaKind } from "./mediaLines";
 import "./media.css";
@@ -136,21 +135,5 @@ export function FileRow({ name, size, title, testId, children }: { name: string;
 }
 
 function FileCard({ file }: { file: MediaFile }) {
-  // a file on another computer (a bot over SSH) has no path here to open: only its name and size show
-  // (on a server, rule 47, every bot's file is there)
-  if (file.remote || remoteOnly()) return <FileRow name={file.name} size={file.size} title={t("peer.fileThere")} testId="media-file" />;
-  return (
-    <FileRow name={file.name} size={file.size} title={file.path} testId="media-file">
-      <span className="media-acts">
-        <button type="button" data-testid="media-open" onClick={() => void openMedia(file.path).catch(() => {})}>
-          {t("md.open")}
-        </button>
-        {canOpenFiles() && (
-          <button type="button" data-testid="media-reveal" onClick={() => void openMedia(file.path, true).catch(() => {})}>
-            {revealLabel()}
-          </button>
-        )}
-      </span>
-    </FileRow>
-  );
+  return <FileRow name={file.name} size={file.size} title={file.path} testId="media-file" />;
 }

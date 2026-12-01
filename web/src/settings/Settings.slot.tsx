@@ -17,7 +17,6 @@ import { Seg } from "../chat/model/Seg";
 import { reasoningPill } from "../chat/model/levels";
 import { Appearance } from "./Appearance";
 import { AccountsPage } from "./accounts/AccountsPage";
-import { ProvidersPage } from "./providers/ProvidersPage";
 import { TerminalPage } from "./terminal/TerminalPage";
 import { SshMarker } from "../peers/SshMarker";
 import { setBar, useTasks } from "../tasks/state";
@@ -232,8 +231,6 @@ export default function Settings({ page }: SlotProps["settings"]) {
           <TerminalPage />
         ) : current === "agents" ? (
           <AgentsPage />
-        ) : current === "providers" ? (
-          <ProvidersPage />
         ) : current === "computer" ? (
           <ComputerPage />
         ) : (

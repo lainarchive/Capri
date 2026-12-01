@@ -24,7 +24,6 @@ import { BotAskCard, BotInBubble, BotReplyLine, ProcessDoneLine } from "../cards
 import { BriefNotice, WatchLine } from "../../routines/WatchLine";
 import { t } from "../../i18n";
 import { Avatar } from "../../ui";
-import { useBotReady } from "../connect/ready";
 import { isMac } from "../../app/shortcuts";
 import { JumpPill, PinnedOwn, useTimelineNav } from "./TimelineJump";
 
@@ -67,7 +66,6 @@ export function Timeline({
   const s = useStore();
   const items = selectTimeline(s, bot.name);
   const chat = s.chats[bot.name];
-  const notReady = useBotReady(bot.name).status === "not";
   // the answer being written, in whole lines: never word by word, never the commentary beside a tool call
   const writing = chat?.turn ? answerSoFar(chat.turn) : "";
   const typing = awaitingFirstToken(chat);
@@ -314,9 +312,7 @@ export function Timeline({
           <RestartLine bot={bot} testId="chat-restart-line" />
         </div>
       )}
-      {/* A Hermes installed from the setup screen has no model yet: the first chat screen says where to pick one,
-          never a terminal command. */}
-      {chat?.loaded && !chat.openError && !(chat.model || bot.model) && !(connectionNotice && notReady) && (
+      {chat?.loaded && !chat.openError && !(chat.model || bot.model) && (
         <div className="day note" data-testid="chat-no-model">
           {t("tl.noModel", { bot: bot.display_name })}
         </div>

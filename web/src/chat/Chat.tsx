@@ -4,8 +4,6 @@ import { Header } from "./parts/Header";
 import { Timeline } from "./parts/Timeline";
 import { Composer } from "./parts/Composer";
 import { promptsOf } from "./parts/promptHistory";
-import { OmhPromptLine } from "../onboarding/OmhPromptLine";
-import { ConnectBlock } from "./connect/ConnectBlock";
 import { LostTurnBlock } from "./parts/LostTurnBlock";
 import { t } from "../i18n";
 import { ThreadChat } from "../threads/ThreadChat";
@@ -43,12 +41,8 @@ export function Chat() {
       <Header bot={bot} chat={chat} />
       <div className="pane" data-pane={bot.name}>
         <Timeline bot={bot} speak={bot} />
-        {/* Hermes says the bot cannot answer (no AI account): one quiet block above the composer, so a long chat
-            that loses its account still shows it without scrolling */}
-        <ConnectBlock bot={bot} />
         {/* Hermes lost a turn of this chat when it stopped mid-turn: the chat is paused until the person discards it */}
         <LostTurnBlock bot={bot.name} name={bot.display_name} chat={chat} offline={bot.status === "offline"} />
-        <OmhPromptLine bot={bot} />
         <Composer
           key={bot.name}
           bot={bot}

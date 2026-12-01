@@ -6,7 +6,6 @@ import { Seg } from "../chat/model/Seg";
 import { Toggle } from "../pages/kit";
 import { t, tx, type Key } from "../i18n";
 
-// OMH is the brand's own set and keeps its name in every language
 const PALETTE_NAME: Record<Exclude<Palette, "omh">, Key> = {
   graphite: "look.graphite",
   ocean: "look.ocean",
@@ -14,7 +13,7 @@ const PALETTE_NAME: Record<Exclude<Palette, "omh">, Key> = {
   sunset: "look.sunset",
   rose: "look.rose",
 };
-const paletteName = (p: Palette) => (p === "omh" ? "OMH" : t(PALETTE_NAME[p]));
+const paletteName = (p: Palette) => (p === "omh" ? "Orchid" : t(PALETTE_NAME[p]));
 const BUBBLE_NAME: Record<BubbleStyle, Key> = { soft: "look.soft", solid: "look.solid", open: "look.open" };
 const BUBBLE_HINT: Record<BubbleStyle, Key> = { soft: "look.softHint", solid: "look.solidHint", open: "look.openHint" };
 const THEMES: { value: Theme; label: Key }[] = [
