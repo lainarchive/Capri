@@ -1,0 +1,14 @@
+.mission { overflow: auto; padding: 24px; color: var(--ink); }
+.mission > header { display: flex; align-items: center; justify-content: space-between; }
+.mission h1 { margin: 0; font-size: 20px; }
+.mission p { color: var(--muted); }
+.mission-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
+.mission-card { min-width: 0; padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--raise); }
+.mission-open { width: 100%; text-align: left; border: 0; background: none; color: inherit; }
+.mission-title,.mission-meta { display: flex; align-items: center; gap: 8px; }
+.mission-meta { margin-top: 8px; color: var(--muted); font-size: 12px; }
+.mission-card p { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.mission-dot { width: 8px; height: 8px; margin-left: auto; border-radius: 50%; background: var(--muted); }
+.mission-dot.running { background: var(--accent); }
+.mission-dot.needs_you { background: var(--w4); }
+.mission-dot.failed,.mission-dot.error { background: var(--danger); }

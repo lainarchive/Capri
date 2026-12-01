@@ -16,6 +16,7 @@ import { rowStatus } from "./ThreadTree";
 import { StatusGlyph } from "./StatusGlyph";
 import { TerminalToggle } from "../chat/parts/TerminalToggle";
 import { slots } from "../features";
+import { ThreadReview } from "./ThreadReview";
 
 export function ThreadChat({ bot, thread, hideHeader = false }: { bot: Bot; thread: string; hideHeader?: boolean }) {
   const s = useStore();
@@ -37,6 +38,7 @@ export function ThreadChat({ bot, thread, hideHeader = false }: { bot: Bot; thre
   // the thread's chat stands in for a bot in the timeline and composer (its key, the bot's own picture and model)
   const as: Bot = { ...bot, name: key, model: chat?.model || bot.model, running: !!chat?.turn };
   const botCommands = commands?.bot === bot.name ? commands.rows : undefined;
+  const reviewMode = s.ui.look.reviewMode && !!s.ui.reviewMode[key];
   const Picker = slots.modelPicker;
   return (
     <>
@@ -52,12 +54,17 @@ export function ThreadChat({ bot, thread, hideHeader = false }: { bot: Bot; thre
         <span className="head-title th-head-title" data-testid="thread-title" title={title}>
           {title}
         </span>
+        {row?.cwd && s.ui.look.reviewMode && <div role="group" aria-label={t("review.mode")} className="thread-mode">
+          <button type="button" aria-pressed={!reviewMode} onClick={() => s.setReviewMode(bot.name, thread, false)}>{t("review.chat")}</button>
+          <button type="button" aria-pressed={reviewMode} onClick={() => s.setReviewMode(bot.name, thread, true)}>{t("review.review")}</button>
+        </div>}
         <div className="head-right">
           <ContextMeter bot={bot} compact />
           {s.ui.look.layout === "codex" && <TerminalToggle />}
         </div>
       </header>}
       <div className="pane" data-pane={key} data-testid="thread-chat" data-thread={thread}>
+        {reviewMode && row?.cwd ? <ThreadReview bot={bot.name} thread={thread} /> : <>
         <Timeline
           bot={as}
           face={<Avatar bot={bot.name} size={28} />}
@@ -71,6 +78,7 @@ export function ThreadChat({ bot, thread, hideHeader = false }: { bot: Bot; thre
           }
         />
         <LostTurnBlock bot={bot.name} session={thread} name={bot.display_name} chat={chat} offline={bot.status === "offline"} />
+        </>}
         <Composer
           key={key}
           bot={as}

@@ -235,6 +235,7 @@ export function Sidebar() {
         <CpuChip />
         {/* one compact row with Apps, Automations, Plugins, Settings and usage */}
         <div className="foot-row" data-testid="foot-row">
+          {s.ui.look.missionControl && <button type="button" className={`nav nav-i${s.ui.view === "mission" ? " on" : ""}`} title={t("nav.mission")} aria-label={t("nav.mission")} onClick={() => s.openMission()}><GridIcon /></button>}
           <button
             type="button"
             className={`nav nav-i${s.ui.view === "apps" ? " on" : ""}`}

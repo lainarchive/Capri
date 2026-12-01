@@ -209,7 +209,7 @@
   animation: codex-pulse 1.5s ease-in-out infinite;
 }
 .codex-status-dot.needs-you {
-  background: color-mix(in srgb, var(--ok) 52%, var(--danger));
+  background: var(--w4);
 }
 .codex-status-dot.error {
   background: var(--danger);

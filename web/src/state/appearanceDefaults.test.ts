@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { initialState, PALETTES } from "./store";
+import { initialState, PALETTES, persistReviewMode, readReviewMode } from "./store";
 
 function memoryStorage() {
   const values = new Map<string, string>();
@@ -21,6 +21,9 @@ describe("appearance defaults", () => {
     expect(ui.theme).toBe("dark");
     expect(ui.look.palette).toBe("tahoe");
     expect(ui.look.layout).toBe("omher");
+    expect(ui.look.missionControl).toBe(true);
+    expect(ui.look.reviewMode).toBe(true);
+    expect(ui.look.commandPalette).toBe(true);
     expect(PALETTES).toEqual(["omh", "graphite", "ocean", "forest", "sunset", "rose", "tahoe"]);
   });
 
@@ -31,10 +34,22 @@ describe("appearance defaults", () => {
     const { ui } = initialState();
 
     expect(ui.theme).toBe("light");
-    expect(ui.look).toEqual({ palette: "ocean", bubbles: "solid", text: "medium", layout: "codex" });
+    expect(ui.look).toEqual({ palette: "ocean", bubbles: "solid", text: "medium", layout: "codex", missionControl: true, reviewMode: true, commandPalette: true });
     expect(localStorage.getItem("capri.theme")).toBe("light");
     expect(localStorage.getItem("capri.look")).toBe(JSON.stringify({ palette: "ocean", bubbles: "solid", text: "medium", layout: "codex" }));
     expect(localStorage.getItem("omher.theme")).toBeNull();
     expect(localStorage.getItem("omher.look")).toBeNull();
+  });
+
+  it("restores the Rail layout from the saved look", () => {
+    localStorage.setItem("capri.look", JSON.stringify({ layout: "rail", missionControl: false }));
+    expect(initialState().ui.look).toMatchObject({ layout: "rail", missionControl: false, reviewMode: true, commandPalette: true });
+  });
+
+  it("persists per-thread Review mode", () => {
+    const modes = { "bot:thread": true };
+    persistReviewMode(modes);
+    expect(localStorage.getItem("capri.reviewMode")).toBe(JSON.stringify(modes));
+    expect(readReviewMode()).toEqual(modes);
   });
 });

@@ -1,7 +1,7 @@
 // The header's one button for the right panel, right of the model control. Closed: it opens the panel, on Plans
 // when the bot has live work or when the person never picked a tab, else on the tab they used last. Open: it closes
 // it. While the bot's runs have subagents at work it carries the live dot and says how many in its tooltip.
-import { useStore } from "../../state/store";
+import { useStore, type Layout } from "../../state/store";
 import type { Bot } from "../../lib/protocol";
 import { IconButton, PanelIcon } from "../../ui";
 import { isMac } from "../../app/shortcuts";
@@ -11,15 +11,15 @@ import { useBotRuns, useRunsPoll, workingCount } from "../../runs/live";
 /** Set once the person picks a panel tab themselves; until then the button opens on Plans. */
 export const PICKED_KEY = "omher.panelPicked";
 const CODEX_PICKED_KEY = "capri.codex.panelPicked";
-const pickedKey = (layout: "omher" | "codex") => layout === "codex" ? CODEX_PICKED_KEY : PICKED_KEY;
-export const tabPicked = (layout: "omher" | "codex" = "omher") => {
+const pickedKey = (layout: Layout) => layout === "omher" ? PICKED_KEY : CODEX_PICKED_KEY;
+export const tabPicked = (layout: Layout = "omher") => {
   try {
     return typeof localStorage !== "undefined" && localStorage.getItem(pickedKey(layout)) === "1";
   } catch {
     return false;
   }
 };
-export const markTabPicked = (layout: "omher" | "codex" = "omher") => {
+export const markTabPicked = (layout: Layout = "omher") => {
   try {
     if (typeof localStorage !== "undefined") localStorage.setItem(pickedKey(layout), "1");
   } catch {

@@ -592,12 +592,15 @@ export type Palette = "omh" | "graphite" | "ocean" | "forest" | "sunset" | "rose
 export type BubbleStyle = "soft" | "solid" | "open";
 export const BUBBLE_STYLES: BubbleStyle[] = ["soft", "solid", "open"];
 export type TextSize = "small" | "medium" | "large";
-export type Layout = "omher" | "codex";
+export type Layout = "omher" | "codex" | "rail";
 export interface Look {
   palette: Palette;
   bubbles: BubbleStyle;
   text: TextSize;
   layout: Layout;
+  missionControl: boolean;
+  reviewMode: boolean;
+  commandPalette: boolean;
 }
 export const PALETTES: Palette[] = ["omh", "graphite", "ocean", "forest", "sunset", "rose", "tahoe"];
 export interface Ui {
@@ -615,9 +618,11 @@ export interface Ui {
   draft: { bot: string; text: string; n: number } | null;
   theme: Theme;
   look: Look;
+  reviewMode: Record<string, boolean>;
+  paletteOpen: boolean;
   /** "session" = a terminal session (SESSIONS in the sidebar) fills the main column; `session` names it.
    *  "automations", "plugins" and "apps" are the pages of the sidebar's foot. */
-  view: "chat" | "settings" | "session" | "automations" | "plugins" | "apps" | "tasks";
+  view: "chat" | "settings" | "session" | "automations" | "plugins" | "apps" | "tasks" | "mission";
   /** Where a page's back arrow (and Settings' ×) returns: the chat or the session the page was opened from. */
   back: "chat" | "session";
   /** Automations: the job the detail panel shows (`<bot>:<id>`); Plugins: the bot whose plugins the page shows. */
@@ -817,7 +822,7 @@ const emptyChat = (): Chat => ({
   turnSeq: 0,
 });
 
-const DEFAULT_LOOK: Look = { palette: "tahoe", bubbles: "soft", text: "small", layout: "omher" };
+const DEFAULT_LOOK: Look = { palette: "tahoe", bubbles: "soft", text: "small", layout: "omher", missionControl: true, reviewMode: true, commandPalette: true };
 
 function readStoreItem(key: string): string | null {
   try {
@@ -852,11 +857,27 @@ function readLook(): Look {
       palette: PALETTES.includes(v.palette as Palette) ? (v.palette as Palette) : DEFAULT_LOOK.palette,
       bubbles: BUBBLE_STYLES.includes(v.bubbles as BubbleStyle) ? (v.bubbles as BubbleStyle) : "soft",
       text: v.text === "medium" || v.text === "large" ? v.text : "small",
-      layout: v.layout === "codex" ? "codex" : DEFAULT_LOOK.layout,
+      layout: v.layout === "codex" || v.layout === "rail" ? v.layout : DEFAULT_LOOK.layout,
+      missionControl: v.missionControl !== false,
+      reviewMode: v.reviewMode !== false,
+      commandPalette: v.commandPalette !== false,
     };
   } catch {
     return { ...DEFAULT_LOOK };
   }
+}
+
+export function readReviewMode(): Record<string, boolean> {
+  try {
+    const raw = readStoreItem("capri.reviewMode");
+    return raw ? JSON.parse(raw) as Record<string, boolean> : {};
+  } catch {
+    return {};
+  }
+}
+
+export function persistReviewMode(value: Record<string, boolean>): void {
+  writeStoreItem("capri.reviewMode", JSON.stringify(value));
 }
 
 function readList(key: string): string[] {
@@ -926,6 +947,8 @@ export function initialState(): AppState {
       draft: null,
       theme: readTheme(),
       look: readLook(),
+      reviewMode: readReviewMode(),
+      paletteOpen: false,
       view: "chat",
       back: "chat",
       settingsPage: "general",
@@ -1373,6 +1396,9 @@ export type Action =
   | { type: "ui.plugins"; bot?: string | null }
   | { type: "ui.apps"; bot?: string | null }
   | { type: "ui.tasks" }
+  | { type: "ui.mission" }
+  | { type: "ui.palette"; open: boolean }
+  | { type: "ui.reviewMode"; key: string; open: boolean }
   | { type: "ui.lang"; lang: Lang }
   | { type: "models"; bot: string; options: ModelOptions }
   | { type: "model.set"; bot: string; current: ModelCurrent & { reasoning_levels?: string[] } }
@@ -2191,6 +2217,12 @@ export function reduce(state: AppState, a: Action): AppState {
       return { ...state, ui: { ...state.ui, view: "apps", back: backOf(state.ui), ...(a.bot ? { appsBot: a.bot } : {}) } };
     case "ui.tasks":
       return { ...state, ui: { ...state.ui, view: "tasks", back: backOf(state.ui) } };
+    case "ui.mission":
+      return { ...state, ui: { ...state.ui, view: "mission", back: backOf(state.ui) } };
+    case "ui.palette":
+      return { ...state, ui: { ...state.ui, paletteOpen: a.open } };
+    case "ui.reviewMode":
+      return { ...state, ui: { ...state.ui, reviewMode: { ...state.ui.reviewMode, [a.key]: a.open } } };
     case "ui.lang":
       return { ...state, ui: { ...state.ui, lang: a.lang } };
     case "models":
@@ -2732,6 +2764,10 @@ export interface Actions {
   draftTo(bot: string, text: string): Promise<void>;
   setTheme(theme: Theme): void;
   setLook(look: Partial<Look>): void;
+  openMission(): void;
+  setReviewMode(bot: string, thread: string, open: boolean): void;
+  setPaletteOpen(open: boolean): void;
+  prefillChat(chatKey: string, text: string): void;
   openSettings(page?: string): void;
   closeSettings(): void;
   /** Sidebar row menu: pin to top (saved on this computer). */
@@ -3856,6 +3892,15 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       void loadAutomations();
     },
     openTasks: () => dispatch({ type: "ui.tasks" }),
+    openMission: () => dispatch({ type: "ui.mission" }),
+    setReviewMode(bot, thread, open) {
+      const key = threadKey(bot, thread);
+      const next = { ...state.ui.reviewMode, [key]: open };
+      persistReviewMode(next);
+      dispatch({ type: "ui.reviewMode", key, open });
+    },
+    setPaletteOpen: (open) => dispatch({ type: "ui.palette", open }),
+    prefillChat: (chatKey, text) => dispatch({ type: "ui.draft", bot: chatKey, text }),
     tasksLinear: (bot) => bridge.request("tasks.linear", { bot }),
     async startTaskThread(bot, title, text) {
       const thread = await createThread(bot, title);

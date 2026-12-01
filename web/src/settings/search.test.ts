@@ -175,6 +175,8 @@ function labels(text: string): Found[] {
   }
   // a row written out: <div className="st-k"><b>{t("key")}</b>
   add(/className="st-k[^"]*">\s*<b[^>]*>\{t\("([\w.-]+)"\)\}/g);
+  // Appearance switches label the rows through a key/translation-key tuple.
+  add(/\["(?:missionControl|reviewMode|commandPalette)",\s*"([\w.-]+)"\]/g);
   for (const m of text.matchAll(/className="st-k[^"]*">\s*<b[^>]*>\{[^}]*?\?\s*t\("([\w.-]+)"\)\s*:\s*t\("([\w.-]+)"\)\}/g)) {
     out.push({ key: m[1], at: m.index ?? 0, text }, { key: m[2], at: m.index ?? 0, text });
   }

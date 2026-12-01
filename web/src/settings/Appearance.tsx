@@ -3,6 +3,7 @@
 import { useStore, PALETTES, BUBBLE_STYLES, type BubbleStyle, type Layout, type Palette, type TextSize, type Theme } from "../state/store";
 import { Seg } from "../chat/model/Seg";
 import { t, tx, type Key } from "../i18n";
+import { Toggle } from "../pages/kit";
 
 const PALETTE_NAME: Record<Exclude<Palette, "omh" | "tahoe">, Key> = {
   graphite: "look.graphite",
@@ -27,6 +28,7 @@ const SIZES: { value: TextSize; label: Key }[] = [
 const LAYOUTS: { value: Layout; label: Key }[] = [
   { value: "omher", label: "look.omher" },
   { value: "codex", label: "look.codex" },
+  { value: "rail", label: "look.rail" },
 ];
 const opts = <V extends string>(list: { value: V; label: Key }[]) => list.map((o) => ({ value: o.value, label: t(o.label) }));
 
@@ -77,6 +79,16 @@ export function Appearance() {
             />
           </div>
         </div>
+        {([
+          ["missionControl", "look.missionControl"],
+          ["reviewMode", "look.reviewMode"],
+          ["commandPalette", "look.commandPalette"],
+        ] as const).map(([key, label]) => (
+          <div className="st-row" key={key}>
+            <div className="st-k"><b>{t(label)}</b></div>
+            <div className="st-v"><Toggle on={look[key]} label={t(label)} onChange={(on) => s.setLook({ [key]: on })} testId={`look-${key}`} /></div>
+          </div>
+        ))}
         <div className="st-row ap-row-col">
           <div className="st-k">
             <b>{t("look.colour")}</b>

@@ -8,6 +8,7 @@ import { matchesSearch, searchKey } from "../lib/textMatch";
 import { NeedsStrip } from "./Needs";
 import { SidebarResizer } from "./SidebarResizer";
 import { UpdateButton } from "./UpdateButton";
+import { openNewSessionMenu } from "../sessions/SessionsSection";
 import { Usage } from "./Usage";
 import "./codexSidebar.css";
 
@@ -58,7 +59,21 @@ export function filterCodexThreads(all: ThreadRow[], query: string) {
   return all.filter((row) => matched.has(row.thread));
 }
 
-export function CodexSidebar() {
+export function groupCodexThreads(rows: ThreadRow[]) {
+  const grouped = new Map<string, ThreadRow[]>();
+  for (const row of rows) {
+    const cwd = row.compare_group && row.worktree?.repo ? row.worktree.repo : row.cwd?.trim() ?? "";
+    grouped.set(cwd, [...(grouped.get(cwd) ?? []), row]);
+  }
+  return [...grouped.entries()].sort(([a, rowsA], [b, rowsB]) => {
+    if (!a) return 1;
+    if (!b) return -1;
+    const recent = recency(rowsB[0]!) - recency(rowsA[0]!);
+    return recent || basename(a).localeCompare(basename(b));
+  });
+}
+
+export function CodexSidebar({ rail = false }: { rail?: boolean }) {
   const s = useStore();
   const bots = selectSidebarBots(s);
   const bot = bots.find((b) => b.name === s.selectedBot) ?? s.bots.find((b) => b.name === s.selectedBot);
@@ -68,22 +83,7 @@ export function CodexSidebar() {
     const all = (bot ? s.threads[bot.name] ?? [] : []).slice().sort(newestFirst);
     return filterCodexThreads(all, query);
   }, [bot?.name, s.threads, query]);
-  const groups = useMemo(() => {
-    const grouped = new Map<string, ThreadRow[]>();
-    for (const row of rows) {
-      const cwd = row.compare_group && row.worktree?.repo ? row.worktree.repo : row.cwd?.trim() ?? "";
-      const key = cwd || "";
-      const group = grouped.get(key) ?? [];
-      group.push(row);
-      grouped.set(key, group);
-    }
-    return [...grouped.entries()].sort(([a, rowsA], [b, rowsB]) => {
-      if (!a) return 1;
-      if (!b) return -1;
-      const recent = recency(rowsB[0]!) - recency(rowsA[0]!);
-      return recent || basename(a).localeCompare(basename(b));
-    });
-  }, [rows]);
+  const groups = useMemo(() => groupCodexThreads(rows), [rows]);
   const asks = selectAsks(s);
   const toggleGroup = (key: string) => {
     const storageKey = collapseKey(bot?.name ?? "", key);
@@ -190,6 +190,12 @@ export function CodexSidebar() {
         <button type="button" className={`codex-action${s.ui.view === "apps" ? " on" : ""}`} onClick={() => s.openApps()}>
           <GridIcon /><span>{t("nav.apps")}</span>
         </button>
+        {s.ui.look.layout === "rail" && <button type="button" className="codex-action" onClick={() => openNewSessionMenu()}>
+          <GridIcon /><span>{t("nav.terminals")}</span>
+        </button>}
+        {s.ui.look.missionControl && <button type="button" className={`codex-action${s.ui.view === "mission" ? " on" : ""}`} onClick={() => s.openMission()}>
+          <GridIcon /><span>{t("nav.mission")}</span>
+        </button>}
       </div>
       <NeedsStrip asks={asks} />
       <div className="codex-projects">
@@ -236,7 +242,7 @@ export function CodexSidebar() {
           <button type="button" title={t("nav.settings")} aria-label={t("nav.settings")} onClick={() => s.openSettings()}><GearIcon /></button>
         </div>
       </footer>
-      <SidebarResizer />
+        <SidebarResizer rail={rail} />
     </aside>
   );
 }

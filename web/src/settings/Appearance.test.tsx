@@ -15,12 +15,16 @@ vi.mock("../state/store", () => ({
 }));
 
 describe("Appearance layout", () => {
-  it("offers Omher and Codex layouts before colour", () => {
+  it("offers all layouts and feature switches before colour", () => {
     const html = renderToStaticMarkup(<Appearance />);
 
     expect(html).toContain('aria-label="Layout"');
     expect(html).toContain("Omher");
     expect(html).toContain("Codex");
+    expect(html).toContain("Rail");
+    expect(html).toContain("Mission Control");
+    expect(html).toContain("Review mode");
+    expect(html).toContain("Command palette");
     expect(html.indexOf("Layout")).toBeLessThan(html.indexOf("Colour"));
   });
 });

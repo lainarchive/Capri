@@ -1,0 +1,7 @@
+.palette-backdrop { position: fixed; inset: 0; z-index: 1000; display: flex; justify-content: center; align-items: flex-start; padding-top: 12vh; background: color-mix(in srgb, var(--bg) 55%, transparent); }
+.palette-dialog { width: min(560px, calc(100vw - 32px)); max-height: 70vh; overflow: auto; border: 1px solid var(--line); border-radius: 14px; background: var(--raise); box-shadow: var(--shadow); }
+.palette-dialog > input { width: 100%; padding: 14px; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--ink); outline: 0; }
+.palette-dialog [role=listbox] { padding: 6px; }
+.palette-dialog [role=option] { display: flex; width: 100%; align-items: center; gap: 12px; padding: 9px; border: 0; border-radius: 8px; text-align: left; background: transparent; color: var(--ink); }
+.palette-dialog [aria-selected=true] { background: var(--hover); }
+.palette-dialog small { min-width: 86px; color: var(--muted); }

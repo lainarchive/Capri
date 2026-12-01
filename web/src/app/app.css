@@ -45,6 +45,12 @@ html[data-theme="dark"][data-palette="tahoe"] .details {
 .window.panel-open {
   grid-template-columns: var(--side-w) minmax(0, 1fr) var(--panel-w);
 }
+[data-layout="rail"] .window {
+  grid-template-columns: calc(56px + var(--side-w)) minmax(0, 1fr) 0px;
+}
+[data-layout="rail"] .window.panel-open {
+  grid-template-columns: calc(56px + var(--side-w)) minmax(0, 1fr) var(--panel-w);
+}
 .main {
   display: flex;
   flex-direction: column;
@@ -377,6 +383,27 @@ html[data-theme="dark"][data-palette="tahoe"] .details {
   align-items: center;
   gap: 6px;
   position: relative;
+}
+.thread-mode {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--raise);
+}
+.thread-mode button {
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--body);
+  font-size: 11px;
+}
+.thread-mode button[aria-pressed="true"] {
+  background: var(--hover);
+  color: var(--ink);
 }
 .settings-body {
   flex: 1;
