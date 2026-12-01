@@ -1,12 +1,14 @@
 use std::path::{Path, PathBuf};
 
 use axum::{
-    body::Body,
+    Router,
     extract::State,
-    http::{Method, StatusCode, header::{self, HeaderValue}},
+    http::{
+        Method, StatusCode,
+        header::{self, HeaderValue},
+    },
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
-    Router,
 };
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -36,7 +38,10 @@ pub async fn app(
             access_token.clone(),
             token_guard,
         ))
-        .layer(middleware::from_fn_with_state(access_token, token_bootstrap)))
+        .layer(middleware::from_fn_with_state(
+            access_token,
+            token_bootstrap,
+        )))
 }
 
 fn valid_cookie_token(token: &str) -> bool {
@@ -92,9 +97,10 @@ async fn token_guard(
         .get(header::COOKIE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|cookies| {
-            cookies.split(';').filter_map(|cookie| cookie.trim().split_once('=')).any(
-                |(name, value)| name == "relay_token" && value == access_token,
-            )
+            cookies
+                .split(';')
+                .filter_map(|cookie| cookie.trim().split_once('='))
+                .any(|(name, value)| name == "relay_token" && value == access_token)
         });
     if authorized {
         next.run(request).await
@@ -161,7 +167,10 @@ mod tests {
     #[tokio::test]
     async fn api_requires_the_access_token_cookie() {
         let (app, _directory) = token_test_app().await;
-        assert_eq!(api_health(app.clone(), None).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            api_health(app.clone(), None).await,
+            StatusCode::UNAUTHORIZED
+        );
         assert_eq!(
             api_health(app.clone(), Some("relay_token=wrong")).await,
             StatusCode::UNAUTHORIZED
@@ -187,11 +196,17 @@ mod tests {
             .expect("response");
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(
-            response.headers().get(header::SET_COOKIE).and_then(|value| value.to_str().ok()),
+            response
+                .headers()
+                .get(header::SET_COOKIE)
+                .and_then(|value| value.to_str().ok()),
             Some("relay_token=secret; HttpOnly; SameSite=Strict; Path=/")
         );
         assert_eq!(
-            response.headers().get(header::LOCATION).and_then(|value| value.to_str().ok()),
+            response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok()),
             Some("/")
         );
     }
