@@ -2,6 +2,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
 };
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -56,7 +58,15 @@ pub async fn begin(
             "Project folder is unavailable for checkpoints.".into(),
         ));
     }
-    let directory = store.data_dir().join("checkpoints").join(thread).join(turn);
+    let checkpoints = store.data_dir().join("checkpoints");
+    fs::create_dir_all(&checkpoints).await?;
+    #[cfg(unix)]
+    fs::set_permissions(
+        &checkpoints,
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .await?;
+    let directory = checkpoints.join(thread).join(turn);
     let index = read_index(&directory).await?;
     let files = snapshot_project(&root).await?;
     let pending = directory.join("pending").join(Uuid::new_v4().to_string());
@@ -370,6 +380,32 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn checkpoints_directory_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let store = Store::open(data.path()).await.expect("store");
+        let _snapshot = begin(
+            &store,
+            "thread",
+            "turn",
+            Some(&project.path().to_string_lossy()),
+        )
+        .await
+        .expect("checkpoint begins");
+
+        let mode = fs::metadata(data.path().join("checkpoints"))
+            .await
+            .expect("checkpoints directory")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
 
     #[test]
     fn new_file_diff_includes_added_content() {
