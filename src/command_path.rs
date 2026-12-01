@@ -60,19 +60,31 @@ fn search_path() -> OsString {
 
 #[cfg(windows)]
 fn windows_search_paths() -> Vec<PathBuf> {
+    let user_environment = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey("Environment")
+        .ok();
+    let machine_environment = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")
+        .ok();
     let mut paths = env::var_os("PATH")
         .map(|path| env::split_paths(&path).collect())
         .unwrap_or_default();
-    append_registry_path(
-        &mut paths,
-        &RegKey::predef(HKEY_CURRENT_USER),
-        "Environment",
-    );
-    append_registry_path(
-        &mut paths,
-        &RegKey::predef(HKEY_LOCAL_MACHINE),
-        r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-    );
+    if let Some(environment) = user_environment.as_ref() {
+        append_registry_path(
+            &mut paths,
+            environment,
+            user_environment.as_ref(),
+            machine_environment.as_ref(),
+        );
+    }
+    if let Some(environment) = machine_environment.as_ref() {
+        append_registry_path(
+            &mut paths,
+            environment,
+            user_environment.as_ref(),
+            machine_environment.as_ref(),
+        );
+    }
     if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
         paths.push(PathBuf::from(local_app_data).join("devin/cli/bin"));
     }
@@ -83,14 +95,27 @@ fn windows_search_paths() -> Vec<PathBuf> {
 }
 
 #[cfg(windows)]
-fn append_registry_path(paths: &mut Vec<PathBuf>, root: &RegKey, subkey: &str) {
-    let Ok(environment) = root.open_subkey(subkey) else {
-        return;
-    };
+fn append_registry_path(
+    paths: &mut Vec<PathBuf>,
+    environment: &RegKey,
+    user_environment: Option<&RegKey>,
+    machine_environment: Option<&RegKey>,
+) {
     let Ok(path) = environment.get_value::<String, _>("Path") else {
         return;
     };
-    let path = expand_env_vars(&path, |variable| env::var(variable).ok());
+    let path = expand_env_vars(&path, |variable| {
+        env::var(variable)
+            .ok()
+            .or_else(|| {
+                user_environment
+                    .and_then(|environment| environment.get_value::<String, _>(variable).ok())
+            })
+            .or_else(|| {
+                machine_environment
+                    .and_then(|environment| environment.get_value::<String, _>(variable).ok())
+            })
+    });
     paths.extend(env::split_paths(OsStr::new(&path)));
 }
 
