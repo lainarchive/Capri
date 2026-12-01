@@ -15,6 +15,10 @@ use crate::store::Provider;
 use crate::{Error, Result};
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(windows)]
+const CLI_PROMPT_MAX_BYTES: usize = 24_000;
+#[cfg(not(windows))]
+const CLI_PROMPT_MAX_BYTES: usize = 100_000;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 #[derive(Clone, Debug, Serialize)]
@@ -798,6 +802,10 @@ async fn stream_cli_chat(
 }
 
 fn cli_prompt(messages: &[ChatMessage]) -> String {
+    cli_prompt_with_limit(messages, CLI_PROMPT_MAX_BYTES)
+}
+
+fn cli_prompt_with_limit(messages: &[ChatMessage], max_bytes: usize) -> String {
     let Some(latest) = messages.last() else {
         return String::new();
     };
@@ -822,7 +830,7 @@ fn cli_prompt(messages: &[ChatMessage]) -> String {
         header.len() + history_bytes + latest_turn.len()
     };
     // shortcut: Linux caps one argv string at 128 KiB; pass history over stdin if agents need longer context.
-    while prompt_bytes >= 100_000 && start < turns.len() {
+    while prompt_bytes >= max_bytes && start < turns.len() {
         history_bytes -= turns[start].len();
         start += 1;
         prompt_bytes = if start == turns.len() {
@@ -849,6 +857,20 @@ fn cli_prompt(messages: &[ChatMessage]) -> String {
     }
 }
 
+#[cfg(any(windows, test))]
+fn flatten_batch_prompt(prompt: &str) -> String {
+    prompt.replace("\r\n", " ").replace('\n', " ")
+}
+
+#[cfg(windows)]
+fn is_batch_executable(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+        })
+}
+
 async fn run_cli_command(
     executable: &str,
     arguments: &[&str],
@@ -861,6 +883,15 @@ async fn run_cli_command(
         Ok(path) => path,
         Err(_) => PathBuf::from(executable),
     };
+    #[cfg(windows)]
+    let prompt = if is_batch_executable(&executable) {
+        // shortcut: flattening loses formatting; move batch presets to stdin per preset later.
+        flatten_batch_prompt(prompt)
+    } else {
+        prompt.to_owned()
+    };
+    #[cfg(not(windows))]
+    let prompt = prompt.to_owned();
     let mut command = Command::new(executable);
     command
         .args(arguments)
@@ -1076,8 +1107,34 @@ mod tests {
         });
 
         let prompt = cli_prompt(&messages);
-        assert!(prompt.len() < 100_000);
+        assert!(prompt.len() < CLI_PROMPT_MAX_BYTES);
         assert!(prompt.ends_with("latest prompt"));
+    }
+
+    #[test]
+    fn cli_prompt_drops_history_under_the_windows_limit() {
+        let mut messages: Vec<_> = (0..10)
+            .map(|_| ChatMessage {
+                role: "user".into(),
+                content: "x".repeat(10_000),
+            })
+            .collect();
+        messages.push(ChatMessage {
+            role: "user".into(),
+            content: "latest prompt".into(),
+        });
+
+        let prompt = cli_prompt_with_limit(&messages, 24_000);
+        assert!(prompt.len() < 24_000);
+        assert!(prompt.ends_with("latest prompt"));
+    }
+
+    #[test]
+    fn batch_prompts_flatten_newlines_to_spaces() {
+        assert_eq!(
+            flatten_batch_prompt("first\r\nsecond\nthird"),
+            "first second third"
+        );
     }
 
     #[test]
