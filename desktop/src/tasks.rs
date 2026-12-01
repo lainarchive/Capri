@@ -1231,7 +1231,7 @@ mod tests {
     #[test]
     fn the_shared_masker_table() {
         // src/lib/secrets.cases.json: the same table the page (secrets.test.ts) and the bridge (OneMasker) run
-        let v: Value = serde_json::from_str(include_str!("../src/lib/secrets.cases.json")).unwrap();
+        let v: Value = serde_json::from_str(include_str!("../../web/src/lib/secrets.cases.json")).unwrap();
         let cases = v["cases"].as_array().unwrap();
         assert!(cases.len() > 10);
         for c in cases {

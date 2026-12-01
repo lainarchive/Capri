@@ -22,12 +22,7 @@ mod gh_me;
 mod git_branch;
 mod keep;
 mod past_chats;
-mod bridge;
-mod forward;
-mod hermes_auth;
-mod peers;
 mod platform;
-mod remote;
 mod ports;
 mod power;
 mod program_resume;
@@ -35,20 +30,14 @@ mod program_resume;
 mod pty_bench;
 mod report;
 mod run_mark;
-mod rterm;
-mod conv_move;
 mod session_end;
 mod session_files;
 mod sessions;
-mod setup;
 mod shell_init;
-#[cfg(all(test, unix))]
-mod ssh_bench;
 mod tasks;
 mod term_history;
 mod term_import;
 mod term_link;
-mod term_share;
 mod this_host;
 mod tray;
 mod updates;
@@ -58,44 +47,23 @@ mod window_state;
 use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
 use agent_chat::{ChatOut, ChatSessions};
-use bridge::{Bridge, BridgeStatus};
 use platform::Os;
 use sessions::{AgentInfo, Output, Sessions};
-use setup::InstallEvent;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use uuid::Uuid;
 
 struct Shell {
-    bridge: Arc<Bridge>,
-    peers: Arc<peers::Peers>,
-    /// Remote-only mode's one link (remote.rs); idle in local mode.
-    remote: Arc<remote::Remote>,
     resource_dir: Option<PathBuf>,
     installing: Arc<AtomicBool>,
     logins: Arc<accounts::Logins>,
     sessions: Arc<Sessions>,
     chats: Arc<ChatSessions>,
-}
-
-/// `ws://127.0.0.1:<port>/?token=<token>` once the bridge is ready: the local bridge's, or in remote-only mode the
-/// `ssh` link's loopback forward to the server's bridge. The wait for a starting bridge blocks, so it runs on the
-/// blocking pool: every client re-dials while a bridge comes back, and none may park an async worker.
-#[tauri::command]
-async fn bridge_url(shell: State<'_, Shell>) -> Result<String, String> {
-    let (bridge, remote) = (Arc::clone(&shell.bridge), Arc::clone(&shell.remote));
-    tauri::async_runtime::spawn_blocking(move || remote::bridge_url(&remote, &bridge, Duration::from_secs(2))).await.map_err(|e| e.to_string())?
-}
-
-/// `{state: "ready" | "starting" | "failed", error?, missing?, mode: "local" | "remote", host?}`.
-#[tauri::command]
-async fn bridge_status(shell: State<'_, Shell>) -> Result<BridgeStatus, String> {
-    Ok(remote::bridge_status(&shell.remote, &shell.bridge))
 }
 
 /// Open a link the person clicked: a thread in its own app (Slack / Discord / Telegram), a plan node's GitHub
@@ -202,56 +170,9 @@ pub(crate) fn web_link(url: &str) -> bool {
     !host.is_empty() && !host.contains('@') && !host.contains('\\')
 }
 
-/// Remote-only mode's one shell refusal (BOUNDARY rule 47): while omher uses a server, nothing resolves or runs this
-/// computer's Hermes, oh-my-hermes or Hermes' Python. Every command in [`LOCAL_HERMES_COMMANDS`] calls it first (a test
-/// reads each one's body), and `sessions_agents` asks it before looking for Hermes here.
-fn refuse_local_hermes_in_remote(remote: &remote::Remote) -> Result<(), String> {
-    if remote.active() {
-        return Err("omher uses a server: Hermes and oh-my-hermes on this computer are not run; use this computer first".into());
-    }
-    Ok(())
-}
-
 /// The commands that resolve or run this computer's `hermes`, `omh` or Hermes' Python, each refused in remote-only mode
 /// by [`refuse_local_hermes_in_remote`] before anything else (`session_start` for an oh-my-hermes agent only).
 const LOCAL_HERMES_COMMANDS: [&str; 5] = ["install_engine", "open_hermes_auth", "open_hermes_sign_in", "open_hermes_gateway_setup", "session_start"];
-
-/// The line the first-run screen shows as what Install will run.
-#[tauri::command]
-async fn install_engine_command() -> Result<String, String> {
-    Ok(setup::display_line(Os::current()).to_string())
-}
-
-/// Install Hermes and oh-my-hermes with OMH's fixed one-line installer (the first-run screen's Install
-/// button), streaming its output to the screen, then start the bridge again. Takes nothing from the
-/// page but the output channel; one run at a time. Refused in remote-only mode (rule 47), and a Connect while it
-/// runs means its end starts no local bridge (`remote::after_install`).
-#[tauri::command]
-async fn install_engine(shell: State<'_, Shell>, on_event: Channel<InstallEvent>) -> Result<Option<i32>, String> {
-    refuse_local_hermes_in_remote(&shell.remote)?;
-    if shell.installing.swap(true, Ordering::SeqCst) {
-        return Err("the installer is already running".into());
-    }
-    let installing = Arc::clone(&shell.installing);
-    // the installer may replace Hermes under a running bridge: one that stops meanwhile waits for it to end
-    shell.bridge.hold();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        setup::run_install(setup::install_command(Os::current()), |e| {
-            let _ = on_event.send(e);
-        })
-    })
-    .await
-    .map_err(|e| e.to_string());
-    installing.store(false, Ordering::SeqCst);
-    let outcome = result.and_then(|r| r).and_then(|code| {
-        // An installer can exit 0 without leaving Hermes where omher looks; say so instead of showing the
-        // setup screen again as if nothing had run.
-        let found = code != Some(0) || bridge::discover_python(|k| std::env::var(k).ok(), |p| p.is_file()).is_ok();
-        setup::check_installed(code, found)
-    });
-    remote::after_install(&shell.remote, &shell.bridge, outcome == Ok(Some(0)), shell.resource_dir.clone());
-    outcome
-}
 
 pub(crate) fn user_home() -> Result<PathBuf, String> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
@@ -411,9 +332,6 @@ async fn session_start(
     if agent == "omh" {
         return Err("This agent is not supported".to_string());
     }
-    if sessions::runs_local_hermes(&agent) {
-        refuse_local_hermes_in_remote(&shell.remote)?;
-    }
     let sessions = shell.sessions.clone();
     tauri::async_runtime::spawn_blocking(move || {
         // The account Settings › Accounts picked for new sessions of this agent's CLI (or, for a session started
@@ -480,119 +398,12 @@ async fn shell_start(
     .map_err(|e| e.to_string())?
 }
 
-/// A TERMINALS row on another computer (rule 68): the person's own `ssh` in a pseudo-terminal, with rterm.rs's fixed
-/// argv after its `ssh -G` look, attaching to or creating the tmux session `omher-<link>` there. The page sends only
-/// where it runs (`on`: a Remote machines id, or `server` in remote-only mode), the row's link id and a size; the host
-/// and port come from omher's own checked files. No foreground watch: nothing omher reads from a local terminal's
-/// program applies to it. Written, acknowledged, resized and closed with the `session_*` commands like any other.
-#[tauri::command]
-async fn rterm_start(shell: State<'_, Shell>, on: String, link: String, cols: u16, rows: u16, moved: Option<MovedConv>, on_data: Channel<InvokeResponseBody>, on_exit: Channel<Option<u32>>) -> Result<u32, String> {
-    let sessions = shell.sessions.clone();
-    let remote_active = shell.remote.active();
-    tauri::async_runtime::spawn_blocking(move || {
-        let home = user_home()?;
-        // one `ssh`, by its absolute path, for the look and the start (rterm::ssh_here)
-        let ssh = rterm::ssh_here()?.into_os_string();
-        // a conversation moved there (rule 70): the same argv, whose tmux runs Claude Code's own resume in its folder
-        let args = match moved {
-            Some(m) => conv_move::prepare(&ssh, &home, remote_active, &on, &link, &m.cwd, &m.conv, rterm::LOOK_WAIT)?,
-            None => rterm::prepare(&ssh, &home, remote_active, &on, &link, rterm::LOOK_WAIT)?,
-        };
-        let argv: Vec<std::ffi::OsString> = std::iter::once(ssh).chain(args.into_iter().map(Into::into)).collect();
-        sessions.spawn(argv, &home, None, &[], cols, rows, move |ev| match ev {
-            Output::Data(b) => {
-                let _ = on_data.send(InvokeResponseBody::Raw(b));
-            }
-            Output::Exit(code) => {
-                let _ = on_exit.send(code);
-            }
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
 /// A row's moved conversation (rule 70): its Claude Code id and the folder it runs in there, both checked again by
 /// conv_move.rs before they are put into the remote command.
 #[derive(serde::Deserialize)]
 struct MovedConv {
     conv: String,
     cwd: String,
-}
-
-/// Continue on <computer> (rule 70), before the dialog offers Move. The page names the row's running terminal (`pty`)
-/// and the conversation; the shell refuses unless that terminal's Claude Code holds that conversation, by its own
-/// record of how it started it and by Claude Code's own list run now (conv_move.rs `bound`), and reads the file in that
-/// session's own Claude home (its account's, rule 30). Then one read-only `ssh` checks that computer (conv_move.rs
-/// `check`). Writes nothing anywhere and stops nothing.
-#[tauri::command]
-async fn move_check(shell: State<'_, Shell>, on: String, conv: String, pty: u32) -> Result<conv_move::Checked, conv_move::Refusal> {
-    let sessions = shell.sessions.clone();
-    let remote_active = shell.remote.active();
-    tauri::async_runtime::spawn_blocking(move || {
-        let home = user_home()?;
-        conv_move::started_with(sessions.claude_conv(pty).as_deref(), &conv)?;
-        let seen = sessions.agent_seen(pty, "claude", &home).ok_or_else(|| conv_move::Refusal::new("not_running", "this row's Claude Code is not running here; start it, then move it"))?;
-        let listed = agent_state::list_now(&seen.home, &seen.account_env);
-        conv_move::bound(sessions.claude_conv(pty).as_deref(), &conv, listed.as_deref(), &seen.tree)?;
-        // the same `ssh` file, by its absolute path, as a terminal row there (rterm::ssh_here)
-        let ssh = rterm::ssh_here().map_err(|e| conv_move::Refusal::new("no_ssh", e))?;
-        conv_move::check(ssh.as_os_str(), &home, remote_active, &on, &seen.home, &conv, conv_move::CHECK_WAIT)
-    })
-    .await
-    .map_err(|e| conv_move::Refusal::from(e.to_string()))?
-}
-
-/// Move, after the person confirmed the dialog (rule 70). The shell decides, failing closed on every "cannot tell":
-/// the row's running terminal (`pty`) must hold the conversation asked for, by this shell's own record of how it
-/// started it and by Claude Code's own list run now (conv_move.rs `bound`); the terminal is then stopped as Close stops
-/// it and waited for, so its file is complete; Claude Code's list, run again, must not show that conversation open
-/// anywhere (`not_open`); then the file is copied and checked there (`send`) from that session's own Claude home.
-/// Nothing here is deleted. A refusal says whether the terminal had been stopped (`stopped`): one before the stop
-/// leaves the row's Claude Code running, and the page says nothing changed.
-#[tauri::command]
-async fn move_send(shell: State<'_, Shell>, on: String, conv: String, pty: u32) -> Result<conv_move::Sent, conv_move::Refusal> {
-    let sessions = shell.sessions.clone();
-    let remote_active = shell.remote.active();
-    // the stop, recorded as it begins: a task that panics after it still reports the row stopped (conv_move::joined)
-    let stop_begun = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop_seen = std::sync::Arc::clone(&stop_begun);
-    let got = tauri::async_runtime::spawn_blocking(move || {
-        let home = user_home()?;
-        let ssh = rterm::ssh_here().map_err(|e| conv_move::Refusal::new("no_ssh", e))?;
-        let seen = sessions.agent_seen(pty, "claude", &home).ok_or_else(|| conv_move::Refusal::new("not_running", "this row's Claude Code is not running here; start it, then move it"))?;
-        let listed = agent_state::list_now(&seen.home, &seen.account_env);
-        conv_move::bound(sessions.claude_conv(pty).as_deref(), &conv, listed.as_deref(), &seen.tree)?;
-        // from here the row's terminal is stopped: every refusal says so
-        let stopped = |mut r: conv_move::Refusal| {
-            r.stopped = true;
-            r
-        };
-        stop_seen.store(true, std::sync::atomic::Ordering::SeqCst);
-        if !sessions.close_wait(pty, conv_move::STOP_WAIT) {
-            return Err(stopped(conv_move::Refusal::new("did_not_stop", "Claude Code here did not stop, so its conversation was not moved")));
-        }
-        let after = agent_state::list_now(&seen.home, &seen.account_env);
-        conv_move::not_open(after.as_deref(), &conv, conv_move::pid_alive).map_err(stopped)?;
-        // and again right before the file is read and once its copy landed: a `claude --resume` of it started in
-        // another terminal meanwhile refuses (before) or is named (after)
-        let not_open_here = || conv_move::not_open(agent_state::list_now(&seen.home, &seen.account_env).as_deref(), &conv, conv_move::pid_alive);
-        conv_move::send(ssh.as_os_str(), &home, remote_active, &on, &seen.home, &conv, conv_move::COPY_WAIT, &not_open_here).map_err(stopped)
-    })
-    .await
-    .map_err(|e| e.to_string());
-    conv_move::joined(got, &stop_begun)
-}
-
-/// "End the session" of a row on another computer, after the person confirmed it: `tmux kill-session` on that row's
-/// session there, through rterm.rs's fixed argv (rule 68). Only `on` and the link id cross from the page. `true`: it
-/// ended; `false`: there was no such session there.
-#[tauri::command]
-async fn rterm_end(shell: State<'_, Shell>, on: String, link: String) -> Result<bool, String> {
-    let remote_active = shell.remote.active();
-    tauri::async_runtime::spawn_blocking(move || rterm::end(rterm::ssh_here()?.as_os_str(), &user_home()?, remote_active, &on, &link, rterm::LOOK_WAIT, rterm::END_WAIT))
-        .await
-        .map_err(|e| e.to_string())?
 }
 
 /// The shells a TERMINALS Shell row may run (`sessions::shells_available`: fixed candidates whose files exist, the
@@ -1021,34 +832,6 @@ async fn term_import_read(app: String) -> Result<Vec<term_import::Profile>, Stri
     tauri::async_runtime::spawn_blocking(move || term_import::read(&home, app)).await.map_err(|e| e.to_string())?
 }
 
-/// A TERMINALS session's status file for bots holding its link (`~/.omher/terminals/<link>.json`, owner-only) and its
-/// inbox folder (`term_share`). `status`: what the page shows of it (title, CLI, folder, state, last line).
-#[tauri::command]
-async fn term_share_write(link: String, status: term_share::Status) -> Result<(), String> {
-    let home = user_home()?;
-    tauri::async_runtime::spawn_blocking(move || term_share::write(&home, &link, &status)).await.map_err(|e| e.to_string())?
-}
-
-/// Remove session `link`'s status file and inbox (it was closed).
-#[tauri::command]
-async fn term_share_remove(link: String) -> Result<(), String> {
-    term_share::remove(&user_home()?, &link)
-}
-
-/// Remove the status files of every session not in `keep` (omher started; the others are gone).
-#[tauri::command]
-async fn term_share_prune(keep: Vec<String>) -> Result<(), String> {
-    term_share::prune(&user_home()?, &keep)
-}
-
-/// Bots' requests to type into sessions `links`, each inbox file taken once (removed); refused files are removed
-/// unread. The page shows each as a card: nothing is typed here.
-#[tauri::command]
-async fn term_share_take(links: Vec<String>) -> Result<Vec<term_share::Request>, String> {
-    let home = user_home()?;
-    tauri::async_runtime::spawn_blocking(move || term_share::take(&home, &links).0).await.map_err(|e| e.to_string())
-}
-
 /// Stop the chat's program and forget the session.
 #[tauri::command]
 async fn chat_close(shell: State<'_, Shell>, id: u32) -> Result<(), String> {
@@ -1061,64 +844,6 @@ async fn chat_close(shell: State<'_, Shell>, id: u32) -> Result<(), String> {
 async fn chat_close_all(shell: State<'_, Shell>) -> Result<(), String> {
     let chats = shell.chats.clone();
     tauri::async_runtime::spawn_blocking(move || chats.close_all()).await.map_err(|e| e.to_string())
-}
-
-/// Open a file the bot sent, with the system's default app, or show it in Finder / Explorer
-/// (`reveal: true`). Only a file the bridge just served through `media.read` (the bot named it in a
-/// `MEDIA:` line) may be opened; any other path is refused.
-#[tauri::command]
-async fn open_media(shell: State<'_, Shell>, path: String, reveal: Option<bool>) -> Result<(), String> {
-    let path = media_target(&path, |p| shell.bridge.served_media(p))?;
-    // the system opener starts a program (`open`, the file's app, Explorer): not while omher quits (session_end.rs)
-    session_end::may_start()?;
-    if reveal.unwrap_or(false) {
-        tauri_plugin_opener::reveal_item_in_dir(&path).map_err(|e| e.to_string())
-    } else {
-        #[cfg(target_os = "linux")]
-        {
-            appimage::open(&path.to_string_lossy())
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            tauri_plugin_opener::open_path(&path, None::<&str>).map_err(|e| e.to_string())
-        }
-    }
-}
-
-/// The path to open, when `served` knows it and it is still a plain file.
-pub(crate) fn media_target<S: Fn(&str) -> bool>(path: &str, served: S) -> Result<PathBuf, String> {
-    let p = PathBuf::from(path);
-    if path.is_empty() || !p.is_absolute() || !served(path) || !p.is_file() {
-        return Err("not a file this bot sent".into());
-    }
-    Ok(p)
-}
-
-/// Settings › Providers "Add key": open the system terminal running exactly
-/// `hermes auth add <provider> --type api-key` (rule 23). Hermes asks for the key there and stores it; omher
-/// takes only the provider id, checked by `hermes_auth::valid_provider`, and never sees the key.
-#[tauri::command]
-async fn open_hermes_auth(shell: State<'_, Shell>, provider: String) -> Result<(), String> {
-    refuse_local_hermes_in_remote(&shell.remote)?;
-    tauri::async_runtime::spawn_blocking(move || hermes_auth::open(hermes_auth::Form::ApiKey, &provider)).await.map_err(|e| e.to_string())?
-}
-
-/// The chat's connect block: open the person's own system terminal running exactly `hermes auth add <id>` (rule
-/// 23), Hermes' own sign-in for that provider. Only `openai-codex` and `nous` pass
-/// (`hermes_auth::SIGN_IN`); omher never sees what the person types there.
-#[tauri::command]
-async fn open_hermes_sign_in(shell: State<'_, Shell>, provider: String) -> Result<(), String> {
-    refuse_local_hermes_in_remote(&shell.remote)?;
-    tauri::async_runtime::spawn_blocking(move || hermes_auth::open(hermes_auth::Form::SignIn, &provider)).await.map_err(|e| e.to_string())?
-}
-
-/// New bot's Connect (Slack, Discord or Telegram): open the person's own system terminal running exactly
-/// `hermes -p <bot> gateway setup` (rules 23 and 44), Hermes' own messaging setup for that bot. Only a bot id that
-/// passes Hermes' profile id rule (`hermes_auth::valid_bot`) crosses from the page; omher never sees the token.
-#[tauri::command]
-async fn open_hermes_gateway_setup(shell: State<'_, Shell>, bot: String) -> Result<(), String> {
-    refuse_local_hermes_in_remote(&shell.remote)?;
-    tauri::async_runtime::spawn_blocking(move || hermes_auth::open(hermes_auth::Form::GatewaySetup, &bot)).await.map_err(|e| e.to_string())?
 }
 
 /// A SESSIONS row's "Reveal": show the session's folder in the file manager (rule 30). Only an absolute path to a
@@ -1331,165 +1056,6 @@ fn window_prefs(app: AppHandle, hide: bool, open: Option<String>, report: Option
     }
 }
 
-/// The remote machines (`~/.omher/peers.json`, checked on read) and each link's state.
-#[tauri::command]
-async fn peers_list(shell: State<'_, Shell>) -> Result<Vec<peers::PeerStatus>, String> {
-    Ok(shell.peers.statuses())
-}
-
-/// Every link state change, as it happens (the UI attaches a connected peer to its bridge, detaches the rest).
-#[tauri::command]
-async fn peers_watch(shell: State<'_, Shell>, on_event: Channel<peers::PeerStatus>) -> Result<(), String> {
-    shell.peers.watch(Arc::new(move |st| {
-        let _ = on_event.send(st);
-    }));
-    Ok(())
-}
-
-/// Remote-only mode (rule 47) runs no peer links, so the commands that would start one (`peers_check`, `peers_add`,
-/// `peers_retry`) refuse there, whatever the page shows. `remote_check` stays open: Change server uses it.
-fn no_peer_links_in_remote_mode(remote: &remote::Remote) -> Result<(), String> {
-    if remote.active() {
-        return Err("remote machines are off while omher runs on a server; use this computer first".into());
-    }
-    Ok(())
-}
-
-/// The host field's suggestions: `Host` aliases from `~/.ssh/config` (read only, bounded, a regular file only:
-/// `peers::read_ssh_config`; patterns skipped).
-#[tauri::command]
-async fn peers_hosts() -> Result<Vec<String>, String> {
-    let home = user_home()?;
-    Ok(peers::ssh_config_hosts(&peers::read_ssh_config(&home)))
-}
-
-/// Check a host for the confirm card: the fixed `ssh` link comes up, and the card reads the remote's bots through
-/// the returned loopback URL. Nothing is written on this computer; `peers_check_close` (or Connect) ends it.
-#[tauri::command]
-async fn peers_check(shell: State<'_, Shell>, host: String, port: Option<u16>) -> Result<serde_json::Value, peers::Failure> {
-    no_peer_links_in_remote_mode(&shell.remote).map_err(|line| peers::Failure { kind: peers::FailKind::Bridge, line })?;
-    let p = shell.peers.clone();
-    tauri::async_runtime::spawn_blocking(move || p.check(&host, port))
-        .await
-        .map_err(|e| peers::Failure { kind: peers::FailKind::Bridge, line: e.to_string() })?
-        .map(|(check, url, found)| serde_json::json!({"check": check, "url": url, "found": found}))
-}
-
-#[tauri::command]
-async fn peers_check_close(shell: State<'_, Shell>, check: String) -> Result<(), String> {
-    let p = shell.peers.clone();
-    tauri::async_runtime::spawn_blocking(move || p.check_close(&check)).await.map_err(|e| e.to_string())
-}
-
-/// The confirm card's Connect: the one call that adds a row to `~/.omher/peers.json`.
-#[tauri::command]
-async fn peers_add(shell: State<'_, Shell>, label: String, host: String, port: Option<u16>, check: Option<String>) -> Result<peers::PeerStatus, String> {
-    no_peer_links_in_remote_mode(&shell.remote)?;
-    let p = shell.peers.clone();
-    tauri::async_runtime::spawn_blocking(move || p.add(&label, &host, port, check.as_deref())).await.map_err(|e| e.to_string())?
-}
-
-/// Settings › Remote machines' Remove: the row leaves peers.json and the link stops.
-#[tauri::command]
-async fn peers_remove(shell: State<'_, Shell>, id: String) -> Result<(), String> {
-    let p = shell.peers.clone();
-    tauri::async_runtime::spawn_blocking(move || p.remove(&id)).await.map_err(|e| e.to_string())?
-}
-
-/// A link in a peer bot's chat to a server on that computer's loopback, opened through a forward of one port after the
-/// person's Open (rule 63). The page names only the computer's id and the link; the shell checks both, starts the
-/// forward and opens the rewritten `http(s)://localhost:<local>/…` through the system opener. The address it opened.
-#[tauri::command]
-async fn forward_open(shell: State<'_, Shell>, peer: String, url: String) -> Result<String, String> {
-    no_peer_links_in_remote_mode(&shell.remote)?;
-    let p = shell.peers.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let to = p.forward_open(&peer, &url)?;
-        if !web_link(&to) {
-            return Err("not a web link".into());
-        }
-        system_open_url(&to)?;
-        Ok(to)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-/// The open forwards, for Settings › Remote machines.
-#[tauri::command]
-async fn forward_list(shell: State<'_, Shell>) -> Result<Vec<forward::ForwardInfo>, String> {
-    Ok(shell.peers.forwards.list())
-}
-
-/// Settings › Remote machines' Stop on one forward.
-#[tauri::command]
-async fn forward_stop(shell: State<'_, Shell>, peer: String, port: u16) -> Result<(), String> {
-    let p = shell.peers.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        p.forwards.stop(&peer, port);
-    })
-    .await
-    .map_err(|e| e.to_string())
-}
-
-/// Try a failed link again now.
-#[tauri::command]
-async fn peers_retry(shell: State<'_, Shell>, id: String) -> Result<(), String> {
-    no_peer_links_in_remote_mode(&shell.remote)?;
-    shell.peers.retry(&id)
-}
-
-/// Start the bridge again (the Retry button on the failed screen); in remote-only mode, the link to the server.
-#[tauri::command]
-async fn bridge_retry(shell: State<'_, Shell>) -> Result<(), String> {
-    if !shell.remote.retry() {
-        shell.bridge.start(shell.resource_dir.clone());
-    }
-    Ok(())
-}
-
-/// Remote-only mode's Check (the gate's connect form): the same link as `peers_check`, returned as `{check, url,
-/// found}` so the gate can list the server's bots before anything is saved. `peers_check_close` closes it.
-#[tauri::command]
-async fn remote_check(shell: State<'_, Shell>, host: String, port: Option<u16>) -> Result<serde_json::Value, peers::Failure> {
-    let p = shell.peers.clone();
-    tauri::async_runtime::spawn_blocking(move || p.check(&host, port))
-        .await
-        .map_err(|e| peers::Failure { kind: peers::FailKind::Bridge, line: e.to_string() })?
-        .map(|(check, url, found)| serde_json::json!({"check": check, "url": url, "found": found}))
-}
-
-/// The gate's Connect: the one write of `~/.omher/remote.json`. Stops the local bridge and any peer links and brings
-/// the server link up now (no restart), keeping the Check's link when `check` names one for the same host.
-#[tauri::command]
-async fn remote_use(shell: State<'_, Shell>, label: String, host: String, port: Option<u16>, check: Option<String>) -> Result<remote::RemoteStatus, String> {
-    let (bridge, peers, link) = (Arc::clone(&shell.bridge), Arc::clone(&shell.peers), Arc::clone(&shell.remote));
-    tauri::async_runtime::spawn_blocking(move || {
-        let mode = remote::RemoteMode::new(&label, &host, port)?;
-        let home = user_home()?;
-        let adopt = check.and_then(|c| peers.take_check(&c, &mode.host, mode.port)).map(|up| Box::new(up) as Box<dyn remote::Link>);
-        remote::use_remote(&home, &link, &bridge, &peers, mode, adopt)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-/// Disconnect / Use this computer: deletes the mode file, stops the link, and starts the local bridge again (the
-/// gate shows Install when Hermes is missing here).
-#[tauri::command]
-async fn remote_leave(shell: State<'_, Shell>) -> Result<remote::RemoteStatus, String> {
-    let (bridge, peers, link, resource_dir) = (Arc::clone(&shell.bridge), Arc::clone(&shell.peers), Arc::clone(&shell.remote), shell.resource_dir.clone());
-    tauri::async_runtime::spawn_blocking(move || remote::leave_remote(&user_home()?, &link, &bridge, &peers, resource_dir))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-/// `{mode: "local"}` or `{mode: "remote", host, port?, label, state, kind?, reason?, attempt?}`.
-#[tauri::command]
-async fn remote_status(shell: State<'_, Shell>) -> Result<remote::RemoteStatus, String> {
-    Ok(shell.remote.status())
-}
-
 /// `omher --resume-exec <launch file>` (Program Resume, typed at a restored Shell row's first prompt): runs the
 /// program a launch file names in place of this process, each element one argument. No app start-up happens.
 pub fn resume_exec(args: &[std::ffi::OsString]) -> Option<i32> {
@@ -1627,10 +1193,6 @@ pub fn run() {
             session_start,
             shell_start,
             shells_available,
-            rterm_start,
-            rterm_end,
-            move_check,
-            move_send,
             session_write,
             session_ack,
             session_resize,
@@ -1653,7 +1215,6 @@ pub fn run() {
             term_import_read,
             session_branch,
             chat_close_all,
-            open_media,
             session_reveal,
             session_open_terminal,
             past_chats_list,
@@ -1721,11 +1282,8 @@ pub fn run() {
             if let Some(w) = app.get_webview_window("main") {
                 voice::enable_media_stream(&w);
             }
-            let bridge = Bridge::new();
             let resource_dir = app.path().resource_dir().ok();
             let home = user_home().unwrap_or_default();
-            let peers = peers::Peers::new(home.clone());
-            let remote = remote::Remote::new(remote::ssh_connector(Arc::clone(&peers)));
             app.manage(Arc::new(tasks::Tasks::default()));
             app.manage(Arc::new(gh_me::Me::default()));
             // free space on the home folder's volume, read once a minute (disk.rs)
@@ -1759,9 +1317,6 @@ pub fn run() {
                 });
             }
             app.manage(Shell {
-                bridge,
-                peers,
-                remote,
                 resource_dir,
                 installing: Arc::new(AtomicBool::new(false)),
                 logins: accounts::Logins::new(),
@@ -1835,47 +1390,15 @@ pub(crate) fn quit_cleanup<R: tauri::Runtime>(handle: &AppHandle<R>) {
         shell.sessions.close_all();
         shell.chats.close_all();
         shell.logins.cancel_all();
-        shell.peers.stop_all();
-        shell.remote.stop();
-        shell.bridge.stop();
     }
     // the sessions are gone: so are the status files bots read
-    if let Ok(home) = user_home() {
-        let _ = term_share::prune(&home, &[]);
-    }
     // an orderly end: the next launch restores as before, with no question (run_mark.rs)
     run_mark::ended_cleanly();
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{allowed_external, media_target, past_home_in, LOCAL_HERMES_COMMANDS};
-
-    /// Rule 47's shell audit: each command that resolves or runs this computer's Hermes, oh-my-hermes or Hermes' Python
-    /// asks `refuse_local_hermes_in_remote` before it does anything else, and nothing else calls the local install,
-    /// sign-in or Hermes look-up. (Its refusal itself: `remote::tests`.)
-    #[test]
-    fn every_local_hermes_command_refuses_first_in_remote_mode() {
-        // a Windows checkout has CRLF line ends (setup.rs reads lib.rs the same way)
-        let src = include_str!("lib.rs").replace("\r\n", "\n");
-        let src = &src[..src.find("#[cfg(test)]").unwrap()];
-        for name in LOCAL_HERMES_COMMANDS {
-            let at = src.find(&format!("async fn {name}(")).unwrap_or_else(|| panic!("{name} is not a command here"));
-            let body = &src[at..];
-            let body = &body[body.find(") -> Result<").unwrap()..];
-            let body = &body[..body.find("\n}\n").unwrap()];
-            let guard = body.find("refuse_local_hermes_in_remote(&shell.remote)?;").unwrap_or_else(|| panic!("{name} has no refusal"));
-            let first_work = ["spawn_blocking", "shell.installing", "shell.sessions"].iter().filter_map(|w| body.find(w)).min().unwrap();
-            assert!(guard < first_work, "{name} refuses only after it started work");
-        }
-        // the calls that reach this computer's Hermes are only in those commands (and the guarded inventory)
-        // (each call is named in pieces here, so this test does not count itself; setup.rs counts the installer's)
-        for (call, owners) in [("hermes_auth::open", 3), ("setup::run_install", 1), ("sessions.start_agent", 1), ("agents_on_this_machine(local_hermes)", 1)] {
-            let call = if call.ends_with(')') { call.to_string() } else { format!("{call}(") };
-            assert_eq!(src.matches(call.as_str()).count(), owners, "{call}");
-        }
-        assert!(src.contains("let local_hermes = refuse_local_hermes_in_remote(&shell.remote).is_ok();"));
-    }
+    use super::{allowed_external, past_home_in};
 
     #[test]
     fn a_session_account_whose_folder_is_gone_is_not_read_elsewhere() {
@@ -1895,20 +1418,6 @@ mod tests {
         assert_eq!(past_home_in(&home, "codex", None, &none), Ok(home.join(".codex")));
         assert!(past_home_in(&home, "grok", None, &none).is_err());
         let _ = std::fs::remove_dir_all(home);
-    }
-
-    #[test]
-    fn peer_links_are_refused_in_remote_only_mode() {
-        let connect: crate::remote::Connect = std::sync::Arc::new(|_: &str, _: Option<u16>| {
-            Err(crate::peers::Failure { kind: crate::peers::FailKind::Unreachable, line: "no route".into() })
-        });
-        let remote = crate::remote::Remote::new(connect);
-        assert_eq!(super::no_peer_links_in_remote_mode(&remote), Ok(()));
-        remote.start(crate::remote::RemoteMode::new("VPS", "demo@host.example", Some(2222)).unwrap(), None);
-        let err = super::no_peer_links_in_remote_mode(&remote).unwrap_err();
-        assert!(err.contains("remote machines are off"), "{err}");
-        remote.stop();
-        assert_eq!(super::no_peer_links_in_remote_mode(&remote), Ok(()));
     }
 
     #[test]
@@ -1986,23 +1495,4 @@ mod tests {
         assert_eq!(discord_app_url("https://t.me/x"), None);
     }
 
-    #[test]
-    fn open_media_refuses_paths_the_bridge_did_not_serve() {
-        let dir = std::env::temp_dir().join(format!("omher-open-media-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("a.png");
-        std::fs::write(&file, b"x").unwrap();
-        let served = file.to_string_lossy().to_string();
-        let known = |p: &str| p == served;
-        assert_eq!(media_target(&served, known).unwrap(), file);
-        let other = dir.join("b.png");
-        std::fs::write(&other, b"x").unwrap();
-        assert!(media_target(&other.to_string_lossy(), known).is_err(), "unknown file");
-        assert!(media_target(&dir.to_string_lossy(), |_| true).is_err(), "a folder");
-        assert!(media_target("a.png", |_| true).is_err(), "relative");
-        assert!(media_target("", |_| true).is_err(), "empty");
-        std::fs::remove_file(&file).unwrap();
-        assert!(media_target(&served, known).is_err(), "gone since it was served");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

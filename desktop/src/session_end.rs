@@ -299,11 +299,6 @@ fn notice(save: Option<u64>) -> Notice {
 fn arm<R: Runtime>(app: &AppHandle<R>, cause: Cause, stop_bridge: bool) {
     let (generation, ttl) = ENDING.arm(Instant::now(), cause);
     quiet_errors(true);
-    if let Some(shell) = app.try_state::<crate::Shell>() {
-        shell.bridge.end_began(stop_bridge);
-        // a peer's forwards stop as the session end begins (rule 63); a click opens one again
-        shell.peers.forwards.stop_all();
-    }
     let app = app.clone();
     let _ = std::thread::Builder::new().name("omher-session-end-ttl".into()).spawn(move || {
         std::thread::sleep(ttl);
@@ -320,9 +315,6 @@ fn resumed<R: Runtime>(app: &AppHandle<R>) {
     quiet_errors(false);
     // omher runs on: it says so again for the next launch (run_mark.rs)
     crate::run_mark::running_again();
-    if let Some(shell) = app.try_state::<crate::Shell>() {
-        shell.bridge.end_cleared();
-    }
     let _ = app.emit(EVENT, notice(None));
 }
 
@@ -347,10 +339,6 @@ pub fn on_action<R: Runtime>(app: &AppHandle<R>, action: Action) {
                 crate::run_mark::ended_cleanly();
             } else {
                 eprintln!("omher: the page did not save within {} s of the session end", SAVE_WAIT.as_secs());
-            }
-            // Windows ends the bridge anyway; stopped now, its Python starts no git or hermes in the gap
-            if let Some(shell) = app.try_state::<crate::Shell>() {
-                shell.bridge.end_began(true);
             }
         }
         Action::SaveOnly => {

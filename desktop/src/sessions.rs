@@ -643,7 +643,7 @@ pub fn agents_on_this_machine(local_hermes: bool) -> Vec<AgentInfo> {
     rows.map(|(a, acp)| {
         if a.id == "omh" {
             // Hermes as the bridge finds it (the same look-up the first-run screen keys on)
-            return omh_row(local_hermes, || (find_agent(a, &dirs), crate::bridge::discover_python(host_env, |p| p.is_file()).ok()));
+            return omh_row(local_hermes, || (find_agent(a, &dirs), None));
         }
         let found = find_agent(a, &dirs);
         AgentInfo { id: a.id, label: a.label, mode: a.mode, path: found.map(|p| p.to_string_lossy().into_owned()), via: None, acp }

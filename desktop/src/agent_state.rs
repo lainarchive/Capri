@@ -126,7 +126,7 @@ fn run_list(argv: &[std::ffi::OsString], path: &std::ffi::OsStr, env: &[(String,
     for (k, v) in env {
         cmd.env(k, v);
     }
-    crate::bridge::no_console_window(&mut cmd);
+    crate::platform::no_console_window(&mut cmd);
     crate::appimage::host_env(&mut cmd);
     #[cfg(unix)]
     {
