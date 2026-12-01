@@ -9,11 +9,16 @@ use std::{
 #[cfg(debug_assertions)]
 use std::path::PathBuf;
 
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{
+    Manager, WebviewUrl, WebviewWindowBuilder,
+    webview::NewWindowResponse,
+};
+use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
 
 fn main() {
     let result = tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
         .setup(setup)
         .run(tauri::generate_context!());
     if let Err(error) = result {
@@ -64,12 +69,42 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn Error>> {
     });
 
     let url = format!("http://127.0.0.1:{port}/?token={access_token}").parse()?;
+    let opener_handle = app.handle().clone();
     WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
         .title("Relay")
         .decorations(false)
         .inner_size(1440.0, 900.0)
         .min_inner_size(960.0, 600.0)
         .center()
+        .on_navigation({
+            let opener_handle = opener_handle.clone();
+            move |url| {
+                if is_relay_url(url, port) {
+                    true
+                } else {
+                    open_external_url(&opener_handle, url);
+                    false
+                }
+            }
+        })
+        .on_new_window(move |url, _features| {
+            if is_relay_url(&url, port) {
+                NewWindowResponse::Allow
+            } else {
+                open_external_url(&opener_handle, &url);
+                NewWindowResponse::Deny
+            }
+        })
         .build()?;
     Ok(())
+}
+
+fn is_relay_url(url: &url::Url, port: u16) -> bool {
+    url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port() == Some(port)
+}
+
+fn open_external_url(app: &tauri::AppHandle, url: &url::Url) {
+    if let Err(error) = app.opener().open_url(url.as_str(), None::<&str>) {
+        eprintln!("Could not open external link: {error}");
+    }
 }
