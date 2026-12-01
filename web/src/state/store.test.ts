@@ -690,7 +690,10 @@ describe("store", () => {
     const opens = f.calls.filter((c) => c.op === "chat.open");
     expect(opens.filter((c) => c.params.existing_only !== true).map((c) => c.params.bot)).toEqual(["kami"]);
     expect(opens.filter((c) => c.params.existing_only === true).map((c) => c.params.bot)).toEqual(["friren"]);
-    expect(s.elsewhere.kami).toHaveLength(1);
+    expect(s.elsewhere.kami).toBeUndefined();
+    expect(f.calls.map((c) => c.op)).not.toEqual(
+      expect.arrayContaining(["elsewhere.list", "routines.list", "automations.list", "platforms.list"]),
+    );
     expect(s.models.kami.current.model).toBe("Opus 5.5");
   });
 
@@ -1051,7 +1054,7 @@ describe("store", () => {
     expect(store.getState().ui.view).toBe("chat");
   });
 
-  it("Reply there: the chip goes along as reply_to once, then clears; a turn end re-reads the places", async () => {
+  it("Reply there sends once without re-reading unavailable Elsewhere lists after the turn", async () => {
     const f = fakeBridge();
     const store = createStore(f.bridge, { now: () => T0 });
     await store.actions.init();
@@ -1072,13 +1075,13 @@ describe("store", () => {
     const lists = () => f.calls.filter((c) => c.op === "elsewhere.list").length;
     const before = lists();
     f.emit({ event: "turn.end", bot: "kami", outcome: "done" });
-    expect(lists()).toBe(before + 1);
+    expect(lists()).toBe(before);
 
     // the next message, without a chip, is plain
     await store.actions.send("there");
     expect(f.calls.filter((c) => c.op === "chat.send").at(-1)!.params).toEqual({ bot: "kami", text: "there" });
     f.emit({ event: "turn.end", bot: "kami", outcome: "done" });
-    expect(lists()).toBe(before + 1);
+    expect(lists()).toBe(before);
   });
 });
 

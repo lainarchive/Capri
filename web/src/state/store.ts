@@ -2713,15 +2713,6 @@ export interface Store {
   actions: Actions;
 }
 
-function lastUserReplied(state: AppState, bot: string): boolean {
-  const items = state.chats[bot]?.items ?? [];
-  for (let i = items.length - 1; i >= 0; i -= 1) {
-    const it = items[i];
-    if (it.kind === "user") return !!it.reply;
-  }
-  return false;
-}
-
 const errText = (e: unknown) =>
   typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e);
 
@@ -3217,7 +3208,7 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
     if (state.ui.roster && state.bots.some((b) => b.name === bot)) listBot(bot, true);
     dispatch({ type: "select", bot, keepView });
     markWatchSeen(bot);
-    const jobs: Promise<unknown>[] = [loadElsewhere(bot), loadRoutines(bot), loadModels(bot)];
+    const jobs: Promise<unknown>[] = [loadModels(bot)];
     if (!state.threads[bot]) jobs.push(loadThreads(bot));
     if (!state.chats[bot]?.loaded) jobs.push(loadChat(bot).catch(fail));
     await Promise.all(jobs);
@@ -3226,7 +3217,6 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
   const reloadBots = async () => {
     try {
       const before = new Set(state.bots.map((b) => b.name));
-      const was = new Map(state.bots.map((b) => [b.name, b.status]));
       const r = await bridge.request("bots.list", {});
       dispatch({ type: "bots", bots: r.bots });
       ensureRoster();
@@ -3237,10 +3227,6 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       if (next) void selectBot(next.name, state.ui.view !== "chat");
       // a reconnect whose bots.list failed left chats unread (stale): read them now, so their held rows go out
       const names = new Set(state.bots.map((b) => b.name));
-      // a computer attached since, or whose link just went down (rule 45): its bots' platforms now, not at the next
-      // minute's poll
-      if (state.bots.some((b) => b.host && (!before.has(b.name) || (b.status === "offline" && was.get(b.name) !== "offline"))))
-        void loadPlatforms();
       const stale = Object.entries(state.chats).filter(([n, c]) => c.stale && c.loaded && names.has(n)).map(([n]) => n);
       // and the bots whose threads it left unread (stale), thread.list first
       const staleThreads = new Set(
@@ -3274,10 +3260,6 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       ...loaded.map(readChat),
       ...threaded.map(rereadThreads),
       ...peekUnlisted(),
-      loadElsewhere(),
-      loadRoutines(),
-      loadAutomations(),
-      loadPlatforms(),
     ]);
   };
   /** `bot`'s threads whose chat was read (opened in this run). */
@@ -3442,18 +3424,11 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
         for (const l of [...bridgeListeners]) l(ev);
         opts.onEvent?.(ev.session ? { ...ev, bot: folderKey(ev.bot, ev.session) } : ev, state);
         for (const fn of [...eventFns]) fn(ev);
-        if (ev.event === "elsewhere.update") void loadElsewhere(ev.bot);
         if (ev.event === "turn.end") pruneHeld(ev.session ? folderKey(ev.bot, ev.session) : ev.bot);
         // the chat's turn spoke: a message held behind it waits the full quiet time again
         if (quietFor.has(ev.session ? folderKey(ev.bot, ev.session) : ev.bot)) watchTurn(ev.session ? folderKey(ev.bot, ev.session) : ev.bot);
-        // After a turn the person pointed at a thread, re-read the places so the bot's new reply shows there.
-        if (ev.event === "turn.end" && lastUserReplied(state, ev.bot)) void loadElsewhere(ev.bot);
-        if (ev.event === "routine.ran") void loadRoutines(ev.bot);
         if (ev.event === "message" && ev.watch && !ev.session && ev.bot === state.selectedBot) markWatchSeen(ev.bot);
-        if (ev.event === "routine.ran" || ev.event === "routines.update" || ev.event === "routine.added" || ev.event === "brief.ready")
-          void loadAutomations();
         if (ev.event === "bots.update") void reloadBots();
-        if (ev.event === "platforms.update") void loadPlatforms();
         const tev = threadEvent(ev);
         if (tev) {
           if (tev.event === "thread.removed") {
@@ -3520,8 +3495,6 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
             : back?.bot && listed.includes(back.bot)
               ? back.bot
               : listed[0];
-        void loadAutomations();
-        void loadPlatforms();
         // the panel and view come back as the bot is selected, before its chat and lists load: put back only once
         // those reads ended, a click on the panel in the meantime (the places chip, ⌘.) was undone by it
         const loading = first ? selectBot(first) : Promise.resolve();

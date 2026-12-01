@@ -14,7 +14,6 @@ export { reasoningLabel };
  *  right panel's button. */
 export function Header({ bot, chat }: { bot: Bot; chat: Chat | undefined }) {
   const s = useStore();
-  const Places = slots.headerPlaces;
   const Picker = slots.modelPicker;
   const model = chat?.model || bot.model;
   const reasoning = reasoningPill(chat?.reasoning ?? "", chat?.reasoningWire);
@@ -31,7 +30,6 @@ export function Header({ bot, chat }: { bot: Bot; chat: Chat | undefined }) {
         <Avatar bot={bot.name} size={26} />
         <span className="head-title">{bot.display_name}</span>
       </button>
-      {Places && <Places bot={bot} />}
       <div className="head-right" data-testid="head-right">
         {Picker ? (
           <Picker bot={bot} chat={chat} />

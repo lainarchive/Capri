@@ -2,7 +2,10 @@
 // every dial instead of retrying the one it had.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { BridgeClient } from "./bridge";
+const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
+
+import { BridgeClient, resolveBridgeUrl } from "./bridge";
 
 class FakeSocket {
   static all: FakeSocket[] = [];
@@ -38,6 +41,7 @@ const win = globalThis as unknown as { window?: Record<string, unknown> };
 beforeEach(() => {
   vi.useFakeTimers();
   FakeSocket.all = [];
+  invokeMock.mockReset();
 });
 
 afterEach(() => {
@@ -48,10 +52,18 @@ afterEach(() => {
 const client = () => new BridgeClient({ WebSocketImpl: FakeSocket as unknown as typeof WebSocket, minDelay: 10, maxDelay: 40 });
 
 describe("reconnect after the bridge comes back", () => {
-  it("in the e2e page: asks the __OMHER_BRIDGE_URL__ stand-in again", async () => {
+  it("gets the current loopback endpoint from the Tauri command", async () => {
+    const endpoint = "ws://127.0.0.1:8787/bridge?token=launch-token";
+    invokeMock.mockResolvedValueOnce(endpoint);
+    win.window = { __TAURI_INTERNALS__: {} };
+    await expect(resolveBridgeUrl()).resolves.toBe(endpoint);
+    expect(invokeMock).toHaveBeenCalledWith("capri_bridge_endpoint");
+  });
+
+  it("in the e2e page: asks the __CAPRI_BRIDGE_URL__ stand-in again", async () => {
     let url = OLD;
     const standIn = vi.fn(async () => url);
-    win.window = { __OMHER_BRIDGE_URL__: standIn };
+    win.window = { __CAPRI_BRIDGE_URL__: standIn };
     const b = client();
     const opened = b.connect();
     await vi.advanceTimersByTimeAsync(0);
