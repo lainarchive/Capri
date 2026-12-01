@@ -153,7 +153,6 @@ const NOT_OFFERED: Partial<Record<keyof typeof SETTING_ROWS, Record<string, stri
     "cu.hermesSaid": "an error line",
     "cu.unsupported": "a status line: this platform has no computer use",
   },
-  general: { "peer.noMachines": "an empty-list line, not a setting" },
 };
 
 type Found = { key: string; at: number; text: string };

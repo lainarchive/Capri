@@ -6,7 +6,7 @@ const ALL = new Set<ReportLineId>(["version", "system", "lang", "mode", "clis"])
 const plain: ReportSource = {
   version: "1.2.4",
   system: { os: "macOS", version: "15.6.1", arch: "aarch64" },
-  lang: "ko",
+  lang: "en",
   mode: "local",
   agents: [
     { id: "claude", path: "/usr/local/bin/claude" },
@@ -34,7 +34,7 @@ describe("the report's lines", () => {
     expect(reportLines(plain).map((l) => l.text)).toEqual([
       "Relay 1.2.4",
       "macOS 15.6.1 (aarch64)",
-      "Display language: ko",
+      "Display language: en",
       "Runs: on this computer",
       "CLIs found: claude, gemini",
     ]);
@@ -94,7 +94,7 @@ describe("the body and the address", () => {
     const lines = reportLines(plain);
     const all = reportBody(lines, ALL);
     expect(all).toContain("- Relay 1.2.4");
-    expect(all).toContain("- Display language: ko");
+    expect(all).toContain("- Display language: en");
     const fewer = reportBody(lines, new Set<ReportLineId>(["version", "system", "mode", "clis"]));
     expect(fewer).not.toContain("Display language");
     expect(reportUrl(fewer)).not.toBe(reportUrl(all));

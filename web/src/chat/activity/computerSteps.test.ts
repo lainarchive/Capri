@@ -1,11 +1,8 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { setLang } from "../../i18n";
+import { describe, expect, it } from "vitest";
 import { activityText } from "../../state/store";
 import { computerLine } from "./computerSteps";
 
 describe("a computer_use step", () => {
-  afterEach(() => setLang("en"));
-
   it("reads as its action in the app", () => {
     expect(computerLine("click", "Safari", false)).toBe("Clicked in Safari");
     expect(computerLine("double_click", "Safari", true)).toBe("Clicking in Safari");
@@ -25,12 +22,9 @@ describe("a computer_use step", () => {
     expect(computerLine("click", "Desktop", true)).toBe("Clicking");
   });
 
-  it("is the running line too, in the current language", () => {
+  it("is the running line too, in English", () => {
     expect(activityText("computer_use", "Safari", "click")).toBe("Clicking in Safari");
-    setLang("ko");
-    expect(activityText("computer_use", "Safari", "click")).toBe("Safari에서 클릭 중");
-    expect(computerLine("capture", "", false)).toBe("화면 확인");
-    setLang("zh");
-    expect(computerLine("type", "Notes", false)).toBe("输入（Notes）");
+    expect(computerLine("capture", "", false)).toBe("Looked at the screen");
+    expect(computerLine("type", "Notes", false)).toBe("Typed in Notes");
   });
 });

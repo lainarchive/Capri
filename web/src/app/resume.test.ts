@@ -167,7 +167,7 @@ const saved = (): ResumeSnap["sessions"] => [
 ];
 
 describe("sessions restore", () => {
-  it("a DSH session saved by omher 0.2.4 (deepseek-bot's terminal) comes back ended with a plain line and starts nothing", async () => {
+  it("a DSH session saved by Relay 0.2.4 (deepseek-agent's terminal) comes back ended with a plain line and starts nothing", async () => {
     const g: Record<string, unknown> = {};
     const store = createStore(quietBridge());
     const ss = createSessions(new MockHost(g), () => store);
@@ -177,7 +177,7 @@ describe("sessions restore", () => {
     ]);
     await new Promise((r) => setTimeout(r, 30));
     const [old, now] = ss.getState().list;
-    expect(old).toMatchObject({ id: "s7", view: "chat", status: "exited", error: "This DSH session ran deepseek-bot (Relay 0.2.4). DSH is DeepSeek Harness now: Restart starts it in this folder." });
+    expect(old).toMatchObject({ id: "s7", view: "chat", status: "exited", error: "This DSH session ran deepseek-agent (Relay 0.2.4). DSH is DeepSeek Harness now: Restart starts it in this folder." });
     expect(old.paused).toBeUndefined();
     expect(old.agentSession).toBeUndefined();
     expect(now).toMatchObject({ id: "s8", view: "chat", status: "exited", agentSession: "session-8c11e2bc-9f55-4bcb-a597-19ea472184e8" });

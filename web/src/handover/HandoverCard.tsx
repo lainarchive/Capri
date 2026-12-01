@@ -20,7 +20,7 @@ import "./handover.css";
 export type HandoverFrom = { kind: "terminal"; folder: string } | { kind: "worktree"; bot: string; worktree: Worktree };
 
 /** The agents a folder can be handed to: this computer's, not offline. */
-export const handBots = (bots: Bot[]) => bots.filter((b) => b.status !== "offline");
+export const handBots = (bots: Bot[]) => bots.filter((b) => !b.host && b.status !== "offline");
 
 /** The menu item: "Hand to <bot>…" with one bot to hand to, else "Hand to a bot…" (the card has the picker). */
 export function handLabel(): string {

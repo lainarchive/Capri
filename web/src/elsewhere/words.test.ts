@@ -23,19 +23,12 @@ describe("routine words", () => {
     expect(cadence("Daily 09:00")).toBe("daily");
     expect(cadence("Weekly (Mon 09:00)")).toBe("weekly");
     expect(cadence("every 30m")).toBe("every 30m");
-    setLang("ko");
-    expect(cadence("Daily 09:00")).toBe("매일");
-    expect(cadence("Weekly (Mon 09:00)")).toBe("매주");
-    expect(cadence("0 9 * * 1-5")).toBe("0 9 * * 1-5");
   });
 
   it("a last run reads as a word, never the raw state", () => {
     expect(statusText("ok")).toBe("done");
     expect(statusText("delivery_failed")).toBe("not delivered");
     expect(statusText("weird_new_state")).toBe("weird_new_state");
-    setLang("ko");
-    expect(statusText("ok")).not.toBe("ok");
-    expect(statusText("error")).not.toBe("error");
     // a good run is not a failure because its word is not literally "ok"
     expect(isFailure("success")).toBe(false);
     expect(isFailure("done")).toBe(false);

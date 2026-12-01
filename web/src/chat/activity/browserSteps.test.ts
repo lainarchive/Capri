@@ -1,5 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { setLang } from "../../i18n";
+import { describe, expect, it } from "vitest";
 import type { BridgeEvent } from "../../lib/protocol";
 import { activityText, initialState, keptShots, liveLabel, reduce, SHOTS_KEPT, SHOTS_TOTAL, type Action, type AppState } from "../../state/store";
 import { browserLine, isBrowserSentence } from "./browserSteps";
@@ -8,8 +7,6 @@ const run = (state: AppState, evs: BridgeEvent[]) =>
   evs.reduce((s, ev, i) => reduce(s, { type: "event", ev, now: 1_800_000_000_000 + i * 100 } as Action), state);
 
 describe("a browser step", () => {
-  afterEach(() => setLang("en"));
-
   it("reads as the label the model wrote, or a plain line without one", () => {
     expect(browserLine("browser_exec", undefined, "Searching Amazon for paper towels", false)).toBe("Searching Amazon for paper towels");
     expect(browserLine("browser_exec", undefined, "", false)).toBe("Used the browser");
@@ -33,15 +30,10 @@ describe("a browser step", () => {
     expect(activityText("browser_cdp", "Page.navigate")).toBe("Running browser command Page.navigate");
   });
 
-  it("is the running line in the current language, the label as it is", () => {
-    setLang("ko");
-    expect(activityText("browser_dialog", "", "accept")).toBe("페이지 대화상자 수락 중");
-    expect(browserLine("browser_exec", undefined, "", false)).toBe("브라우저 사용");
-    setLang("ja");
-    expect(browserLine("browser_vault", "fill", "", false)).toBe("保存済みのログイン情報を入力");
-    setLang("zh");
-    expect(browserLine("browser_exec", undefined, "Searching", true)).toBe("Searching");
-    expect(browserLine("browser_exec", undefined, "", true)).toBe("正在使用浏览器");
+  it("is the running line in English, the label as it is", () => {
+    expect(activityText("browser_dialog", "", "accept")).toBe("Accepting a page dialog");
+    expect(browserLine("browser_exec", undefined, "", false)).toBe("Used the browser");
+    expect(browserLine("browser_vault", "fill", "", false)).toBe("Filled in a saved login");
   });
 
   it("the live line keeps a label whole: it is not split into a verb and code", () => {

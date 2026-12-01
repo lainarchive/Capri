@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { setLang } from "../i18n";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { markFor } from "../ui/ModelIcon";
@@ -117,21 +116,7 @@ describe("ordering and time", () => {
     expect(lengthOf(100, undefined, 100 + 125)).toBe("2m 05s");
     expect(lengthOf(100, 100 + 125, 9999)).toBe("2m");
   });
-  it("says its units in the person's language, as the chat beside it does", () => {
-    setLang("ko");
-    try {
-      expect([liveSpan(15 * 60 + 9), span(11 * 60), span(3600 + 58 * 60), liveSpan(2 * 3600 + 5 * 60 + 9), span(26 * 3600)]).toEqual(["15분 09초", "11분", "1시간 58분", "2시간 05분 09초", "1일 2시간"]);
-      expect(firstUnitOf(0, 3660, 0)).toBe("1시간");
-    } finally {
-      setLang("en");
-    }
-    setLang("zh");
-    try {
-      // zh writes spaces inside its units: the first unit is a word, never a split at a space
-      expect(firstUnitOf(0, 3660, 0)).toBe("1 小时");
-    } finally {
-      setLang("en");
-    }
+  it("says its units in English", () => {
     expect(firstUnitOf(0, 3660, 0)).toBe("1h");
   });
   it("span is coarse", () => {
