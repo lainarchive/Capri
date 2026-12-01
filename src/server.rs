@@ -97,19 +97,26 @@ async fn token_guard(
         return next.run(request).await;
     };
     let path = request.uri().path();
-    if path != "/api" && !path.starts_with("/api/") {
+    if path != "/api" && !path.starts_with("/api/") && path != "/bridge" {
         return next.run(request).await;
     }
-    let authorized = request
-        .headers()
-        .get(header::COOKIE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|cookies| {
-            cookies
-                .split(';')
-                .filter_map(|cookie| cookie.trim().split_once('='))
-                .any(|(name, value)| name.starts_with("capri_token") && value == access_token)
-        });
+    let authorized = if path == "/bridge" {
+        request.uri().query().is_some_and(|query| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .any(|(key, value)| key == "token" && value == access_token)
+        })
+    } else {
+        request
+            .headers()
+            .get(header::COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|cookies| {
+                cookies
+                    .split(';')
+                    .filter_map(|cookie| cookie.trim().split_once('='))
+                    .any(|(name, value)| name.starts_with("capri_token") && value == access_token)
+            })
+    };
     if authorized {
         next.run(request).await
     } else {
@@ -199,6 +206,35 @@ mod tests {
             api_health(app, Some("capri_token_secret=secret")).await,
             StatusCode::OK
         );
+    }
+
+    #[tokio::test]
+    async fn bridge_requires_the_launch_token() {
+        let (app, _directory) = token_test_app().await;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/bridge?token=wrong")
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/bridge?token=secret")
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

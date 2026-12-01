@@ -41,8 +41,8 @@ type ApprovalKey = (String, String);
 type ApprovalMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sender<bool>>>>;
 
 #[derive(Clone)]
-struct AppState {
-    store: Store,
+pub(crate) struct AppState {
+    pub(crate) store: Store,
     client: reqwest::Client,
     running: Arc<Mutex<HashMap<String, CancellationToken>>>,
     approvals: ApprovalMap,
@@ -91,6 +91,7 @@ pub fn router(store: Store, allowed_hosts: Vec<String>) -> Result<Router> {
         .filter(|host| !host.is_empty())
         .collect();
     Ok(Router::new()
+        .route("/bridge", get(crate::bridge::upgrade))
         .route("/api/health", get(health))
         .route("/api/providers", get(list_providers).post(create_provider))
         .route("/api/providers/test", post(test_provider))
