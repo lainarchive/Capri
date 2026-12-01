@@ -1,4 +1,5 @@
 pub mod api;
+pub mod command_path;
 pub mod mcp;
 pub mod provider;
 pub mod server;

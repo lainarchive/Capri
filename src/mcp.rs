@@ -28,6 +28,7 @@ use url::Url;
 
 use crate::{
     Error, Result,
+    command_path::resolve_executable,
     store::{McpServer, McpTransport},
 };
 
@@ -168,12 +169,20 @@ pub fn unique_tool_alias(server_id: &str, tool_name: &str, used: &HashSet<String
 pub async fn connect(server: &McpServer) -> Result<Connection> {
     let connection = match &server.transport {
         McpTransport::Stdio { command, args, env } => {
-            let executable = match which::which(command) {
-                Ok(path) => path,
-                Err(_) => PathBuf::from(command),
-            };
+            let executable = resolve_executable(command).unwrap_or_else(|| PathBuf::from(command));
             let mut process = Command::new(executable);
             process.args(args).envs(env).kill_on_drop(true);
+            #[cfg(windows)]
+            {
+                let additional_path = env
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+                    .map(|(_, path)| std::ffi::OsStr::new(path));
+                process.env(
+                    "PATH",
+                    crate::command_path::child_search_path(additional_path),
+                );
+            }
             let transport = TokioChildProcess::new(process)
                 .map_err(|error| Error::Upstream(redact_error(server, &error.to_string())))?;
             let service = tokio::time::timeout(CONNECT_TIMEOUT, ().serve(transport))
