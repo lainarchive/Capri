@@ -215,7 +215,8 @@ export function hermesOnly(agents: AgentInfo[] | null | undefined): boolean {
 
 /** How an agent is named on this computer: "Hermes" for the oh-my-hermes row of a person without `omh`. */
 export function agentLabel(id: AgentId, agents: AgentInfo[] | null | undefined): string {
-  return id === "omh" && hermesOnly(agents) ? HERMES_LABEL : agentDef(id).label;
+  if (id === "omh" && hermesOnly(agents)) return HERMES_LABEL;
+  return id === "capri" ? agents?.find((agent) => agent.id === id)?.label ?? "Models" : agentDef(id).label;
 }
 
 /** The last folder segment of a macOS/Linux or Windows path: `/a/b/` -> `b`, `C:\\x\\y` -> `y`, `/` -> `/`. */

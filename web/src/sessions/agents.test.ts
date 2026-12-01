@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   AGENTS,
+  agentLabel,
   draftFolder,
   dropRecent,
   folderChoices,
@@ -28,6 +29,10 @@ import {
 import { MockHost } from "./host";
 
 describe("session agents", () => {
+  it("labels the endpoint-backed chat as Models", () => {
+    expect(agentLabel("capri", [{ id: "capri", label: "Models", mode: "chat", path: "endpoint" }])).toBe("Models");
+  });
+
   it("is the fixed list of direct session agents, matching the Rust allow-list", () => {
     expect(AGENTS.map((a) => a.id)).toEqual(["claude", "codex", "omo", "dsh", "pi", "omp", "grok", "opencode"]);
     expect(AGENTS.map((a) => a.label)).toEqual(["Claude Code", "Codex", "OmO", "DSH", "pi", "oh-my-pi", "Grok", "OpenCode"]);
