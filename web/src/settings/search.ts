@@ -135,6 +135,7 @@ export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | 
     { title: "provider.baseUrl", alias: "provider.baseUrl" },
     { title: "provider.apiKey", alias: "provider.apiKey" },
     { title: "provider.models", alias: "provider.models" },
+    { title: "provider.pricePerMtok", alias: "provider.pricePerMtok" },
     { title: "provider.enabled", alias: "provider.enabled" },
     { title: "provider.configured", alias: "provider.configured" },
   ],

@@ -61,6 +61,7 @@ export function Composer({
   voice,
   modelPicker,
   threadAccess,
+  onCompare,
   showModes = false,
   modeBot,
   modeSession,
@@ -102,6 +103,7 @@ export function Composer({
   voice?: Bot;
   modelPicker?: ReactNode;
   threadAccess?: { bot: string; thread: string };
+  onCompare?: (text: string, routes: [{ provider: string; model: string }, { provider: string; model: string }]) => Promise<unknown>;
   showModes?: boolean;
   modeBot?: string;
   modeSession?: string;
@@ -121,6 +123,30 @@ export function Composer({
   const has = text.trim().length > 0 || good.length > 0;
   const store = useStore();
   const codex = store.ui.look.layout === "codex";
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [compareText, setCompareText] = useState("");
+  const [secondRoute, setSecondRoute] = useState<{ provider: string; model: string } | null>(null);
+  const modelOptions = store.models[bot.name];
+  const currentRoute = {
+    provider: store.chats[bot.name]?.provider || modelOptions?.current.provider || bot.provider,
+    model: store.chats[bot.name]?.model || modelOptions?.current.model || bot.model,
+  };
+  const compareRoutes = modelOptions?.providers.flatMap((provider) =>
+    provider.models.map((model) => ({ provider: provider.slug, model })),
+  ) ?? [];
+  const routeKey = (route: { provider: string; model: string }) => `${route.provider}\u0000${route.model}`;
+  const openCompare = (initialText = text) => {
+    const second = compareRoutes.find((route) => routeKey(route) !== routeKey(currentRoute)) ?? currentRoute;
+    setSecondRoute(modelOptions ? second : null);
+    setCompareText(initialText);
+    setCompareOpen(true);
+    if (!modelOptions) void store.loadModels(bot.name);
+  };
+  useEffect(() => {
+    if (compareOpen && modelOptions && !secondRoute) {
+      setSecondRoute(compareRoutes.find((route) => routeKey(route) !== routeKey(currentRoute)) ?? currentRoute);
+    }
+  }, [compareOpen, modelOptions, secondRoute, currentRoute.provider, currentRoute.model]);
   const chatMode = store.chats[bot.name]?.mode ?? "build";
   const modeButtons = (className: string) => (
     <div className={className} role="group" aria-label={t("cmp.chatMode")}>
@@ -401,6 +427,13 @@ export function Composer({
 
   const send = async () => {
     if (!has || offline || sending) return;
+    if (onCompare && /^\/compare(?:\s|$)/i.test(text.trimStart())) {
+      const task = text.trimStart().replace(/^\/compare\b\s*/i, "");
+      if (good.length) return setErr(t("compare.noFiles"));
+      edit(task);
+      openCompare(task);
+      return;
+    }
     if (threadCmd && onNewThread) {
       if (good.length) return setErr(t("thread.cmdFiles"));
       const typed = text;
@@ -423,6 +456,21 @@ export function Composer({
       setChips((cur) => cur.filter((c) => c.reason)); // red chips stay: they were never sent
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const submitCompare = async () => {
+    if (!onCompare || !secondRoute || !compareText.trim() || good.length) return;
+    setSending(true);
+    setErr(null);
+    try {
+      await onCompare(compareText.trim(), [currentRoute, secondRoute]);
+      edit("");
+      setCompareOpen(false);
+    } catch (reason) {
+      setErr(reason instanceof Error ? reason.message : String(reason));
     } finally {
       setSending(false);
     }
@@ -660,11 +708,41 @@ export function Composer({
           )}
         </div>
       </div>
-      {codex && (modelPicker || skillsOn || showModes || threadAccess) && (
+      {codex && (modelPicker || skillsOn || showModes || threadAccess || onCompare) && (
         <div className="codex-composer-chips" data-testid="codex-composer-chips">
           {modelPicker}
           {(skillsOn || showModes) && modeButtons("codex-mode")}
           {threadAccess && <ThreadAccess bot={threadAccess.bot} thread={threadAccess.thread} />}
+          {onCompare && <button type="button" className="codex-chip" onClick={() => openCompare()}>{t("compare.chip")}</button>}
+        </div>
+      )}
+      {compareOpen && onCompare && (
+        <div className="compare-picker-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && setCompareOpen(false)}>
+          <section className="compare-picker" role="dialog" aria-modal="true" aria-labelledby="compare-picker-title" data-testid="compare-picker">
+            <h2 id="compare-picker-title">{t("compare.title")}</h2>
+            <div className="compare-route-current">{t("compare.first")}: {currentRoute.provider} · {currentRoute.model}</div>
+            <label>
+              <span>{t("compare.prompt")}</span>
+              <textarea aria-label={t("compare.prompt")} value={compareText} onChange={(event) => setCompareText(event.target.value)} />
+            </label>
+            <label>
+              <span>{t("compare.second")}</span>
+              <select
+                aria-label={t("compare.second")}
+                value={secondRoute ? routeKey(secondRoute) : ""}
+                onChange={(event) => setSecondRoute(compareRoutes.find((route) => routeKey(route) === event.target.value) ?? null)}
+              >
+                {compareRoutes.map((route) => (
+                  <option key={routeKey(route)} value={routeKey(route)}>{route.provider} · {route.model}</option>
+                ))}
+              </select>
+            </label>
+            {!compareRoutes.length && <p>{t("compare.loadingModels")}</p>}
+            <div className="compare-picker-actions">
+              <button type="button" onClick={() => setCompareOpen(false)}>{t("compare.cancel")}</button>
+              <button type="button" disabled={sending || !compareText.trim() || !secondRoute || !compareRoutes.length} onClick={() => void submitCompare()}>{t("compare.start")}</button>
+            </div>
+          </section>
         </div>
       )}
       {heldNote && has && (

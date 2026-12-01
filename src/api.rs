@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     convert::Infallible,
     path::{Path, PathBuf},
     process::Stdio,
@@ -295,6 +295,8 @@ struct CreateProvider {
     enabled: Option<bool>,
     api_key: Option<String>,
     models: Option<Vec<String>>,
+    #[serde(default)]
+    prices: BTreeMap<String, crate::store::ModelPrice>,
 }
 
 async fn create_provider(
@@ -310,6 +312,7 @@ async fn create_provider(
         base_url: Some(input.base_url),
         api_key: input.api_key.filter(|key| !key.is_empty()),
         models: input.models.unwrap_or_default(),
+        prices: input.prices,
         cli: None,
     };
     let view = provider::view(&provider);
@@ -419,6 +422,7 @@ struct PatchProvider {
     enabled: Option<bool>,
     api_key: Option<String>,
     models: Option<Vec<String>>,
+    prices: Option<BTreeMap<String, crate::store::ModelPrice>>,
 }
 
 async fn patch_provider(
@@ -447,6 +451,9 @@ async fn patch_provider(
     }
     if let Some(api_key) = input.api_key {
         provider.api_key = (!api_key.is_empty()).then_some(api_key);
+    }
+    if let Some(prices) = input.prices {
+        provider.prices = prices;
     }
     if let Some(models) = input.models {
         provider.models = models;
@@ -486,7 +493,7 @@ async fn refresh_models(
     let candidate = stored.providers[index].clone();
     drop(stored);
 
-    let (models, context_lengths) =
+    let (models, context_lengths, prices) =
         provider::fetch_models_with_context(&state.client, &candidate).await?;
     stored = state.store.state.lock().await;
     let view = {
@@ -498,7 +505,8 @@ async fn refresh_models(
         current.models = models;
         provider::view(current)
     };
-    stored.model_context_lengths.insert(id, context_lengths);
+    stored.model_context_lengths.insert(id.clone(), context_lengths);
+    stored.model_prices.insert(id, prices);
     state.store.save(&stored).await?;
     Ok(Json(view))
 }
@@ -527,6 +535,7 @@ async fn test_provider(
         base_url: Some(input.base_url),
         api_key: input.api_key,
         models: Vec::new(),
+        prices: Default::default(),
         cli: None,
     };
     let models = provider::fetch_models(&state.client, &candidate).await?;
@@ -2042,7 +2051,7 @@ fn truncate_read_file(mut output: String) -> String {
     output
 }
 
-async fn canonical_project_path(project_dir: &str, input: &str) -> Result<(PathBuf, PathBuf)> {
+pub(crate) async fn canonical_project_path(project_dir: &str, input: &str) -> Result<(PathBuf, PathBuf)> {
     let path = Path::new(input);
     if path.is_absolute() {
         return Err(Error::Invalid(
@@ -3183,6 +3192,7 @@ async fn run_agent_attempt(
             let total = usage.get_or_insert(Usage {
                 input: 0,
                 output: 0,
+                cost: None,
             });
             total.input = step_usage.input;
             total.output = total.output.saturating_add(step_usage.output);
@@ -3618,6 +3628,7 @@ async fn run_route(
         match result {
             Ok(outcome) => {
                 let now = now_ms();
+                let usage = priced_usage(&state, &candidate, &entry.model, outcome.usage).await;
                 let assistant = StoredMessage {
                     id: Uuid::new_v4().to_string(),
                     role: "assistant".into(),
@@ -3630,7 +3641,7 @@ async fn run_route(
                     ),
                     notes,
                     tools: outcome.tools,
-                    usage: outcome.usage,
+                    usage,
                     attachments: Vec::new(),
                     images: Vec::new(),
                     changes: Vec::new(),
@@ -3642,6 +3653,7 @@ async fn run_route(
             }
             Err(failure) => {
                 if failure.stopped {
+                    let usage = priced_usage(&state, &candidate, &entry.model, failure.usage).await;
                     save_stopped_message(
                         &state,
                         StoppedRun {
@@ -3652,7 +3664,7 @@ async fn run_route(
                             notes,
                             content: failure.content,
                             tools: failure.tools,
-                            usage: failure.usage,
+                            usage,
                         },
                         &sender,
                     )
@@ -3663,6 +3675,7 @@ async fn run_route(
                 notes.push(format!("{}: {error}", candidate.name));
                 if failure.tools_ran {
                     let now = now_ms();
+                    let usage = priced_usage(&state, &candidate, &entry.model, failure.usage).await;
                     let assistant = StoredMessage {
                         id: Uuid::new_v4().to_string(),
                         role: "assistant".into(),
@@ -3675,7 +3688,7 @@ async fn run_route(
                         ),
                         notes,
                         tools: failure.tools,
-                        usage: failure.usage,
+                        usage,
                         attachments: Vec::new(),
                         images: Vec::new(),
                         changes: Vec::new(),
@@ -3720,6 +3733,23 @@ async fn run_route(
     }
 }
 
+async fn priced_usage(
+    state: &AppState,
+    provider: &Provider,
+    model: &str,
+    usage: Option<Usage>,
+) -> Option<Usage> {
+    let mut usage = usage?;
+    let stored = state.store.state.lock().await;
+    let fetched = stored.model_prices.get(&provider.id);
+    usage.cost = provider::model_price(provider, model, fetched).map(|price| {
+        (usage.input as f64 * price.input_per_mtok
+            + usage.output as f64 * price.output_per_mtok)
+            / 1_000_000.0
+    });
+    Some(usage)
+}
+
 fn emit(sender: &UnboundedSender<String>, event: Value) {
     let _ = sender.send(format!("data: {event}\n\n"));
 }
@@ -3739,8 +3769,41 @@ mod tests {
     use super::*;
     use crate::{
         provider::ProviderKind,
-        store::{Provider, Thread},
+        store::{ModelPrice, Provider, Thread},
     };
+
+    #[tokio::test]
+    async fn fallback_usage_uses_the_provider_that_answered() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        store.state.lock().await.model_prices.insert(
+            "backup".into(),
+            BTreeMap::from([(
+                "model".into(),
+                ModelPrice { input_per_mtok: 10.0, output_per_mtok: 20.0 },
+            )]),
+        );
+        let provider = Provider {
+            id: "backup".into(),
+            kind: ProviderKind::Openai,
+            name: "Backup".into(),
+            enabled: true,
+            base_url: None,
+            api_key: None,
+            models: vec!["model".into()],
+            prices: BTreeMap::new(),
+            cli: None,
+        };
+        let usage = priced_usage(
+            &AppState::test(store),
+            &provider,
+            "model",
+            Some(Usage { input: 1_000, output: 500, cost: None }),
+        )
+        .await
+        .expect("priced usage");
+        assert_eq!(usage.cost, Some(0.02));
+    }
 
     #[test]
     fn invalid_project_directory_rejects_cli_but_not_http_providers() {
@@ -4186,6 +4249,7 @@ mod tests {
                 base_url: Some(format!("http://{address}/v1")),
                 api_key: None,
                 models: vec!["m".into()],
+                prices: Default::default(),
                 cli: None,
             });
             stored.threads.push(thread.clone());
@@ -4316,6 +4380,7 @@ data: [DONE]
                 base_url: Some(format!("http://{address}/v1")),
                 api_key: None,
                 models: vec!["m".into()],
+                prices: Default::default(),
                 cli: None,
             });
             stored.threads.push(thread.clone());
@@ -4456,6 +4521,7 @@ data: [DONE]
                 base_url: Some(format!("http://{address}/v1")),
                 api_key: None,
                 models: vec!["m".into()],
+                prices: Default::default(),
                 cli: None,
             });
             stored.threads.push(thread.clone());
@@ -4546,6 +4612,7 @@ data: [DONE]
             base_url: Some("http://127.0.0.1:9/v1".into()),
             api_key: None,
             models: vec!["m".into()],
+            prices: Default::default(),
             cli: None,
         });
         state.providers.push(Provider {
@@ -4556,6 +4623,7 @@ data: [DONE]
             base_url: Some(format!("http://{address}/v1")),
             api_key: None,
             models: vec!["m".into()],
+            prices: Default::default(),
             cli: None,
         });
         state.threads.push(thread.clone());
@@ -4669,6 +4737,7 @@ data: [DONE]
             base_url: Some(format!("http://{address}/v1")),
             api_key: None,
             models: vec!["m".into()],
+            prices: Default::default(),
             cli: None,
         });
         stored.threads.push(thread);
@@ -5349,6 +5418,7 @@ data: [DONE]
                 base_url: Some(format!("http://{address}/v1")),
                 api_key: None,
                 models: vec!["test-model".into()],
+                prices: Default::default(),
                 cli: None,
             });
             stored.threads.push(parent.clone());
@@ -5477,6 +5547,7 @@ data: [DONE]
             base_url: Some("http://127.0.0.1".into()),
             api_key: None,
             models: vec!["model".into()],
+            prices: Default::default(),
             cli: None,
         };
         let (sender, _receiver) = mpsc::unbounded_channel();
@@ -5617,6 +5688,7 @@ data: [DONE]
             base_url: Some("http://127.0.0.1".into()),
             api_key: None,
             models: vec!["model".into()],
+            prices: Default::default(),
             cli: None,
         };
         let mut notes = Vec::new();
@@ -5772,6 +5844,7 @@ data: [DONE]
             base_url: Some("http://127.0.0.1".into()),
             api_key: None,
             models: vec!["model".into()],
+            prices: Default::default(),
             cli: None,
         };
         let (sender, _receiver) = mpsc::unbounded_channel();
@@ -5920,6 +5993,7 @@ data: [DONE]
                 base_url: Some(format!("http://{address}/v1")),
                 api_key: None,
                 models: vec!["m".into()],
+                prices: Default::default(),
                 cli: None,
             });
             stored.threads.push(thread.clone());
@@ -6008,6 +6082,7 @@ data: [DONE]
             base_url: Some("http://127.0.0.1".into()),
             api_key: None,
             models: vec!["model".into()],
+            prices: Default::default(),
             cli: None,
         };
         let cancellation = CancellationToken::new();

@@ -14,7 +14,7 @@ import { loadTrees } from "./trees";
 import { HandoverCard, handBots, type HandoverFrom } from "../handover/HandoverCard";
 import { SessionMenu, MENU_W_PX, menuHeight } from "../sessions/SessionsSection";
 import { NEEDS_ICON } from "../needs/NeedsTab";
-import { threadKey } from "../threads/types";
+import { threadKey, type GitStatus } from "../threads/types";
 import "./panel.css";
 
 export type PanelTab = "details" | "terminal" | "schedule" | "worktrees" | "diff" | "runs" | "needs";
@@ -524,6 +524,15 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
         .find((turn) => turn?.id === store.ui.reviewTurn)
     : undefined;
   const reviewFiles = review ? changedFiles(review) : [];
+  const gitWorkspace = store.ui.look.layout === "codex";
+  const git = useLoad(`git:${gitWorkspace ? "codex" : "off"}:${bot.name}:${chat?.sessionId ?? ""}`, () =>
+    gitWorkspace
+      ? chat?.sessionId
+        ? store.threadGitStatus(bot.name, chat.sessionId)
+        : Promise.reject(new Error("No open thread"))
+      : Promise.resolve(null),
+  );
+  const [compareUrl, setCompareUrl] = useState<string | null>(null);
   const diff = useLoad(`d:${bot.name}:${target ?? ""}:${chat?.sessionId ?? ""}`, () =>
     act().panelDiff(bot.name, target ?? undefined, chat?.sessionId ?? undefined),
   );
@@ -601,15 +610,42 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
               ))}
             </section>
           )}
-          <div className="pn-sec">
-            {d.scope === "turn" ? t("pn.workspaceChanges") : d.scope === "uncommitted" ? t("pn.uncommitted") : t("pn.lastCommit")}
-            <span>
-              {d.files.length === 1 ? t("pn.file1") : t("pn.files", { n: d.files.length })} · +{d.files.reduce((a, f) => a + f.add, 0)} −
-              {d.files.reduce((a, f) => a + f.del, 0)}
-            </span>
-          </div>
-          {d.files.length === 0 && <div className="pn-empty">{t("pn.nothing")}</div>}
-          {fresh.length > 0 && (
+          {gitWorkspace ? (
+              git.data ? (
+                <GitWorkspace
+                  status={git.data}
+                  compareUrl={compareUrl}
+                  onRevert={async (file) => {
+                    if (!chat?.sessionId || !window.confirm(t("pn.confirmRevert", { file }))) return;
+                    await act().threadGitRevert(bot.name, chat.sessionId, file);
+                    git.reload();
+                  }}
+                  onCommit={async () => {
+                    if (!chat?.sessionId) return;
+                    const message = window.prompt(t("pn.commitMessage"));
+                    if (message?.trim()) await act().threadGitCommit(bot.name, chat.sessionId, message);
+                    git.reload();
+                  }}
+                  onPush={async () => {
+                    if (!chat?.sessionId) return;
+                    const result = await act().threadGitPush(bot.name, chat.sessionId);
+                    setCompareUrl(result.compare_url);
+                  }}
+                />
+              ) : <Loading error={git.error} />
+            ) : (
+              <>
+                <div className="pn-sec">
+                  {d.scope === "turn" ? t("pn.workspaceChanges") : d.scope === "uncommitted" ? t("pn.uncommitted") : t("pn.lastCommit")}
+                  <span>
+                    {d.files.length === 1 ? t("pn.file1") : t("pn.files", { n: d.files.length })} · +{d.files.reduce((a, f) => a + f.add, 0)} −
+                    {d.files.reduce((a, f) => a + f.del, 0)}
+                  </span>
+                </div>
+                {d.files.length === 0 && <div className="pn-empty">{t("pn.nothing")}</div>}
+              </>
+            )}
+          {!gitWorkspace && fresh.length > 0 && (
             <div className="pn-new" data-testid="panel-diff-untracked">
               <div className="df-f">
                 {t("pn.untracked")}
@@ -622,7 +658,7 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
               ))}
             </div>
           )}
-          <div className="pn-diff" data-testid="panel-diff-patch">
+          {!gitWorkspace && <div className="pn-diff" data-testid="panel-diff-patch">
             {lines.map((l, i) => {
               const file = /^diff --git (?:"a\/.*"|a\/.+?) (?:"b\/(.*)"|b\/(.+))$/.exec(l);
               if (file) {
@@ -647,11 +683,47 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
                 </div>
               );
             })}
-          </div>
+          </div>}
           {d.truncated && <div className="pn-empty">{t("pn.truncated")}</div>}
           <div className="pn-foot">{t("pn.foot", { bot: bot.display_name })}</div>
         </>
       )}
     </div>
+  );
+}
+
+export function GitWorkspace({
+  status,
+  compareUrl,
+  onRevert,
+  onCommit,
+  onPush,
+}: {
+  status: GitStatus;
+  compareUrl: string | null;
+  onRevert: (path: string) => void;
+  onCommit: () => void;
+  onPush: () => void;
+}) {
+  return (
+    <section data-testid="git-workspace">
+      <div className="pn-sec">
+        {t("pn.workspaceChanges")}
+        <span>
+          {status.files.length === 1 ? t("pn.file1") : t("pn.files", { n: status.files.length })} · +{status.files.reduce((sum, file) => sum + file.added, 0)} −{status.files.reduce((sum, file) => sum + file.removed, 0)}
+        </span>
+      </div>
+      {status.files.length === 0 ? <div className="pn-empty">{t("pn.nothing")}</div> : status.files.map((file) => (
+        <div key={file.path} className="pn-turn-file" data-testid="git-workspace-file">
+          <div className="df-f">{file.path}<span>+{file.added} −{file.removed}</span></div>
+          <button type="button" className="ui-btn" onClick={() => onRevert(file.path)}>{t("pn.revert")}</button>
+        </div>
+      ))}
+      <div className="pn-pick">
+        <button type="button" className="ui-btn" disabled={!status.files.length} onClick={onCommit}>{t("pn.commit")}</button>
+        <button type="button" className="ui-btn" onClick={onPush}>{t("pn.push")}</button>
+        {compareUrl && <a href={compareUrl} target="_blank" rel="noreferrer">{t("pn.compareGitHub")}</a>}
+      </div>
+    </section>
   );
 }

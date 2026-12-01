@@ -191,6 +191,7 @@ export default function ModelPicker({ bot, chat, session }: SlotProps["modelPick
         }}
         label={t("mp.title")}
         width={320}
+        side="auto"
         className="mp-pop"
       >
         <div data-testid="model-pop" aria-busy={busy} data-empty={empty || undefined}>

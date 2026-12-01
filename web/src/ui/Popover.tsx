@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 /**
  * Anchored popover: render it inside a `position: relative` wrapper next to its trigger.
@@ -18,13 +18,29 @@ export function Popover({
   onClose: (why: "escape" | "outside") => void;
   children: ReactNode;
   align?: "left" | "right";
-  side?: "top" | "bottom";
+  side?: "top" | "bottom" | "auto";
   /** px, or any CSS width (e.g. a `min()` that keeps a menu inside the sidebar) */
   width?: number | string;
   className?: string;
   label?: string;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const [placement, setPlacement] = useState(side === "auto" ? "bottom" : side);
+  useLayoutEffect(() => {
+    if (!open) return;
+    if (side !== "auto") {
+      setPlacement(side);
+      return;
+    }
+    const popover = ref.current;
+    const anchor = popover?.parentElement;
+    if (!popover || !anchor) return;
+    const anchorRect = anchor.getBoundingClientRect();
+    const popoverRect = popover.getBoundingClientRect();
+    const below = window.innerHeight - anchorRect.bottom;
+    const above = anchorRect.top;
+    setPlacement(below >= popoverRect.height || below >= above ? "bottom" : "top");
+  }, [open, side]);
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
@@ -48,7 +64,7 @@ export function Popover({
       ref={ref}
       role="dialog"
       aria-label={label}
-      className={`ui-pop ui-pop-${side} ui-pop-${align}${className ? ` ${className}` : ""}`}
+      className={`ui-pop ui-pop-${placement} ui-pop-${align}${className ? ` ${className}` : ""}`}
       style={{ width }}
     >
       {children}

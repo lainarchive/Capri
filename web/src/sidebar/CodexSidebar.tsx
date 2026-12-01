@@ -71,7 +71,7 @@ export function CodexSidebar() {
   const groups = useMemo(() => {
     const grouped = new Map<string, ThreadRow[]>();
     for (const row of rows) {
-      const cwd = row.cwd?.trim() ?? "";
+      const cwd = row.compare_group && row.worktree?.repo ? row.worktree.repo : row.cwd?.trim() ?? "";
       const key = cwd || "";
       const group = grouped.get(key) ?? [];
       group.push(row);
@@ -94,6 +94,15 @@ export function CodexSidebar() {
   const threadTree = (groupRows: ThreadRow[]) => {
     if (!bot) return null;
     const ids = new Set(groupRows.map((row) => row.thread));
+    const compareGroups = new Map<string, ThreadRow[]>();
+    for (const row of groupRows) {
+      if (!row.compare_group) continue;
+      compareGroups.set(row.compare_group, [...(compareGroups.get(row.compare_group) ?? []), row]);
+    }
+    const displayed = groupRows.filter((row) => {
+      if (!row.compare_group) return true;
+      return compareGroups.get(row.compare_group)?.[0]?.thread === row.thread;
+    });
     const children = new Map<string, ThreadRow[]>();
     for (const row of groupRows) {
       if (!row.parent_thread_id || !ids.has(row.parent_thread_id)) continue;
@@ -102,7 +111,15 @@ export function CodexSidebar() {
       children.set(row.parent_thread_id, nested);
     }
     const renderRow = (row: ThreadRow, level: number) => {
-      const status = rowStatus(s, bot.name, row);
+      const members = row.compare_group ? compareGroups.get(row.compare_group) ?? [row] : [row];
+      const statuses = members.map((member) => rowStatus(s, bot.name, member));
+      const status = statuses.includes("needs_you")
+        ? "needs_you"
+        : statuses.includes("running")
+          ? "running"
+          : statuses.includes("failed")
+            ? "failed"
+            : statuses[0];
       const dot = status === "running" ? "running" : status === "needs_you" ? "needs-you" : status === "failed" ? "error" : null;
       return (
         <li key={row.thread} role="none">
@@ -118,6 +135,7 @@ export function CodexSidebar() {
           >
             {dot && <span className={`codex-status-dot ${dot}`} data-testid="codex-status-dot" data-state={dot} aria-hidden="true" />}
             <span className="codex-thread-title">{row.title || t("thread.untitled")}</span>
+            {row.compare_group && <span className="codex-compare-badge">{t("compare.models", { count: compareGroups.get(row.compare_group)?.length ?? 2 })}</span>}
           </button>
           {(children.get(row.thread) ?? []).length > 0 && (
             <ul className="codex-thread-children" role="group">
@@ -133,7 +151,7 @@ export function CodexSidebar() {
         role="tree"
         aria-label={t("codex.chats")}
       >
-        {groupRows.filter((row) => !row.parent_thread_id || !ids.has(row.parent_thread_id)).map((row) => renderRow(row, 0))}
+        {displayed.filter((row) => !row.parent_thread_id || !ids.has(row.parent_thread_id)).map((row) => renderRow(row, 0))}
       </ul>
     );
   };

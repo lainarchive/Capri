@@ -1,0 +1,61 @@
+.compare-view {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+}
+
+.compare-column {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-right: 1px solid var(--line);
+}
+
+.compare-column:last-child {
+  border-right: 0;
+}
+
+.compare-column-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 42px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.compare-column-head > strong {
+  overflow: hidden;
+  flex: 1;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.compare-column-head > button {
+  flex: none;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 4px 9px;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+}
+
+.compare-running {
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.compare-running.on {
+  color: var(--accent);
+}
+
+.compare-column > .pane {
+  flex: 1;
+  min-height: 0;
+}

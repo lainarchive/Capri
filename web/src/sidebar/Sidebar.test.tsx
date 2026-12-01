@@ -9,7 +9,7 @@ const state = vi.hoisted(() => ({
   bots: [{ name: "capri", display_name: "Capri", status: "online" }],
   selectedBot: "capri",
   threads: {},
-  chats: {},
+  chats: {} as Record<string, { lastTurn?: { outcome?: string } }>,
   unread: {},
   automations: [],
   moveBot: () => {},
@@ -119,5 +119,41 @@ describe("Sidebar bot list", () => {
     ] as ThreadRow[];
 
     expect(filterCodexThreads(rows, "deploy").map((row) => row.thread)).toEqual(["parent", "child"]);
+  });
+
+  it("shows worktree comparison threads as one row under their shared repository", () => {
+    state.ui.look.layout = "codex";
+    state.threads = {
+      capri: [
+        {
+          thread: "compare-a",
+          title: "Compare task",
+          cwd: "/data/worktrees/compare-a",
+          started_at: 10,
+          running: false,
+          needs: false,
+          message_count: 1,
+          compare_group: "compare-group",
+          worktree: { repo: "/home/you/code/relay", branch: "capri/compare-a", path: "/data/worktrees/compare-a", base: "abc" },
+        },
+        {
+          thread: "compare-b",
+          title: "Compare task",
+          cwd: "/data/worktrees/compare-b",
+          started_at: 11,
+          running: false,
+          needs: false,
+          message_count: 1,
+          compare_group: "compare-group",
+          worktree: { repo: "/home/you/code/relay", branch: "capri/compare-b", path: "/data/worktrees/compare-b", base: "abc" },
+        },
+      ],
+    } as never;
+
+    const html = renderToStaticMarkup(<CodexSidebar />);
+
+    expect(html).toContain('title="/home/you/code/relay"');
+    expect(html.match(/data-testid="codex-thread-compare-[ab]"/g)).toHaveLength(1);
+    expect(html).toContain("2 models");
   });
 });

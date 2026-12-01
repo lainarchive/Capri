@@ -34,7 +34,7 @@ class FakeSocket {
 }
 
 /** What each op is sent with in this test: every field the audit names as carrying this computer is filled. */
-const LOCAL = { cwd: "/fixture/this-computer/private", data: "data:image/png;base64,AAAA", data_base64: "QUFBQQ==", path: "/srv/listed", url: "ws://127.0.0.1:1/?token=t", host: "me@here" };
+const LOCAL = { cwd: "/fixture/this-computer/private", project_dir: "/fixture/this-computer/project", data: "data:image/png;base64,AAAA", data_base64: "QUFBQQ==", path: "/srv/listed", url: "ws://127.0.0.1:1/?token=t", host: "me@here" };
 /** An op that may carry this computer is sent with every such field filled; one that never does, with a bot only. */
 const paramsOf = (op: PageOp): Record<string, unknown> => (REMOTE_OPS[op].send === "always" ? { bot: "kami" } : { bot: "kami", ...LOCAL });
 
@@ -77,7 +77,7 @@ describe("the page's one outgoing filter (rule 47)", () => {
     noteServerMode({ mode: "remote", host: "demo@vps" });
     const { b, sock } = await client();
     const partial = ops.filter(([, r]) => r.send === "without");
-    expect(partial.map(([op]) => op).sort()).toEqual(["bots.set_avatar", "runs.cli", "thread.create"]);
+    expect(partial.map(([op]) => op).sort()).toEqual(["bots.set_avatar", "chat.compare", "runs.cli", "thread.create"]);
     for (const [op, rule] of partial) {
       if (rule.send !== "without") continue;
       const { [rule.field]: _dropped, ...rest } = { bot: "kami", ...LOCAL } as Record<string, unknown>;
@@ -102,6 +102,13 @@ describe("the page's one outgoing filter (rule 47)", () => {
     expect(sentOps(sock).map((m) => m.op)).toEqual(ops.map(([op]) => op));
     expect(sentOps(sock).find((m) => m.op === "runs.cli")).toMatchObject({ cwd: LOCAL.cwd });
     expect(sentOps(sock).find((m) => m.op === "chat.attach")).toMatchObject({ data_base64: LOCAL.data_base64 });
+  });
+
+  it("keeps thread Git work on the server and refuses compare requests with a local project folder", () => {
+    for (const op of ["git.status", "git.diff", "git.revert", "git.commit", "git.push"])
+      expect(remoteRefusal(op, { bot: "kami", thread: "thread-1", path: "src/main.rs" }), op).toBeNull();
+    expect(remoteRefusal("chat.compare", { bot: "kami", project_dir: LOCAL.project_dir })).not.toBeNull();
+    expect(remoteRefusal("chat.compare", { bot: "kami", text: "compare", worktree: true })).toBeNull();
   });
 
   it("names every op the page sends anywhere in src (string calls included), and every folder/file op is refused", () => {
@@ -131,5 +138,6 @@ describe("the page's one outgoing filter (rule 47)", () => {
       expect(REMOTE_OPS[op].send, op).toBe("never");
     expect(REMOTE_OPS["bots.set_avatar"]).toMatchObject({ send: "without", field: "data" });
     expect(REMOTE_OPS["runs.cli"]).toMatchObject({ send: "without", field: "cwd" });
+    expect(REMOTE_OPS["chat.compare"]).toMatchObject({ send: "without", field: "project_dir" });
   });
 });

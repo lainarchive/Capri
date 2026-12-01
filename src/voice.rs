@@ -213,6 +213,7 @@ mod tests {
                 base_url: Some(format!("http://{address}/v1")),
                 api_key: Some("test-secret".into()),
                 models: vec!["whisper-1".into()],
+                prices: Default::default(),
                 cli: None,
             });
             state.voice = VoiceSettings {
@@ -275,6 +276,7 @@ mod tests {
                 base_url: Some("https://voice.example/v1".into()),
                 api_key: None,
                 models: vec!["whisper-1".into()],
+                prices: Default::default(),
                 cli: None,
             });
             state.voice = VoiceSettings {

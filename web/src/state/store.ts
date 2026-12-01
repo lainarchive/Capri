@@ -2788,6 +2788,13 @@ export interface Actions {
   runsPrs(bot: string, run: string): Promise<{ prs: Record<string, NodePr> }>;
   /** The PRs a thread's bot named and GitHub's state and checks for each (the bridge's `thread.prs`, rule 40). */
   threadPrs(bot: string, thread: string, fresh: boolean): Promise<ThreadOps["thread.prs"]["result"]>;
+  threadGitStatus(bot: string, thread: string): Promise<ThreadOps["git.status"]["result"]>;
+  threadGitDiff(bot: string, thread: string, path?: string): Promise<ThreadOps["git.diff"]["result"]>;
+  threadGitRevert(bot: string, thread: string, path: string): Promise<ThreadOps["git.revert"]["result"]>;
+  threadGitCommit(bot: string, thread: string, message: string): Promise<ThreadOps["git.commit"]["result"]>;
+  threadGitPush(bot: string, thread: string): Promise<ThreadOps["git.push"]["result"]>;
+  compareThreads(params: ThreadOps["chat.compare"]["params"]): Promise<ThreadOps["chat.compare"]["result"]>;
+  keepCompare(bot: string, thread: string): Promise<ThreadOps["chat.compare.keep"]["result"]>;
   runsCli(params?: { agent?: CliAgent; cwd?: string; since?: number }): Promise<{ runs: AgentRunSummary[] }>;
   /** A SESSIONS chat's title from the agent's own session files (`cli.title`). */
   cliTitle(agent: "claude" | "codex", session: string, cwd?: string): Promise<{ title: string; model?: string; started?: number }>;
@@ -4094,6 +4101,24 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
     runsGet: (bot, run) => bridge.request("runs.get", { bot, run }),
     runsPrs: (bot, run) => bridge.request("runs.prs", { bot, run }),
     threadPrs: (bot, thread, fresh) => threadReq("thread.prs", { bot, thread, ...(fresh ? { fresh } : {}) }),
+    threadGitStatus: (bot, thread) => threadReq("git.status", { bot, thread }),
+    threadGitDiff: (bot, thread, path) => threadReq("git.diff", { bot, thread, ...(path ? { path } : {}) }),
+    threadGitRevert: (bot, thread, path) => threadReq("git.revert", { bot, thread, path }),
+    threadGitCommit: (bot, thread, message) => threadReq("git.commit", { bot, thread, message }),
+    threadGitPush: (bot, thread) => threadReq("git.push", { bot, thread }),
+    async compareThreads(params) {
+      const result = await threadReq("chat.compare", params);
+      await loadThreads(params.bot);
+      const first = result.threads[0]?.thread;
+      if (first) await actions.openThread(params.bot, first);
+      return result;
+    },
+    async keepCompare(bot, thread) {
+      const result = await threadReq("chat.compare.keep", { bot, thread });
+      await loadThreads(bot);
+      await actions.openThread(bot, thread);
+      return result;
+    },
     runsCli: (params = {}) => bridge.request("runs.cli", params),
     cliTitle: (agent, session, cwd) => bridge.request("cli.title", { agent, session, ...(cwd ? { cwd } : {}) }),
     usage: (bot, session) => bridge.request("usage.read", { ...(bot ? { bot } : {}), ...(session ? { session } : {}) }),

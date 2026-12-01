@@ -691,6 +691,25 @@ export interface ModelCurrent {
   reasoning_wire?: string;
 }
 
+export interface ModelPrice {
+  input_per_mtok: number;
+  output_per_mtok: number;
+}
+
+export interface ModelCost {
+  provider: string;
+  model: string;
+  input: number;
+  output: number;
+  cost: number | null;
+}
+
+export interface ThreadCost {
+  total: number | null;
+  unpriced_tokens: number;
+  by_model: ModelCost[];
+}
+
 /** `bots.ready`: Hermes' own readiness probe for a bot (`setup.runtime_check`). `unknown`: the gateway could not say
  *  (an older Hermes, or still checking), which the chat treats as ready. */
 export interface BotReady {
@@ -730,6 +749,8 @@ export interface ChatOpenResult {
   reasoning_wire?: string;
   mode?: ChatMode;
   todos?: PlanItem[];
+  worktree?: { repo: string; branch: string; path: string; base: string } | null;
+  compare_group?: string | null;
 }
 
 /** A Hermes chat the bridge created in a picked folder (SESSIONS > oh-my-hermes). */
@@ -954,7 +975,10 @@ export interface OpMap {
   /** The title a Claude Code or Codex conversation has in the agent's own session files (`""` when none yet). */
   "cli.title": { params: { agent: "claude" | "codex"; session: string; cwd?: string }; result: { title: string; model?: string; started?: number } };
   /** Subscription usage of the CLIs on this machine, from their own session files (read-only). */
-  "usage.read": { params: { bot?: string; session?: string }; result: { providers: UsageProvider[]; context: ContextMeter | null } };
+  "usage.read": {
+    params: { bot?: string; session?: string };
+    result: { providers: UsageProvider[]; context: ContextMeter | null; cost: ThreadCost };
+  };
   /** The coding CLIs on this computer with their logins: the CLI's own home first, then omher's added ones. */
   "accounts.list": { params: Record<string, never>; result: { groups: AccountGroup[] } };
   /** A bot's Hermes credential pool (`hermes -p <bot> auth list`, BOUNDARY rule 73): rows only, nothing token-shaped. */

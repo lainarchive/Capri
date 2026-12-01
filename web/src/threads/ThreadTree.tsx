@@ -93,6 +93,20 @@ export function shownThreads(rows: ThreadRow[], openThread: string | null, all: 
   return all || ordered.length <= THREADS_SHOWN ? ordered : ordered.filter((r, i) => i < THREADS_SHOWN || r.thread === openThread);
 }
 
+export function collapseCompareGroups(rows: ThreadRow[], openThread: string | null): ThreadRow[] {
+  const members = new Map<string, ThreadRow[]>();
+  for (const row of rows) {
+    if (!row.compare_group) continue;
+    members.set(row.compare_group, [...(members.get(row.compare_group) ?? []), row]);
+  }
+  return rows.filter((row) => {
+    if (!row.compare_group) return true;
+    const group = members.get(row.compare_group) ?? [];
+    const representative = group.find((item) => item.thread === openThread) ?? group[0];
+    return representative?.thread === row.thread;
+  });
+}
+
 /** The thread of `bot` open in the chat, if any. */
 const openThreadOf = (state: AppState, bot: string) => (state.ui.view === "chat" && state.selectedBot === bot ? state.ui.thread : null);
 
@@ -100,8 +114,13 @@ const openThreadOf = (state: AppState, bot: string) => (state.ui.view === "chat"
  *  "Show N more" line count them, so every answer in the Dock or taskbar count has a row that shows it. */
 export function hiddenThreadUnread(state: AppState, bot: string, all: boolean): number {
   const rows = state.threads[bot] ?? [];
-  const shown = new Set(shownThreads(rows, openThreadOf(state, bot), all).map((r) => r.thread));
-  return rows.reduce((n, r) => (shown.has(r.thread) ? n : n + (state.unread[threadKey(bot, r.thread)] ?? 0)), 0);
+  const displayed = collapseCompareGroups(rows, openThreadOf(state, bot));
+  const shown = new Set(shownThreads(displayed, openThreadOf(state, bot), all).map((r) => r.thread));
+  return displayed.reduce((n, r) => {
+    if (shown.has(r.thread)) return n;
+    const group = r.compare_group ? rows.filter((row) => row.compare_group === r.compare_group) : [r];
+    return n + group.reduce((total, item) => total + (state.unread[threadKey(bot, item.thread)] ?? 0), 0);
+  }, 0);
 }
 
 /** A speech bubble, the thread's own mark. */
@@ -124,28 +143,32 @@ export function ThreadTree({ bot, id, all, onAll }: { bot: string; id: string; a
   const name = s.bots.find((b) => b.name === bot)?.display_name ?? bot;
   const remote = !!s.bots.find((b) => b.name === bot)?.host;
   const openThread = openThreadOf(s, bot);
+  const displayed = collapseCompareGroups(rows, openThread);
   // the open thread stays in view even when it is past the first five
-  const shown = shownThreads(rows, openThread, all);
+  const shown = shownThreads(displayed, openThread, all);
   // the pull request each thread produced (rule 40): rows in view are read, and their mark follows the answers
   const tree = useRef<HTMLUListElement>(null);
   const prs = useThreadPrs();
   useRowsInView(tree, bot, shown.map((r) => r.thread).join("\n"));
   if (!rows.length) return null;
-  const hidden = rows.length - shown.length;
-  const more = hidden > 0 || (all && rows.length > THREADS_SHOWN);
+  const hidden = displayed.length - shown.length;
+  const more = hidden > 0 || (all && displayed.length > THREADS_SHOWN);
   const hiddenUnread = hiddenThreadUnread(s, bot, all);
   return (
     <ul ref={tree} className="th-tree" role="group" id={id} aria-label={t("thread.list", { name })} data-testid={`threads-${bot}`}>
       {shown.map((r, i) => {
-        const st = rowStatus(s, bot, r);
+        const compareRows = r.compare_group ? rows.filter((row) => row.compare_group === r.compare_group) : [r];
+        const statuses = compareRows.map((row) => rowStatus(s, bot, row));
+        const st = statuses.includes("needs_you") ? "needs_you" : statuses.includes("running") ? "running" : rowStatus(s, bot, r);
         const title = r.title || t("thread.untitled");
+        const compareCount = r.compare_group ? rows.filter((row) => row.compare_group === r.compare_group).length : 0;
         const last = i === shown.length - 1 && !more;
         const pv = rowPreview(s, bot, r, nowMs);
         const ts = pv.ts;
         const pr = shownPrs(s.chats[threadKey(bot, r.thread)]?.items, prs.get(bot, r.thread))[0];
         // answers the person has not read (the Dock or taskbar counts them): a count as the bot row shows one; an open
         // question takes its place, as on the bot row (the amber mark says it)
-        const unread = st === "needs_you" ? 0 : (s.unread[threadKey(bot, r.thread)] ?? 0);
+        const unread = st === "needs_you" ? 0 : compareRows.reduce((count, row) => count + (s.unread[threadKey(bot, row.thread)] ?? 0), 0);
         const label = pr ? `${t("thread.linkOpen", { title })} · ${prMarkText(pr)}` : t("thread.linkOpen", { title });
         return (
           <li
@@ -172,6 +195,7 @@ export function ThreadTree({ bot, id, all, onAll }: { bot: string; id: string; a
                 <StatusGlyph status={st} />
               </span>
               <span className="th-title">{title}</span>
+              {compareCount > 1 && <span className="th-compare-count">{t("compare.models", { count: compareCount })}</span>}
               {/* who works in it: ONE mark, in the time's place while it shows (the first harness out; the tooltip names
                   them all, the thread's chat shows each), so the title keeps its room at the sidebar's default width */}
               <span className="th-harness">

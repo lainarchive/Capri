@@ -9,6 +9,7 @@ import { promptsOf } from "./parts/promptHistory";
 import { LostTurnBlock } from "./parts/LostTurnBlock";
 import { t } from "../i18n";
 import { ThreadChat } from "../threads/ThreadChat";
+import { CompareView } from "../threads/CompareView";
 import { slots } from "../features";
 
 /** The selected bot's one main chat: header, timeline, composer. */
@@ -42,7 +43,15 @@ export function Chat() {
     );
   }
   // a thread of this bot (sidebar tree): the same parts, fed by the thread's chat
-  if (s.ui.thread) return <ThreadChat bot={bot} thread={s.ui.thread} />;
+  if (s.ui.thread) {
+    const rows = s.threads[bot.name] ?? [];
+    const selected = rows.find((row) => row.thread === s.ui.thread);
+    const comparison = selected?.compare_group
+      ? rows.filter((row) => row.compare_group === selected.compare_group)
+      : [];
+    if (comparison.length === 2) return <CompareView bot={bot} rows={comparison} />;
+    return <ThreadChat bot={bot} thread={s.ui.thread} />;
+  }
   const chat = s.chats[bot.name];
   const Picker = slots.modelPicker;
   const asking = selectAsks(s).some((a) => a.bot === bot.name);
@@ -72,6 +81,7 @@ export function Chat() {
           history={promptsOf(chat?.items)}
           onSend={(text) => void s.send(text)}
           onSendFiles={(text, files) => s.sendWithFiles(text, files)}
+          onCompare={(text, routes) => s.compareThreads({ bot: bot.name, text, routes })}
           onStop={() => void s.interrupt()}
           onNewThread={bot.status === "offline" ? undefined : (first) => s.newThreadWith(bot.name, first)}
         />

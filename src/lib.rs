@@ -4,6 +4,7 @@ pub mod automation;
 pub mod bridge;
 pub mod command_path;
 pub mod checkpoint;
+pub mod git;
 pub mod mcp;
 pub mod plugin;
 pub mod provider;
