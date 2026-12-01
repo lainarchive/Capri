@@ -12,7 +12,7 @@ use axum::{
 };
 use tower_http::services::{ServeDir, ServeFile};
 
-use crate::{Result, api, automation, store::Store};
+use crate::{Result, api, automation, bridge::BridgeAccess, store::Store};
 
 pub async fn app(
     data_dir: &Path,
@@ -92,10 +92,15 @@ async fn token_bootstrap(
 
 async fn token_guard(
     State(access_token): State<Option<String>>,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: Next,
 ) -> Response {
     let Some(access_token) = access_token else {
+        if request.uri().path() == "/bridge" {
+            request
+                .extensions_mut()
+                .insert(BridgeAccess { access_token: None });
+        }
         return next.run(request).await;
     };
     let path = request.uri().path();
@@ -119,6 +124,11 @@ async fn token_guard(
         });
     let authorized = cookie_authorized || query_authorized;
     if authorized {
+        if path == "/bridge" {
+            request.extensions_mut().insert(BridgeAccess {
+                access_token: Some(access_token),
+            });
+        }
         next.run(request).await
     } else {
         StatusCode::UNAUTHORIZED.into_response()
@@ -156,10 +166,17 @@ mod tests {
     use super::*;
 
     async fn token_test_app() -> (Router, tempfile::TempDir) {
-        token_test_app_with_token("secret").await
+        token_test_app_with_settings(Some("secret"), Vec::new()).await
     }
 
     async fn token_test_app_with_token(token: &str) -> (Router, tempfile::TempDir) {
+        token_test_app_with_settings(Some(token), Vec::new()).await
+    }
+
+    async fn token_test_app_with_settings(
+        access_token: Option<&str>,
+        allowed_hosts: Vec<String>,
+    ) -> (Router, tempfile::TempDir) {
         let directory = tempfile::tempdir().expect("temporary directory");
         let web_dir = directory.path().join("web");
         std::fs::create_dir(&web_dir).expect("web directory");
@@ -167,8 +184,8 @@ mod tests {
         let app = app(
             &directory.path().join("data"),
             &web_dir,
-            Vec::new(),
-            Some(token.into()),
+            allowed_hosts,
+            access_token.map(str::to_owned),
         )
         .await
         .expect("app");
@@ -269,17 +286,28 @@ mod tests {
         assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
-    async fn websocket_status(address: std::net::SocketAddr, origin: Option<&str>) -> StatusCode {
+    async fn websocket_status(
+        address: std::net::SocketAddr,
+        host: &str,
+        target: &str,
+        origin: Option<&str>,
+        cookie: Option<&str>,
+    ) -> StatusCode {
         let mut stream = TcpStream::connect(address).await.expect("connect");
-        let origin = origin.map(|origin| format!("Origin: {origin}\r\n")).unwrap_or_default();
+        let origin = origin
+            .map(|origin| format!("Origin: {origin}\r\n"))
+            .unwrap_or_default();
+        let cookie = cookie
+            .map(|cookie| format!("Cookie: {cookie}\r\n"))
+            .unwrap_or_default();
         let request = format!(
-            "GET /bridge HTTP/1.1\r\n\
-             Host: localhost\r\n\
+            "GET {target} HTTP/1.1\r\n\
+             Host: {host}\r\n\
              Connection: Upgrade\r\n\
              Upgrade: websocket\r\n\
              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
              Sec-WebSocket-Version: 13\r\n\
-             {origin}\r\n"
+             {origin}{cookie}\r\n"
         );
         stream.write_all(request.as_bytes()).await.expect("request");
         let mut response = Vec::new();
@@ -306,13 +334,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bridge_upgrades_only_for_local_origins() {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let store = Store::open(&directory.path().join("data"))
-            .await
-            .expect("store");
-        let app = api::router_with_state(api::AppState::test(store), Vec::new())
-            .expect("router");
+    async fn bridge_origin_policy_distinguishes_same_origin_tauri_and_loopback_auth() {
+        let (app, _directory) =
+            token_test_app_with_settings(Some("secret"), vec!["capri.example".into()]).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
         let address = listener.local_addr().expect("address");
         let server = tokio::spawn(async move {
@@ -320,18 +344,103 @@ mod tests {
         });
 
         assert_eq!(
-            websocket_status(address, Some("https://evil.example")).await,
+            websocket_status(
+                address,
+                "localhost:5308",
+                "/bridge",
+                Some("http://localhost:3000"),
+                Some("capri_token_secret=secret"),
+            )
+            .await,
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            websocket_status(address, Some("http://127.0.0.1:5207")).await,
+            websocket_status(
+                address,
+                "localhost:5308",
+                "/bridge?token=secret",
+                Some("http://localhost:3000"),
+                None,
+            )
+            .await,
             StatusCode::SWITCHING_PROTOCOLS
         );
         assert_eq!(
-            websocket_status(address, Some("tauri://localhost")).await,
+            websocket_status(
+                address,
+                "localhost:5308",
+                "/bridge?token=secret",
+                Some("http://127.0.0.1:5207"),
+                None,
+            )
+            .await,
             StatusCode::SWITCHING_PROTOCOLS
         );
-        assert_eq!(websocket_status(address, None).await, StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(
+            websocket_status(
+                address,
+                "capri.example",
+                "/bridge",
+                Some("https://capri.example"),
+                Some("capri_token_secret=secret"),
+            )
+            .await,
+            StatusCode::SWITCHING_PROTOCOLS
+        );
+        assert_eq!(
+            websocket_status(
+                address,
+                "localhost:5308",
+                "/bridge?token=secret",
+                Some("https://evil.example"),
+                None,
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+        for origin in ["tauri://localhost", "https://tauri.localhost"] {
+            assert_eq!(
+                websocket_status(
+                    address,
+                    "localhost:5308",
+                    "/bridge?token=secret",
+                    Some(origin),
+                    None,
+                )
+                .await,
+                StatusCode::SWITCHING_PROTOCOLS
+            );
+        }
+        assert_eq!(
+            websocket_status(
+                address,
+                "localhost:5308",
+                "/bridge?token=secret",
+                None,
+                None,
+            )
+            .await,
+            StatusCode::SWITCHING_PROTOCOLS
+        );
+        server.abort();
+
+        let (app, _directory) = token_test_app_with_settings(None, Vec::new()).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("server");
+        });
+        assert_eq!(
+            websocket_status(
+                address,
+                "localhost:5308",
+                "/bridge",
+                Some("http://localhost:3000"),
+                None,
+            )
+            .await,
+            StatusCode::SWITCHING_PROTOCOLS
+        );
         server.abort();
     }
 

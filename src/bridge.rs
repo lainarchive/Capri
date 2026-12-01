@@ -6,10 +6,10 @@ use std::{
 
 use axum::{
     extract::{
-        State,
+        Extension, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, StatusCode, header::ORIGIN},
+    http::{HeaderMap, StatusCode, Uri, header::{HOST, ORIGIN}},
     response::{IntoResponse, Response},
 };
 use futures_util::{SinkExt, StreamExt};
@@ -57,38 +57,106 @@ struct PendingTurn {
     receiver: tokio::sync::mpsc::UnboundedReceiver<String>,
 }
 
+#[derive(Clone)]
+pub(crate) struct BridgeAccess {
+    pub(crate) access_token: Option<String>,
+}
+
 pub(crate) async fn upgrade(
     State(state): State<AppState>,
     headers: HeaderMap,
+    uri: Uri,
+    access: Option<Extension<BridgeAccess>>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    if headers.get_all(ORIGIN).iter().any(|origin| {
-        origin
-            .to_str()
-            .ok()
-            .is_none_or(|origin| !origin_is_local(origin))
-    }) {
+    let mut origins = headers.get_all(ORIGIN).iter();
+    let origin = origins.next();
+    let allowed = match origin {
+        None => true,
+        Some(value) => {
+            origins.next().is_none()
+                && value.to_str().ok().is_some_and(|origin| {
+                    bridge_origin_allowed(
+                        origin,
+                        headers.get(HOST).and_then(|host| host.to_str().ok()),
+                        uri.query(),
+                        access
+                            .as_ref()
+                            .and_then(|Extension(access)| access.access_token.as_deref()),
+                    )
+                })
+        }
+    };
+    if !allowed {
         return StatusCode::FORBIDDEN.into_response();
     }
     upgrade.on_upgrade(move |socket| run(state, socket))
 }
 
-fn origin_is_local(origin: &str) -> bool {
+fn bridge_origin_allowed(
+    origin: &str,
+    request_host: Option<&str>,
+    query: Option<&str>,
+    access_token: Option<&str>,
+) -> bool {
     let Ok(origin) = url::Url::parse(origin) else {
         return false;
     };
-    match origin.host() {
-        Some(url::Host::Ipv4(host)) => host == std::net::Ipv4Addr::LOCALHOST,
-        Some(url::Host::Ipv6(host)) => host == std::net::Ipv6Addr::LOCALHOST,
-        Some(url::Host::Domain(host)) if host.eq_ignore_ascii_case("localhost") => true,
-        Some(url::Host::Domain(host))
-            if matches!(origin.scheme(), "http" | "https")
-                && host.eq_ignore_ascii_case("tauri.localhost") =>
-        {
-            true
+    let host = origin.host();
+    let tauri_local = match host {
+        Some(url::Host::Domain(host)) if host.eq_ignore_ascii_case("localhost") => {
+            origin.scheme() == "tauri"
+        }
+        Some(url::Host::Domain(host)) if host.eq_ignore_ascii_case("tauri.localhost") => {
+            matches!(origin.scheme(), "http" | "https")
         }
         _ => false,
+    };
+    if tauri_local
+        || request_host.is_some_and(|host| origin_matches_request_host(&origin, host))
+    {
+        return true;
     }
+    let loopback = match host {
+        Some(url::Host::Ipv4(host)) => host.is_loopback(),
+        Some(url::Host::Ipv6(host)) => host.is_loopback(),
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    loopback
+        && access_token.is_none_or(|token| {
+            query.is_some_and(|query| {
+                url::form_urlencoded::parse(query.as_bytes())
+                    .any(|(key, value)| key == "token" && value == token)
+            })
+        })
+}
+
+fn origin_matches_request_host(origin: &url::Url, request_host: &str) -> bool {
+    if !matches!(origin.scheme(), "http" | "https") {
+        return false;
+    }
+    let Ok(request_host) = request_host.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    let Some(origin_host) = origin.host_str() else {
+        return false;
+    };
+    let request_host_name = request_host.host();
+    let default_port = match origin.scheme() {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => None,
+    };
+    normalize_authority_host(origin_host).eq_ignore_ascii_case(normalize_authority_host(request_host_name))
+        && origin.port().or(default_port)
+            == request_host.port_u16().or(default_port)
+}
+
+fn normalize_authority_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 async fn run(state: AppState, socket: WebSocket) {
