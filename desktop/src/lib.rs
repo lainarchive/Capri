@@ -69,6 +69,7 @@ struct Shell {
     sessions: Arc<Sessions>,
     chats: Arc<ChatSessions>,
     capri_api: CapriApi,
+    bridge_endpoint: String,
     capri_chats: Arc<CapriChats>,
 }
 
@@ -106,6 +107,11 @@ async fn capri_api(
         _ => return Err("Capri API method must be GET, POST, PATCH, or DELETE.".into()),
     };
     shell.capri_api.request(method, &path, body).await
+}
+
+#[tauri::command]
+async fn capri_bridge_endpoint(shell: State<'_, Shell>) -> Result<String, String> {
+    Ok(shell.bridge_endpoint.clone())
 }
 
 /// The system opener for an address. On Linux it goes through `appimage::open`, which hands a link to
@@ -1534,6 +1540,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             open_external,
             capri_api,
+            capri_bridge_endpoint,
             account_env,
             account_clis,
             account_status,
@@ -1671,6 +1678,7 @@ pub fn run() {
                 sessions: Sessions::new(),
                 chats: ChatSessions::new(),
                 capri_api: CapriApi::new(format!("http://127.0.0.1:{port}"), &token),
+                bridge_endpoint: format!("ws://127.0.0.1:{port}/bridge?token={token}"),
                 capri_chats: Arc::new(CapriChats::default()),
             });
             // Windows: the end-session query and its cancel, which Tauri does not report (session_end.rs)

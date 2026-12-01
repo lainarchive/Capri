@@ -25,7 +25,7 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:5207; img-src 'self' asset: http://asset.localhost data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' asset: data:; base-uri 'self'; object-src 'none';"
     }
   },
   "bundle": {
