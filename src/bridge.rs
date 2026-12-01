@@ -214,6 +214,31 @@ async fn prepare_send(
         true,
     )
     .await?;
+    if request.get("session").and_then(Value::as_str).is_none() {
+        let mut stored = state.store.state.lock().await;
+        let route = stored.providers.iter().find(|provider| provider.enabled).map(|provider| {
+            RouteEntry {
+                provider_id: provider.id.clone(),
+                model: provider.models.first().cloned().unwrap_or_default(),
+            }
+        });
+        if let Some(thread) = stored
+            .threads
+            .iter_mut()
+            .find(|thread| thread.id == thread_id && thread.title == "Bot Chat")
+        {
+            if thread.route.is_empty() {
+                if let Some(route) = route {
+                    thread.route.push(route);
+                    state
+                        .store
+                        .save(&stored)
+                        .await
+                        .map_err(|error| ("internal", error.to_string()))?;
+                }
+            }
+        }
+    }
     let input_id = Uuid::new_v4().to_string();
     let attachment_ids = request
         .get("attachment_ids")
@@ -1971,6 +1996,17 @@ async fn chat_open(state: &AppState, request: &Value) -> Result<Value, (&'static
             stored.threads.len() - 1
         }
     };
+    let route = stored.providers.iter().find(|provider| provider.enabled).map(|provider| {
+        RouteEntry {
+            provider_id: provider.id.clone(),
+            model: provider.models.first().cloned().unwrap_or_default(),
+        }
+    });
+    if stored.threads[index].route.is_empty() {
+        if let Some(route) = route {
+            stored.threads[index].route.push(route);
+        }
+    }
     let thread = &stored.threads[index];
     let messages: Vec<_> = thread
         .messages
@@ -2625,6 +2661,36 @@ mod tests {
             stored.threads.push(thread);
         }
         (AppState::test(store), server)
+    }
+
+    #[tokio::test]
+    async fn empty_main_chat_route_is_repaired_on_open_and_send() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let (state, server) =
+            mock_chat_state(data.path(), project.path(), Vec::new()).await;
+        state.store.state.lock().await.threads[0].route.clear();
+
+        let opened = chat_open(&state, &json!({"bot":"bot"}))
+            .await
+            .expect("chat opens");
+        assert_eq!(opened["provider"], "mock");
+        assert_eq!(opened["model"], "m");
+        assert_eq!(state.store.state.lock().await.threads[0].route.len(), 1);
+
+        state.store.state.lock().await.threads[0].route.clear();
+        let (outgoing, _) = mpsc::unbounded_channel();
+        let (_, pending) = prepare_send(
+            &state,
+            &BridgeRuntime::default(),
+            &outgoing,
+            &json!({"bot":"bot","text":"hello"}),
+        )
+        .await
+        .expect("message prepares");
+        assert!(pending.is_some());
+        assert_eq!(state.store.state.lock().await.threads[0].route.len(), 1);
+        server.abort();
     }
 
     #[tokio::test]
