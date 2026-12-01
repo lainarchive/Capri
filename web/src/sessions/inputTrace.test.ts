@@ -242,12 +242,12 @@ describe("every writer to a terminal's program goes through writePty", () => {
   it("each writer names who wrote: the TERMINALS rows' six and the bottom panel's three", () => {
     const count = (f: string) => (readFileSync(join(SRC, f), "utf-8").match(/\bwritePty\(/g) ?? []).length;
     // the person's own keys, and `omherTypes`, which everything omher itself types goes through (rule 68's refusal)
-    expect(count("sessions/sessions.ts")).toBe(2);
+    expect(count("sessions/sessions.ts")).toBe(1);
     expect(count("terminal/terms.ts")).toBe(3);
     const sessions = readFileSync(join(SRC, "sessions/sessions.ts"), "utf-8");
     expect(sessions).toContain('traceOf(id, () => (passiveReport(d) ? "report" : keyOrPaste()))');
     expect(sessions).toContain("return writePty(io, pty, data, traceOf(id, by));");
-    for (const by of ['omherTypes(id, t.io, t.hostId, text, "drop")', 'omherTypes(id, t.io, pty, d, part === "enter" ? "prompt" : "held")', ': text, "prompt")', 'omherTypes(id, t.io, pty, d, "answer")', 'omherTypes(id, t.io, pty, `${line}\\r`, "restore")'])
+    for (const by of ['omherTypes(id, t.io, t.hostId, text, "drop")', 'omherTypes(id, t.io, pty, d, "answer")', 'omherTypes(id, t.io, pty, `${line}\\r`, "restore")'])
       expect(sessions).toContain(by);
     // the facts are read only when the trace is on: traceOf hands writePty a function
     expect(sessions).toContain("const traceOf = (id: string, by: Writer | (() => Writer)) => (): TraceMeta => {");
@@ -267,16 +267,13 @@ const EXPECTED_WRITES: Record<string, number> = {
   "terminal/host.ts": 3,
   // writePty itself: its parameter type, the call, and a comment
   "sessions/inputTrace.ts": 3,
-  // local terminal's input safety checks
-  "sessions/termDeliver.ts": 0,
   // xterm's own screen: the read-only viewer, and a comment
-  "sessions/sessions.ts": 2,
+  "sessions/sessions.ts": 1,
   "sessions/term/engine.ts": 6,
   "settings/terminal/TermPreview.tsx": 1,
   // a comment naming panelTrace's write
   "terminal/terms.ts": 1,
   // localStorage helpers named `write`
   "lib/power.ts": 4,
-  "onboarding/omhPrompt.ts": 3,
   "sidebar/updateFlow.ts": 6,
 };

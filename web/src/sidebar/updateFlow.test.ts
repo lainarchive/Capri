@@ -411,7 +411,7 @@ describe("the controller", () => {
     const { ctl } = make({ failed: { version: "1.2.5", code: "permission", message: "Permission denied (os error 13)" } });
     ctl.start();
     await settle();
-    expect(ctl.get().main).toMatchObject({ k: "failed", stage: "download", error: "omher could not install 1.2.5: Permission denied (os error 13)" });
+    expect(ctl.get().main).toMatchObject({ k: "failed", stage: "download", error: "Relay could not install 1.2.5: Permission denied (os error 13)" });
     expect(calls).toEqual(["check"]);
     ctl.download();
     await settle();

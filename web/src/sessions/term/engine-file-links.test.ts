@@ -132,6 +132,6 @@ describe("file links: the click", () => {
   it("the hint says what a click does and names the line", () => {
     expect(fileLinkHint("open", {}, true)).toBe("⌘+click to open");
     expect(fileLinkHint("folder", { line: 3 }, false)).toBe("Ctrl+click to show in the file manager · line 3");
-    expect(fileLinkHint("reveal", { line: 3, col: 9 }, true)).toBe("⌘+click to show in the file manager (omher opens only text, code, pictures and PDFs) · line 3, column 9");
+    expect(fileLinkHint("reveal", { line: 3, col: 9 }, true)).toBe("⌘+click to show in the file manager (Relay opens only text, code, pictures and PDFs) · line 3, column 9");
   });
 });

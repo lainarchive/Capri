@@ -64,7 +64,7 @@ describe("the page's one outgoing filter (rule 47)", () => {
         expect(got, op).toBe("sent");
         expect(sock.sent.length, op).toBe(before + 1);
       } else {
-        expect(got, op).toMatchObject({ code: "remote_only", message: expect.stringContaining("omher uses a server") });
+        expect(got, op).toMatchObject({ code: "remote_only", message: expect.stringContaining("Relay uses a server") });
         expect(sock.sent.length, `${op} reached the socket`).toBe(before);
       }
     }

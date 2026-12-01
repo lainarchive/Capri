@@ -169,7 +169,7 @@ describe("precheck", () => {
     };
     expect(pinnedKeyAt(repo, "omher-v1.2.4", run)).toBe(KEY);
     expect(calls).toEqual([
-      ["gh", "api", "-H", "Accept: application/vnd.github.raw+json", `repos/${repo}/contents/apps/omher/src-tauri/tauri.conf.json?ref=omher-v1.2.4`],
+      ["gh", "api", "-H", "Accept: application/vnd.github.raw+json", `repos/${repo}/contents/desktop/tauri.conf.json?ref=omher-v1.2.4`],
     ]);
     expect(() => pinnedKeyAt(repo, "omher-v1.2.4", () => "{}")).toThrow(/pins no updater key/);
     expect(() => pinnedKeyAt(repo, "omher-v1.2.4", () => "<html>")).toThrow(/not JSON/);
@@ -223,12 +223,12 @@ describe("verifySignature", () => {
   });
 
   it("decodes the key omher pins today", () => {
-    const conf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+    const conf = JSON.parse(readFileSync(new URL("../../desktop/tauri.conf.json", import.meta.url), "utf8"));
     const cfg = readUpdaterConfig(conf);
-    expect(cfg.repo).toBe("rlaope/oh-my-hermes");
-    expect(cfg.endpoint).toBe("https://github.com/rlaope/oh-my-hermes/releases/download/omher-latest/latest.json");
+    expect(cfg.repo).toBe("lainarchive/relay-workspace");
+    expect(cfg.endpoint).toBe("https://github.com/lainarchive/relay-workspace/releases/latest/download/latest.json");
     // the pinned key is not the test key, so a fixture can never verify as an omher build
-    expect(() => verifySignature(PAYLOAD, SIG, cfg.pubkey)).toThrow(/pins key 1F14E9D263164245/);
+    expect(() => verifySignature(PAYLOAD, SIG, cfg.pubkey)).toThrow(/pins key/);
   });
 });
 

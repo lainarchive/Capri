@@ -25,7 +25,7 @@ describe("the terminal link chip's state", () => {
     expect(termLinkState({ status: "failed" }, {}, undefined, now)).toBe("ended");
     expect(termLinkState({ status: "exited", exitCode: null, paused: true }, {}, undefined, now)).toBe("ended");
   });
-  it("shows a ring nobody saw as news, on the chip and in the bots' status file alike", () => {
+  it("shows a ring nobody saw as news on the chip", () => {
     // a log printing steadily (workSignal.ts)
     const working = { beats: [{ at: now - 1_500, line: true }, { at: now - 1_000, line: true }, { at: now - 500, line: true }] };
     expect(termChipState({ status: "running" }, {}, "bell", now)).toBe("news");
@@ -49,7 +49,7 @@ describe("the terminal link chip's state", () => {
 });
 
 describe("terminal links in messages", () => {
-  it("a bare link in bot markdown is an omher chip; one not on this computer says so", () => {
+  it("a bare link in agent-chat markdown is a Relay chip; one not on this computer says so", () => {
     const out = html("Look at omher://terminal/abcdefgh23 please.");
     expect(out).toContain('data-testid="term-link-chip"');
     expect(out).toContain('data-state="gone"');

@@ -31,7 +31,6 @@ describe("the Agents page model", () => {
       ["codex", "main", false],
       ["omo", "main", false],
       ["dsh", "builtin", false],
-      ["omh", "builtin", false],
       ["pi", "builtin", false],
       ["omp", "builtin", false],
       ["grok", "builtin", false],

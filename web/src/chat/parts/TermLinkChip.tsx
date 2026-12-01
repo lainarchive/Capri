@@ -1,4 +1,4 @@
-// An omher terminal link (`omher://terminal/<id>`) wherever omher draws links: an omher chip. The omher face, then the
+// A Relay terminal link (`omher://terminal/<id>`) wherever Relay draws links: a Relay chip. The Relay mark, then the
 // session's CLI mark, its title and a live state dot (working: output flowing; news: it rang or reported done unseen,
 // so it may have finished or be waiting; waiting: idle at its prompt; done: ended with 0; ended: ended otherwise, failed, or paused after a restart). A click opens the session. A link
 // whose session is not in this computer's TERMINALS reads "Terminal not on this computer" and opens nothing.
@@ -13,14 +13,11 @@ import { TermRowMark } from "../../sessions/TermRowMark";
 import { pickTitle } from "../../sessions/titles";
 import { parseTermLink } from "../../sessions/termLink";
 
-/** A session's state as its status file tells bots (termShare.ts, term_share.rs `STATES`) and as the chip's dot
- *  shows it: `news` is a ring or a reported done nobody has seen (it may have finished or be waiting). */
-export type ShareState = "working" | "news" | "waiting" | "done" | "ended";
-/** The chip's dot: the same states as the status file. */
-export type TermLinkState = ShareState;
+/** The chip's dot: `news` is a ring or a reported done nobody has seen (it may have finished or be waiting). */
+export type TermLinkState = "working" | "news" | "waiting" | "done" | "ended";
 
-/** What a session's status file says of it at `now` (whether it works, from its terminal's activity: `flowing`). Pure. */
-export function termLinkState(rec: Pick<SessionRec, "status" | "exitCode" | "paused">, act: Pick<TermAct, "progress" | "beats" | "keyAt">, unseen: Unseen | undefined, now: number): ShareState {
+/** The session's state at `now`, from its terminal activity (`flowing`). */
+export function termLinkState(rec: Pick<SessionRec, "status" | "exitCode" | "paused">, act: Pick<TermAct, "progress" | "beats" | "keyAt">, unseen: Unseen | undefined, now: number): TermLinkState {
   if (rec.paused) return "ended";
   if (rec.status === "exited") return rec.exitCode === 0 ? "done" : "ended";
   if (rec.status === "failed" || rec.status === "draft") return "ended";

@@ -15,7 +15,7 @@ const SHELL = "Gemini CLI is not signed in. Run `gemini` in a terminal and sign 
 const SAID = "Gemini CLI is not signed in. Run gemini in a terminal and sign in.";
 
 test("the shell's sentence is the one this file reads", () => {
-  const rs = readFileSync(new URL("../../src-tauri/src/acp_chat.rs", import.meta.url), "utf8");
+  const rs = readFileSync(new URL("../../../desktop/src/acp_chat.rs", import.meta.url), "utf8");
   expect(rs).toContain('format!("{} is not signed in. Run `{}` in a terminal and sign in.", self.agent.label, self.agent.login)');
 });
 

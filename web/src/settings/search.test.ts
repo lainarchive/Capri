@@ -154,7 +154,6 @@ const PAGE_SOURCE: Record<keyof typeof SETTING_ROWS, string[]> = {
   general: [between(slot, "function GeneralPage("), read("settings/Appearance.tsx"), read("peers/RemoteMachines.tsx")],
   terminal: [read("settings/terminal/TerminalPage.tsx")],
   agents: [read("settings/agents/AgentsPage.tsx")],
-  providers: [read("settings/providers/ProvidersPage.tsx")],
   computer: [read("settings/computer/ComputerPage.tsx")],
 };
 
@@ -162,7 +161,6 @@ const PAGE_SOURCE: Record<keyof typeof SETTING_ROWS, string[]> = {
 const NOT_OFFERED: Partial<Record<keyof typeof SETTING_ROWS, Record<string, string>>> = {
   accounts: { "nav.accounts": "the page's own title: the page is the entry" },
   agents: { "ag.addTitle": "the add form's heading, shown only while the form is open" },
-  providers: { "set.providers": "the page's own title: the page is the entry" },
   computer: {
     "set.computer": "the page's own title: the page is the entry",
     "cu.cannotTell": "a status line: what Hermes reported",

@@ -64,8 +64,8 @@ describe("Claude Code's % from omher's own record of what it reported", () => {
   });
   it("before any record, Claude says the reading comes after its next turn in omher; other CLIs keep theirs", () => {
     const empty: UsageProvider = { id: "claude", state: "connected", source_mtime: null, windows: [] };
-    expect(stateText(empty)).toBe("Shows after your next Claude turn in omher");
-    expect(meterLabel(empty)).toBe("Claude Code usage: Shows after your next Claude turn in omher");
+    expect(stateText(empty)).toBe("Shows after your next Claude turn in Relay");
+    expect(meterLabel(empty)).toBe("Claude Code usage: Shows after your next Claude turn in Relay");
     expect(stateText({ ...empty, id: "codex" })).toBe("No usage yet");
   });
 });
@@ -85,7 +85,7 @@ describe("one line per Claude login", () => {
     // a login omher runs: no record yet, until its next turn in omher
     expect(accountRow({ email: "w@example.com", label: "", source: "omher", in_cpa: false, state: "no_record" }, now)).toEqual([
       "w@example.com",
-      "Shows after your next Claude turn in omher",
+      "Shows after your next Claude turn in Relay",
     ]);
     // a login whose own record gave a %: the fullest window's %, and when it resets
     expect(accountRow({ email: "o@example.com", label: "", source: "cli", in_cpa: false, state: "near", used_percent: 81.4, resets_at: at17 }, now)).toEqual([

@@ -99,10 +99,10 @@ export function Sidebar() {
       <div className="side-top">
         <div className="brand">
           <img src={logo} alt="" />
-          <b>Relay</b>
+          <b>{t("app.brand")}</b>
         </div>
         <div className="side-add">
-          <IconButton label="New session" onClick={() => openNewSessionMenu()}>
+          <IconButton label={t("sessions.new")} onClick={() => openNewSessionMenu()}>
             <PlusIcon />
           </IconButton>
         </div>
@@ -112,7 +112,7 @@ export function Sidebar() {
         <input
           type="search"
           placeholder={t("nav.search")}
-          aria-label="Search sessions"
+          aria-label={t("nav.search")}
           data-testid="bot-search"
           value={q}
           onChange={(e) => setQ(e.target.value)}

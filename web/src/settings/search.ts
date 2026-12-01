@@ -41,7 +41,7 @@ export type RowDef = { title: Key; alias: Key; when?: When };
 const KEYBOARD = "keyboard";
 
 /** The labelled rows and headings of each page, in the order the page shows them. */
-export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | "agents" | "providers" | "computer", readonly (RowDef | typeof KEYBOARD)[]> = {
+export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | "agents" | "computer", readonly (RowDef | typeof KEYBOARD)[]> = {
   accounts: [{ title: "acc.gh.title", alias: "acc.gh.titleAlias" }],
   bot: [
     { title: "bp.persona", alias: "bp.personaAlias" },
@@ -119,8 +119,6 @@ export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | 
     { title: "term.overlapWarn", alias: "term.overlapWarnAlias" },
     { title: "term.claudeHooks", alias: "term.claudeHooksAlias" },
     { title: "term.fileLinks", alias: "term.fileLinksAlias" },
-    { title: "term.remoteTerms", alias: "term.remoteTermsAlias" },
-    { title: "term.moveConv", alias: "term.moveConvAlias" },
     { title: "term.clipboard", alias: "term.clipboardAlias" },
     { title: "term.copyOnSelect", alias: "term.copyOnSelectAlias" },
     { title: "term.rightClickPaste", alias: "term.rightClickPasteAlias" },
@@ -137,7 +135,6 @@ export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | 
     { title: "ag.offered", alias: "ag.offeredAlias" },
     { title: "ag.yours", alias: "ag.yoursAlias" },
   ],
-  providers: [],
   computer: [
     { title: "cu.thisComputer", alias: "cu.thisComputerAlias", when: "local" },
     { title: "cu.bots", alias: "cu.botsAlias", when: "local" },
@@ -149,7 +146,6 @@ const APP_PAGES = [
   { id: "general", title: "set.general", alias: "set.generalAlias" },
   { id: "terminal", title: "set.terminal", alias: "set.terminalAlias" },
   { id: "agents", title: "set.agents", alias: "set.agentsAlias" },
-  { id: "providers", title: "set.providers", alias: "set.providersAlias" },
   { id: "computer", title: "set.computer", alias: "set.computerAlias" },
 ] as const satisfies readonly { id: keyof typeof SETTING_ROWS; title: Key; alias: Key }[];
 

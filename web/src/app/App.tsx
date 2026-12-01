@@ -23,6 +23,7 @@ import { startPower } from "../lib/power";
 import { setTerminalCwd, useTermPanel } from "../terminal/state";
 import { RestorePicker } from "./RestorePicker";
 import { openNewSessionMenu } from "../sessions/SessionsSection";
+import { t } from "../i18n";
 
 // The terminal view (and xterm with it) loads when a session is first opened.
 const SessionView = lazy(() => import("../sessions/SessionView").then((m) => ({ default: m.SessionView })));
@@ -90,9 +91,9 @@ export function App() {
           </Suspense>
         ) : s.selectedBot ? <Chat /> : (
           <div className="chat-empty" data-testid="agent-start">
-            <h1>Start a Relay session</h1>
-            <p>Choose an agent chat or terminal from Sessions.</p>
-            <button type="button" onClick={() => openNewSessionMenu()}>New session</button>
+            <h1>{t("app.empty.title")}</h1>
+            <p>{t("app.empty.body")}</p>
+            <button type="button" onClick={() => openNewSessionMenu()}>{t("sessions.new")}</button>
           </div>
         )}
         {term.mounted && (

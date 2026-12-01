@@ -27,7 +27,7 @@ export const REPORT_URL_MAX = 8000;
 export const REPORT_CLIS = ["claude", "codex", "omo", "dsh", "pi", "omp", "grok", "opencode", "gemini", "qwen", "kimi", "copilot", "cline", "agy"] as const;
 
 const SYSTEMS = ["macOS", "Windows", "Linux"] as const;
-const LANG_CODES: readonly Lang[] = ["en", "ko", "ja", "zh"];
+const LANG_CODES: readonly Lang[] = ["en"];
 
 /** What the page knows when the dialog opens. Only the fields named here are read, and each only through its check. */
 export type ReportSource = {

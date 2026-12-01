@@ -23,7 +23,7 @@ describe("the + menu's tiers", () => {
     // the built-ins in any order (the tier decides, not where a row came); the generic agents in the shell's order
     const all = info([]);
     const shuffled = [...all.filter((a) => a.acp), ...all.filter((a) => !a.acp).reverse()];
-    expect(ids(menuOrder(shuffled, []))).toEqual(["claude", "codex", "omo", "dsh", "omh", "pi", "omp", "grok", "opencode", "gemini", "qwen", "kimi", "copilot", "cline", "agy"]);
+    expect(ids(menuOrder(shuffled, []))).toEqual(["claude", "codex", "omo", "dsh", "pi", "omp", "grok", "opencode", "gemini", "qwen", "kimi", "copilot", "cline", "agy"]);
     // installed first as before, by tier inside: OmO installed with pi and Gemini CLI comes before both
     expect(ids(menuParts(info(["gemini", "pi", "omo"]), []).shown)).toEqual(["omo", "pi", "gemini"]);
     // the last one used never jumps the main tier: it leads only its own tier, and takes the first focus
@@ -120,7 +120,7 @@ describe("a saved Kilo Code session", () => {
     expect(draft).toMatchObject({ status: "draft", agent: "claude", cwd: "/w/old" });
     // the one line it shows (SessionView's Ended), named as before
     expect(agentDef("kilo").label).toBe("Kilo Code");
-    expect(t("ss.gone", { agent: "Kilo Code" })).toBe("Kilo Code is no longer offered in omher");
+    expect(t("ss.gone", { agent: "Kilo Code" })).toBe("Kilo Code is no longer offered in Relay");
     // Restart and Resume start nothing; New session here opens the usual agent in its folder
     await ss.restart("s3");
     await ss.resume("s3");

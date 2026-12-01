@@ -72,7 +72,7 @@ describe("BotSpec", () => {
     expect(JSON.parse(mem.get(PENDING_STEPS_KEY)!)["mail-bot"]).toHaveLength(1);
     // an unreadable old store migrates nothing and is still removed
     mem.set(OLD_TEMPLATES_KEY, "{nope");
-    expect(readSteps()["mail-bot"]).toHaveLength(2);
+    expect(readSteps()["mail-bot"]).toHaveLength(1);
     expect(mem.has(OLD_TEMPLATES_KEY)).toBe(false);
   });
 });

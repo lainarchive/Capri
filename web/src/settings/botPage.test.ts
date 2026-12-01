@@ -37,10 +37,10 @@ describe("bot page helpers", () => {
     expect(fileProblem({ file: "SOUL.md", state: "ok", size: 10 })).toBeNull();
     expect(fileProblem({ file: "SOUL.md", state: "missing", size: null })).toBeNull();
     expect(fileProblem({ file: "memories/MEMORY.md", state: "too_big", size: 3 * 1024 * 1024 })).toBe(
-      "memories/MEMORY.md is 3.0 MB, larger than the 1.0 MB omher reads, so it was not read.",
+      "memories/MEMORY.md is 3.0 MB, larger than the 1.0 MB Relay reads, so it was not read.",
     );
     expect(fileProblem({ file: "SOUL.md", state: "unreadable", size: null })).toBe("SOUL.md could not be read.");
-    expect(fileProblem({ file: "SOUL.md", state: "link", size: null })).toBe("SOUL.md is a link, so omher does not read it.");
+    expect(fileProblem({ file: "SOUL.md", state: "link", size: null })).toBe("SOUL.md is a link, so Relay does not read it.");
     expect(PAGE_FILE_MAX).toBe(1 << 20);
   });
 

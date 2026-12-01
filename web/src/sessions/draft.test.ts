@@ -25,7 +25,7 @@ describe("draft defaults", () => {
     const recent = [rec("codex", "/a", 5), rec("claude", "/b", 2)];
     expect(draftAgent(recent, info(["claude", "codex"]))).toBe("codex");
     // the last one is gone from this computer: the first installed takes over
-    expect(draftAgent(recent, info(["omh", "pi"]))).toBe("omh");
+    expect(draftAgent(recent, info(["pi"]))).toBe("pi");
     expect(draftAgent([], info(["pi", "grok"]))).toBe("pi");
     // nothing installed: still a choice to show (it is disabled with its install line)
     expect(draftAgent(recent, info([]))).toBe("codex");
@@ -38,10 +38,10 @@ describe("draft defaults", () => {
   it("the + menu: installed agents first by tier (the last one used leads its own tier), then the missing ones", () => {
     const ids = (l: AgentInfo[]) => l.map((a) => a.id);
     const all = info(["claude", "codex", "omo", "dsh"]);
-    expect(ids(menuOrder(all, []))).toEqual(["claude", "codex", "omo", "dsh", "omh", "pi", "omp", "grok", "opencode", "gemini", "qwen", "kimi", "copilot", "cline", "agy"]);
-    expect(ids(menuOrder(all, [rec("claude", "/a", 1), rec("omo", "/b", 3)]))).toEqual(["omo", "claude", "codex", "dsh", "omh", "pi", "omp", "grok", "opencode", "gemini", "qwen", "kimi", "copilot", "cline", "agy"]);
+    expect(ids(menuOrder(all, []))).toEqual(["claude", "codex", "omo", "dsh", "pi", "omp", "grok", "opencode", "gemini", "qwen", "kimi", "copilot", "cline", "agy"]);
+    expect(ids(menuOrder(all, [rec("claude", "/a", 1), rec("omo", "/b", 3)]))).toEqual(["omo", "claude", "codex", "dsh", "pi", "omp", "grok", "opencode", "gemini", "qwen", "kimi", "copilot", "cline", "agy"]);
     // the last one used is no longer installed: it stays with the missing ones
-    expect(ids(menuOrder(info(["codex", "grok"]), [rec("pi", "/a", 1)]))).toEqual(["codex", "grok", "claude", "omo", "dsh", "omh", "pi", "omp", "opencode", "gemini", "qwen", "kimi", "copilot", "cline", "agy"]);
+    expect(ids(menuOrder(info(["codex", "grok"]), [rec("pi", "/a", 1)]))).toEqual(["codex", "grok", "claude", "omo", "dsh", "pi", "omp", "opencode", "gemini", "qwen", "kimi", "copilot", "cline", "agy"]);
     // the install lines of the two new harnesses
     expect(INSTALL.omo).toBe("npm i -g omo-ai");
     expect(missingNote("omo")).toBe("omo was not found on this computer · install: npm i -g omo-ai");
@@ -54,14 +54,14 @@ describe("draft defaults", () => {
   it("the + menu folds the agents that are not installed behind one row, and shows every agent when none is", () => {
     const ids = (l: AgentInfo[]) => l.map((a) => a.id);
     // four installed, eleven folded: the menu shows the four by tier (the last one used stays in its tier), the rest behind "More"
-    const p = menuParts(info(["claude", "codex", "omh", "gemini"]), [rec("gemini", "/a", 2)]);
-    expect(ids(p.shown)).toEqual(["claude", "codex", "omh", "gemini"]);
+    const p = menuParts(info(["claude", "codex", "gemini"]), [rec("gemini", "/a", 2)]);
+    expect(ids(p.shown)).toEqual(["claude", "codex", "gemini"]);
     expect(ids(p.more)).toEqual(["omo", "dsh", "pi", "omp", "grok", "opencode", "qwen", "kimi", "copilot", "cline", "agy"]);
     // a new agent that gets installed moves up out of the fold
     expect(ids(menuParts(info(["claude", "gemini"]), []).shown)).toEqual(["claude", "gemini"]);
     // nothing installed: nothing to fold behind, every agent shows with its install line
     const none = menuParts(info([]), []);
-    expect(none.shown).toHaveLength(15);
+    expect(none.shown).toHaveLength(14);
     expect(none.more).toEqual([]);
     // the six generic ACP agents' install lines come from the shell's rows (0.2.8's, word for word, then Antigravity's installer)
     expect(["gemini", "qwen", "kimi", "copilot", "cline", "agy"].map(installLine)).toEqual([
@@ -117,7 +117,7 @@ function bridgeStub(): BridgeLike {
   };
 }
 
-function setup(installed = ["claude", "codex", "omh", "grok"], recent: Recent[] = []) {
+function setup(installed = ["claude", "codex", "grok"], recent: Recent[] = []) {
   const g: Record<string, unknown> = { __omherMockAgents: installed };
   const host = new MockHost(g);
   const store = createStore(bridgeStub());
@@ -148,8 +148,8 @@ describe("a New session chat", () => {
 
   it("opens on the agent picked in the + menu; an open draft takes the new pick; a late look-up does not move it", async () => {
     const { ss, calls } = setup(undefined, [rec("codex", "/w/api", 2)]);
-    const id = ss.draft("omh");
-    expect(ss.getState().list[0]).toMatchObject({ id, status: "draft", agent: "omh", cwd: "/w/api" });
+    const id = ss.draft("claude");
+    expect(ss.getState().list[0]).toMatchObject({ id, status: "draft", agent: "claude", cwd: "/w/api" });
     expect(ss.draft("claude")).toBe(id);
     expect(ss.getState().list).toHaveLength(1);
     expect(ss.getState().list[0].agent).toBe("claude");

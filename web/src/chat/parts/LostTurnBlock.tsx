@@ -5,7 +5,6 @@
 import { useEffect, useState } from "react";
 import { getStore, type Chat } from "../../state/store";
 import { t } from "../../i18n";
-import "../connect/connect.css";
 
 /** `bot`: the profile; `session`: its thread or folder chat (none: the main chat); `name`: what the note calls it. */
 export function LostTurnBlock({ bot, session, name, chat, offline }: { bot: string; session?: string; name: string; chat: Chat | undefined; offline: boolean }) {

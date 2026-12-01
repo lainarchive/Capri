@@ -1,30 +1,20 @@
-// UI strings by key, in English, Korean, Japanese and Chinese. English is the source: every key lives in `en`, and
-// the other three carry the same keys with the same `{slots}` (i18n.test.ts). On a first run (no `omher.lang` and
-// not onboarded yet) the language comes from the system's preferred languages and is saved; after that it comes
-// from `omher.lang`, which Settings › General › Language (and the first-run card) writes through the store's
-// setLanguage, so the app re-renders without a restart. literals.test.ts fails on new hard-coded English.
+// English UI strings. The language preference key is kept for existing installs.
 import { Fragment, createElement, type ReactNode } from "react";
 import { en } from "./en";
-import { ja } from "./ja";
-import { ko } from "./ko";
-import { zh } from "./zh";
 
-export type Lang = "en" | "ko" | "ja" | "zh";
+export type Lang = "en";
 export type Key = keyof typeof en;
-export const LANGS: readonly Lang[] = ["en", "ko", "ja", "zh"];
-export const DICT: Record<Lang, Record<Key, string>> = { en, ko, ja, zh };
+export const LANGS: readonly Lang[] = ["en"];
+export const DICT: Record<Lang, Record<Key, string>> = { en };
 export const LANG_KEY = "omher.lang";
 /** Each language in its own words, for the picker. */
-export const LANG_NAMES: Record<Lang, string> = { en: "English", ko: "한국어", ja: "日本語", zh: "中文" };
+export const LANG_NAMES: Record<Lang, string> = { en: "English" };
 /** The BCP 47 tag for `<html lang>` and dates: zh is Simplified Chinese. */
-export const LANG_TAG: Record<Lang, string> = { en: "en", ko: "ko", ja: "ja", zh: "zh-CN" };
+export const LANG_TAG: Record<Lang, string> = { en: "en" };
 
 /** The first of the system's languages omher speaks (any `zh-*` is zh), else English. */
 export function detectLang(prefs: readonly string[] | undefined): Lang {
-  for (const p of prefs ?? []) {
-    const base = p.toLowerCase().split(/[-_]/)[0];
-    if (LANGS.includes(base as Lang)) return base as Lang;
-  }
+  void prefs;
   return "en";
 }
 
@@ -64,22 +54,22 @@ export const lang = (): Lang => current;
 export const locale = (): string => LANG_TAG[current];
 /** Switch the language for strings read from now on and tell the page (`<html lang>` picks the CJK glyphs). The
  *  store's `setLanguage` calls it and then re-renders. */
-export const setLang = (l: Lang) => {
-  current = l;
-  if (typeof document !== "undefined") document.documentElement.lang = LANG_TAG[l];
+export const setLang = (_l: string) => {
+  current = "en";
+  if (typeof document !== "undefined") document.documentElement.lang = "en";
 };
 setLang(bootLang());
 
-/** `t("plans.of", { bot: "Kami" })`: the string for `key` in the current language, its `{slots}` filled. */
-export function t(key: Key, vars?: Record<string, string | number>, l: Lang = current): string {
-  const s = DICT[l][key] ?? en[key];
+/** The string for `key` in English, with its `{slots}` filled. */
+export function t(key: Key, vars?: Record<string, string | number>, _l: string = current): string {
+  const s = en[key];
   return vars ? s.replace(/\{(\w+)\}/g, (m, k: string) => (k in vars ? String(vars[k]) : m)) : s;
 }
 
 /** `t` for a sentence that holds markup: each `{slot}` takes text or an element (`<code>`, a link), so the
  *  translation keeps its own word order. */
-export function tx(key: Key, vars: Record<string, ReactNode>, l: Lang = current): ReactNode {
-  const parts = (DICT[l][key] ?? en[key]).split(/\{(\w+)\}/g);
+export function tx(key: Key, vars: Record<string, ReactNode>, _l: string = current): ReactNode {
+  const parts = en[key].split(/\{(\w+)\}/g);
   return createElement(
     Fragment,
     null,
@@ -87,7 +77,7 @@ export function tx(key: Key, vars: Record<string, ReactNode>, l: Lang = current)
   );
 }
 
-/** "Slack, Discord and Telegram" in the current language (English without the serial comma, as omher writes it). */
-export function listText(items: string[], l: Lang = current): string {
-  return new Intl.ListFormat(l === "en" ? "en-GB" : LANG_TAG[l], { type: "conjunction" }).format(items);
+/** "Slack, Discord and Telegram" in English. */
+export function listText(items: string[], _l: string = current): string {
+  return new Intl.ListFormat("en-GB", { type: "conjunction" }).format(items);
 }

@@ -717,7 +717,7 @@ function GeneralPage() {
           </Row>
         ))}
       </div>
-      <div className="st-gh">Relay</div>
+      <div className="st-gh">{t("app.brand")}</div>
       <div className="st-grp">
         <UpdatesRow />
         <ReportRow />

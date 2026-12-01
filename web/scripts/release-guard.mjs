@@ -187,10 +187,10 @@ export function readUpdaterConfig(conf) {
   if (!Array.isArray(endpoints) || endpoints.length !== 1 || typeof endpoints[0] !== "string") {
     throw new GuardError("tauri.conf.json must name exactly one updater endpoint");
   }
-  const m = /^https:\/\/github\.com\/([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)\/releases\/download\/omher-latest\/latest\.json$/.exec(
+  const m = /^https:\/\/github\.com\/([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)\/releases\/latest\/download\/latest\.json$/.exec(
     endpoints[0],
   );
-  if (!m) throw new GuardError(`the updater endpoint is not an omher-latest/latest.json release asset: ${endpoints[0]}`);
+  if (!m) throw new GuardError(`the updater endpoint is not a latest.json release asset: ${endpoints[0]}`);
   if (typeof updater.pubkey !== "string" || !updater.pubkey) throw new GuardError("tauri.conf.json pins no updater key");
   decodePublicKey(updater.pubkey);
   return { endpoint: endpoints[0], repo: m[1], pubkey: updater.pubkey, version: conf.version };
@@ -265,7 +265,7 @@ export function samePayloads(a, b) {
 export function pinnedKeyAt(repo, tag, run = execFileSync) {
   const text = run(
     "gh",
-    ["api", "-H", "Accept: application/vnd.github.raw+json", `repos/${repo}/contents/apps/omher/src-tauri/tauri.conf.json?ref=${tag}`],
+    ["api", "-H", "Accept: application/vnd.github.raw+json", `repos/${repo}/contents/desktop/tauri.conf.json?ref=${tag}`],
     { encoding: "utf8" },
   );
   let conf;

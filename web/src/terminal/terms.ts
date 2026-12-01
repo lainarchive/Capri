@@ -22,7 +22,7 @@ import { getHost } from "../sessions/host";
 import { pathsTyped, shellQuote } from "../sessions/attach";
 import { termEnd } from "../sessions/agents";
 import { keyOrPaste, writePty, type Writer } from "../sessions/inputTrace";
-import { passiveReport } from "../sessions/termDeliver";
+import { passiveReport } from "../sessions/termInput";
 import { forgetHistory, restoredText, trackHistory } from "../sessions/term/history";
 import { sizeSender, type SizeSender } from "./resizeHold";
 
