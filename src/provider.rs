@@ -1,4 +1,9 @@
-use std::{collections::BTreeMap, path::Path, process::Stdio, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -765,12 +770,7 @@ fn preset_by_id(id: &str) -> Option<&'static CliPreset> {
 }
 
 fn executable_on_path(executable: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|directory| {
-            let candidate = directory.join(executable);
-            candidate.is_file()
-        })
-    })
+    which::which(executable).is_ok()
 }
 
 async fn stream_cli_chat(
@@ -857,6 +857,10 @@ async fn run_cli_command(
     mut on_delta: impl FnMut(String),
     api_key: Option<&str>,
 ) -> Result<String> {
+    let executable = match which::which(executable) {
+        Ok(path) => path,
+        Err(_) => PathBuf::from(executable),
+    };
     let mut command = Command::new(executable);
     command
         .args(arguments)
@@ -1032,8 +1036,6 @@ fn parse_anthropic_sse_chunks(chunks: &[&[u8]]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::sync::mpsc::unbounded_channel;
-
     #[test]
     fn custom_endpoint_prefixes_are_preserved() {
         assert_eq!(
@@ -1200,8 +1202,11 @@ mod tests {
         assert!(!output.contains("sk-private"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn cli_streams_stdout_and_reports_nonzero_exit() {
+        use tokio::sync::mpsc::unbounded_channel;
+
         let (sender, mut receiver) = unbounded_channel();
         let stdout = run_cli_command(
             "sh",
