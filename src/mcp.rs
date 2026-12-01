@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
@@ -167,7 +168,11 @@ pub fn unique_tool_alias(server_id: &str, tool_name: &str, used: &HashSet<String
 pub async fn connect(server: &McpServer) -> Result<Connection> {
     let connection = match &server.transport {
         McpTransport::Stdio { command, args, env } => {
-            let mut process = Command::new(command);
+            let executable = match which::which(command) {
+                Ok(path) => path,
+                Err(_) => PathBuf::from(command),
+            };
+            let mut process = Command::new(executable);
             process.args(args).envs(env).kill_on_drop(true);
             let transport = TokioChildProcess::new(process)
                 .map_err(|error| Error::Upstream(redact_error(server, &error.to_string())))?;

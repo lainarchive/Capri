@@ -788,6 +788,11 @@ struct AgentFailure {
 }
 
 fn builtin_definitions() -> [(BuiltinTool, provider::ProviderTool); 4] {
+    #[cfg(windows)]
+    let run_command_description = "Run a command with cmd in the project.";
+    #[cfg(not(windows))]
+    let run_command_description = "Run a command with sh in the project.";
+
     [
         (
             BuiltinTool::ReadFile,
@@ -817,7 +822,7 @@ fn builtin_definitions() -> [(BuiltinTool, provider::ProviderTool); 4] {
             BuiltinTool::RunCommand,
             provider::ProviderTool {
                 name: "run_command".into(),
-                description: "Run a shell command in the project.".into(),
+                description: run_command_description.into(),
                 input_schema: json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}),
             },
         ),
@@ -1082,8 +1087,12 @@ async fn run_builtin(
 }
 
 async fn run_project_command(project_dir: &str, command: &str) -> Result<String> {
-    let mut child = Command::new("sh")
-        .arg("-c")
+    #[cfg(windows)]
+    let shell = ("cmd", "/C");
+    #[cfg(not(windows))]
+    let shell = ("sh", "-c");
+    let mut child = Command::new(shell.0)
+        .arg(shell.1)
         .arg(command)
         .current_dir(project_dir)
         .stdout(Stdio::piped())
@@ -1929,6 +1938,9 @@ mod tests {
             name: "Fixture".into(),
             enabled: true,
             transport: McpTransport::Stdio {
+                #[cfg(windows)]
+                command: "python".into(),
+                #[cfg(not(windows))]
                 command: "python3".into(),
                 args: vec![format!(
                     "{}/tests/fixtures/mcp_echo.py",

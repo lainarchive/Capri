@@ -6,6 +6,14 @@ Relay is a local workspace for coding agents. You keep threads in project folder
 
 It works with the CLI agents you already have logged in (Claude Code, Devin, Gemini CLI, OpenCode, Codex, Droid) and with any OpenAI or Anthropic compatible endpoint at whatever base URL you give it: OpenRouter, Ollama, LM Studio, a vLLM box on your LAN, a company proxy.
 
+## Download
+
+Download the latest Windows installer from [Relay releases](https://github.com/lainarchive/relay-workspace/releases/latest).
+
+The installer is not signed yet, so Windows SmartScreen may show “Windows protected your PC.” Select **More info**, then **Run anyway**.
+
+On Windows, Relay stores its data in `%APPDATA%\Relay` (`state.json` is inside).
+
 ## Running it
 
 You need Rust (1.88 or newer) and Node 20.
@@ -24,9 +32,10 @@ For UI work, run `cargo run` and `npm run dev` in `web/` side by side; Vite prox
 | Variable | Default | Description |
 | --- | --- | --- |
 | `RELAY_ADDR` | `127.0.0.1:8787` | |
-| `RELAY_DATA_DIR` | `$XDG_DATA_HOME/relay`, or `~/.local/share/relay` | |
+| `RELAY_DATA_DIR` | `%APPDATA%\Relay` on Windows; `$XDG_DATA_HOME/relay`, or `~/.local/share/relay` elsewhere | |
 | `RELAY_WEB_DIR` | `./web/dist` | |
 | `RELAY_ALLOWED_HOSTS` | *(none)* | Extra hostnames allowed to reach the API, for when you put Relay behind a proxy. |
+| `RELAY_TOKEN` | *(none)* | Require a matching `relay_token` cookie for API requests; open `/?token=<value>` to set it. |
 
 Threads and endpoints live in `state.json` in the data directory. API keys are stored there too, with the file readable only by you, and they never leave the server once saved. Relay listens on localhost by default. If you bind it to another address, anyone who can reach it can use your keys and run your CLI agents, so put it behind something that checks who they are.
 
@@ -43,6 +52,15 @@ Relay looks for each agent on your `PATH` and runs it in the thread's project fo
 OpenAI and Anthropic endpoints can use Relay's project tools when a thread has a project folder: read a file, list a directory, write a file, or run a command there. Reads are immediate; writes and commands ask before running. Turn on **Auto-approve** in the composer only when you're comfortable letting that thread act without asking.
 
 Add MCP servers from **Settings → MCP servers**. Local servers use a command and arguments; remote servers use a Streamable HTTP URL. Environment variables and headers are saved locally, but Relay only shows their names afterward. Use **Check** to see which tools a server offers. Enabled servers are available to endpoint providers for that thread.
+
+## Desktop app from source
+
+Desktop builds require Rust 1.92 or newer. Install Tauri CLI v2 with `cargo install tauri-cli --version "^2" --locked`, then build the web UI and run:
+
+```sh
+cd web && npm ci && npm run build
+cd ../desktop && cargo tauri dev
+```
 
 ## License
 

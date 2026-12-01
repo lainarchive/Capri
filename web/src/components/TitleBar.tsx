@@ -1,6 +1,6 @@
 import { PanelLeft, PanelRight, Plus, X } from 'lucide-react';
 import type { Provider, ThreadSummary } from '@/api';
-import { cn, isMac } from '@/lib/utils';
+import { cn, getDesktopWindow, isMac } from '@/lib/utils';
 import { Button } from './ui';
 import { Monogram } from './Monogram';
 
@@ -16,13 +16,44 @@ interface Props {
 }
 
 export function TitleBar({ tabs, activeId, providers, onSelect, onClose, onNew, onSidebar, onInspector }: Props) {
+  const desktopWindow = getDesktopWindow();
+
   return (
     <div className="flex h-11 shrink-0 items-center gap-1 px-3">
-      <span className="mr-3 flex gap-2" aria-hidden>
-        <i className="h-3 w-3 rounded-full bg-[#ff5f57]" />
-        <i className="h-3 w-3 rounded-full bg-[#febc2e]" />
-        <i className="h-3 w-3 rounded-full bg-[#28c840]" />
-      </span>
+      {desktopWindow ? (
+        <div className="group/window-controls mr-3 flex gap-2" role="group" aria-label="Window controls">
+          <button
+            type="button"
+            aria-label="Close window"
+            className="relative flex h-3 w-3 items-center justify-center rounded-full bg-[#ff5f57]"
+            onClick={() => { void desktopWindow.close(); }}
+          >
+            <span aria-hidden="true" className="pointer-events-none select-none text-[9px] font-semibold leading-none text-black/70 opacity-0 transition-opacity group-hover/window-controls:opacity-100 group-focus-within/window-controls:opacity-100">×</span>
+          </button>
+          <button
+            type="button"
+            aria-label="Minimize window"
+            className="relative flex h-3 w-3 items-center justify-center rounded-full bg-[#febc2e]"
+            onClick={() => { void desktopWindow.minimize(); }}
+          >
+            <span aria-hidden="true" className="pointer-events-none select-none text-[9px] font-semibold leading-none text-black/70 opacity-0 transition-opacity group-hover/window-controls:opacity-100 group-focus-within/window-controls:opacity-100">−</span>
+          </button>
+          <button
+            type="button"
+            aria-label="Toggle maximize window"
+            className="relative flex h-3 w-3 items-center justify-center rounded-full bg-[#28c840]"
+            onClick={() => { void desktopWindow.toggleMaximize(); }}
+          >
+            <span aria-hidden="true" className="pointer-events-none select-none text-[9px] font-semibold leading-none text-black/70 opacity-0 transition-opacity group-hover/window-controls:opacity-100 group-focus-within/window-controls:opacity-100">+</span>
+          </button>
+        </div>
+      ) : (
+        <span className="mr-3 flex gap-2" aria-hidden>
+          <i className="h-3 w-3 rounded-full bg-[#ff5f57]" />
+          <i className="h-3 w-3 rounded-full bg-[#febc2e]" />
+          <i className="h-3 w-3 rounded-full bg-[#28c840]" />
+        </span>
+      )}
       <Button variant="quiet" size="icon" aria-label="Toggle sidebar" onClick={onSidebar}>
         <PanelLeft size={15} />
       </Button>
@@ -56,6 +87,7 @@ export function TitleBar({ tabs, activeId, providers, onSelect, onClose, onNew, 
         <Button variant="quiet" size="icon" aria-label="New thread" title={`New thread (${isMac ? '⌃⌥N' : 'Alt+N'})`} onClick={onNew}>
           <Plus size={15} />
         </Button>
+        <div aria-hidden="true" className="min-w-4 flex-1 self-stretch" data-tauri-drag-region />
       </div>
       <Button variant="quiet" size="icon" aria-label="Toggle route panel" onClick={onInspector}>
         <PanelRight size={15} />
