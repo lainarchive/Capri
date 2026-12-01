@@ -137,6 +137,8 @@ const PAGE_SOURCE: Record<keyof typeof SETTING_ROWS, string[]> = {
   terminal: [read("settings/terminal/TerminalPage.tsx")],
   agents: [read("settings/agents/AgentsPage.tsx")],
   computer: [read("settings/computer/ComputerPage.tsx")],
+  providers: [read("settings/providers/ProvidersPage.tsx")],
+  mcp: [read("settings/providers/McpPage.tsx")],
 };
 
 /** Labels on a page that are not entries, and why. */
@@ -171,6 +173,9 @@ function labels(text: string): Found[] {
   }
   // a row written out: <div className="st-k"><b>{t("key")}</b>
   add(/className="st-k[^"]*">\s*<b[^>]*>\{t\("([\w.-]+)"\)\}/g);
+  for (const m of text.matchAll(/className="st-k[^"]*">\s*<b[^>]*>\{[^}]*?\?\s*t\("([\w.-]+)"\)\s*:\s*t\("([\w.-]+)"\)\}/g)) {
+    out.push({ key: m[1], at: m.index ?? 0, text }, { key: m[2], at: m.index ?? 0, text });
+  }
   // a section heading, plain or with its label in a span
   add(/className="st-gh[^"]*">\s*(?:<span>)?\{t\("([\w.-]+)"\)/g);
   // Accounts › GitHub's heading

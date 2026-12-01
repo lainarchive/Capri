@@ -566,6 +566,15 @@
   outline: none;
   border-color: var(--line-strong);
 }
+.mcp-json {
+  height: 68px;
+  width: 260px;
+  max-width: 100%;
+  padding: 6px 9px;
+  font-family: var(--mono);
+  line-height: 1.4;
+  resize: vertical;
+}
 /* Two columns at most in the 760px page (one under 610px), every row as tall as the tallest card, and an odd count's
    last card takes the whole row: no count leaves a card alone beside empty slots. */
 .bots-grid {

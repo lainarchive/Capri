@@ -24,6 +24,8 @@ import { cpuWarn, setCpuWarn } from "../lib/cpu";
 import { Toggle } from "../pages/kit";
 import { awakeEnabled, closeHides, isMacPlatform, setAwakeEnabled, setCloseHides } from "../lib/power";
 import { AgentsPage } from "./agents/AgentsPage";
+import { ProvidersPage } from "./providers/ProvidersPage";
+import { McpPage } from "./providers/McpPage";
 import { ComputerPage } from "./computer/ComputerPage";
 import { AvatarEditor, BotFacts, NameEditor, PictureActions, placeName, useBotInfo, usePictureEditor } from "./BotIdentity";
 import { BotSections } from "./BotSections";
@@ -44,6 +46,8 @@ const APP_PAGES: { id: string; label: Key }[] = [
   { id: "general", label: "set.general" },
   { id: "terminal", label: "set.terminal" },
   { id: "agents", label: "set.agents" },
+  { id: "providers", label: "set.providers" },
+  { id: "mcp", label: "set.mcp" },
 ];
 
 const STATUS: Record<string, Key> = { online: "bot.online", offline: "bot.offline", starting: "bot.starting" };
@@ -229,6 +233,10 @@ export default function Settings({ page }: SlotProps["settings"]) {
           <TerminalPage />
         ) : current === "agents" ? (
           <AgentsPage />
+        ) : current === "providers" ? (
+          <ProvidersPage />
+        ) : current === "mcp" ? (
+          <McpPage />
         ) : current === "computer" ? (
           <ComputerPage />
         ) : (

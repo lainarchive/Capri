@@ -38,7 +38,7 @@ export type RowDef = { title: Key; alias: Key; when?: When };
 const KEYBOARD = "keyboard";
 
 /** The labelled rows and headings of each page, in the order the page shows them. */
-export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | "agents" | "computer", readonly (RowDef | typeof KEYBOARD)[]> = {
+export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | "agents" | "providers" | "mcp" | "computer", readonly (RowDef | typeof KEYBOARD)[]> = {
   accounts: [{ title: "acc.gh.title", alias: "acc.gh.titleAlias" }],
   bot: [
     { title: "bp.persona", alias: "bp.personaAlias" },
@@ -128,6 +128,28 @@ export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | 
     { title: "cu.thisComputer", alias: "cu.thisComputerAlias" },
     { title: "cu.bots", alias: "cu.botsAlias" },
   ],
+  providers: [
+    { title: "provider.title", alias: "provider.title" },
+    { title: "provider.kind", alias: "provider.kind" },
+    { title: "provider.name", alias: "provider.name" },
+    { title: "provider.baseUrl", alias: "provider.baseUrl" },
+    { title: "provider.apiKey", alias: "provider.apiKey" },
+    { title: "provider.models", alias: "provider.models" },
+    { title: "provider.enabled", alias: "provider.enabled" },
+    { title: "provider.configured", alias: "provider.configured" },
+  ],
+  mcp: [
+    { title: "mcp.title", alias: "mcp.title" },
+    { title: "mcp.name", alias: "mcp.name" },
+    { title: "mcp.transport", alias: "mcp.transport" },
+    { title: "mcp.command", alias: "mcp.command" },
+    { title: "mcp.url", alias: "mcp.url" },
+    { title: "mcp.arguments", alias: "mcp.arguments" },
+    { title: "mcp.environment", alias: "mcp.environment" },
+    { title: "mcp.headers", alias: "mcp.headers" },
+    { title: "mcp.enabled", alias: "mcp.enabled" },
+    { title: "mcp.configured", alias: "mcp.configured" },
+  ],
 };
 
 /** The App pages, in the Settings list's order (Accounts and the bots come before them). */
@@ -135,6 +157,8 @@ const APP_PAGES = [
   { id: "general", title: "set.general", alias: "set.generalAlias" },
   { id: "terminal", title: "set.terminal", alias: "set.terminalAlias" },
   { id: "agents", title: "set.agents", alias: "set.agentsAlias" },
+  { id: "providers", title: "set.providers", alias: "set.providersAlias" },
+  { id: "mcp", title: "set.mcp", alias: "set.mcpAlias" },
   { id: "computer", title: "set.computer", alias: "set.computerAlias" },
 ] as const satisfies readonly { id: keyof typeof SETTING_ROWS; title: Key; alias: Key }[];
 
