@@ -20,6 +20,50 @@ pub struct State {
     pub threads: Vec<Thread>,
     #[serde(default)]
     pub mcp_servers: Vec<McpServer>,
+    #[serde(default)]
+    pub agents: Vec<Agent>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Agent {
+    pub id: String,
+    pub name: String,
+    pub system_prompt: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Build,
+    Plan,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Usage {
+    pub input: u64,
+    pub output: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Image {
+    pub media_type: String,
+    pub data: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct FileChange {
+    pub path: String,
+    pub before: Option<String>,
+    pub after: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -81,6 +125,16 @@ pub struct ChatMessage {
     pub notes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolRun>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Image>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<FileChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     pub created_at: u64,
 }
 
@@ -100,6 +154,12 @@ pub struct Thread {
     pub project_dir: Option<String>,
     #[serde(default)]
     pub auto_approve: bool,
+    #[serde(default)]
+    pub mode: Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     pub route: Vec<RouteEntry>,
     pub messages: Vec<ChatMessage>,
     pub created_at: u64,
@@ -114,6 +174,9 @@ impl Thread {
             title,
             project_dir,
             auto_approve: false,
+            mode: Mode::Build,
+            effort: None,
+            agent_id: None,
             route,
             messages: Vec::new(),
             created_at: now,
@@ -214,5 +277,51 @@ mod tests {
         let json = serde_json::to_value(view).expect("serialize provider view");
         assert_eq!(json["has_key"], true);
         assert!(json.get("api_key").is_none());
+    }
+
+    #[test]
+    fn old_state_defaults_new_thread_and_message_fields() {
+        let state: State = serde_json::from_str(
+            r#"{
+                "providers": [],
+                "threads": [{
+                    "id": "thread",
+                    "title": "",
+                    "project_dir": null,
+                    "auto_approve": false,
+                    "route": [],
+                    "messages": [{
+                        "id": "message",
+                        "role": "assistant",
+                        "content": "old",
+                        "provider_id": null,
+                        "provider_name": null,
+                        "model": null,
+                        "duration_ms": null,
+                        "notes": [],
+                        "tools": [],
+                        "created_at": 1
+                    }],
+                    "created_at": 1,
+                    "updated_at": 1
+                }],
+                "mcp_servers": []
+            }"#,
+        )
+        .expect("old state");
+        let value = serde_json::to_value(state).expect("state JSON");
+        assert_eq!(value["agents"], serde_json::json!([]));
+        assert_eq!(value["threads"][0]["mode"], "build");
+        assert!(value["threads"][0].get("effort").is_none());
+        assert!(value["threads"][0].get("agent_id").is_none());
+        assert!(
+            value["threads"][0]["messages"][0]
+                .get("attachments")
+                .is_none()
+        );
+        assert!(value["threads"][0]["messages"][0].get("images").is_none());
+        assert!(value["threads"][0]["messages"][0].get("changes").is_none());
+        assert!(value["threads"][0]["messages"][0].get("kind").is_none());
+        assert!(value["threads"][0]["messages"][0].get("usage").is_none());
     }
 }

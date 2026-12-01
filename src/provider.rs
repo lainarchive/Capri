@@ -11,7 +11,7 @@ use serde_json::Value;
 use tokio::{io::AsyncReadExt, process::Command};
 use url::Url;
 
-use crate::store::Provider;
+use crate::store::{Effort, Image, Provider, Usage};
 use crate::{Error, Result, command_path::resolve_executable};
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -107,6 +107,7 @@ const CLI_PRESETS: &[CliPreset] = &[
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    pub images: Vec<Image>,
 }
 
 #[derive(Clone, Debug)]
@@ -127,6 +128,13 @@ pub struct ToolCall {
 pub struct ProviderStep {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
+    pub anthropic_content: Option<Vec<Value>>,
+    pub usage: Option<Usage>,
+}
+
+pub struct AgentStepOptions {
+    pub effort: Option<Effort>,
+    pub include_options: bool,
 }
 
 pub fn endpoint(base: &str, suffix: &str) -> Result<String> {
@@ -263,8 +271,13 @@ pub async fn stream_agent_step(
     model: &str,
     messages: &[Value],
     tools: &[ProviderTool],
+    options: AgentStepOptions,
     mut on_delta: impl FnMut(String),
 ) -> Result<ProviderStep> {
+    let AgentStepOptions {
+        effort,
+        include_options,
+    } = options;
     let base = provider
         .base_url
         .as_deref()
@@ -334,6 +347,27 @@ pub async fn stream_agent_step(
     {
         let _ = body.remove("tools");
     }
+    if include_options {
+        match provider.kind {
+            ProviderKind::Openai => {
+                body["stream_options"] = serde_json::json!({"include_usage":true});
+                if let Some(effort) = effort {
+                    body["reasoning_effort"] = serde_json::json!(effort_name(effort));
+                }
+            }
+            ProviderKind::Anthropic => {
+                if let Some(effort) = effort {
+                    let budget = effort_budget(effort);
+                    body["thinking"] = serde_json::json!({
+                        "type":"enabled",
+                        "budget_tokens":budget,
+                    });
+                    body["max_tokens"] = serde_json::json!(budget + 8192);
+                }
+            }
+            ProviderKind::Cli => {}
+        }
+    }
     let mut request = client.post(url).json(&body);
     if let Some(key) = provider.api_key.as_deref() {
         request = match provider.kind {
@@ -366,11 +400,18 @@ pub async fn stream_agent_step(
     let mut parser = SseParser::default();
     let mut redactor = SecretRedactor::new(provider.api_key.as_deref());
     let mut assembler = ToolCallAssembler::default();
+    let mut anthropic_assembler = AnthropicContentAssembler::default();
+    let mut usage = UsageAccumulator::default();
     let mut output = String::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| request_error(&error, &host))?;
         for data in parser.push(&chunk) {
-            assembler.push(provider.kind, &data)?;
+            if provider.kind == ProviderKind::Anthropic {
+                anthropic_assembler.push(&data)?;
+            } else {
+                assembler.push(provider.kind, &data)?;
+            }
+            usage.push(provider.kind, &data);
             if let Some(text) = parse_delta(provider.kind, &data, provider.api_key.as_deref())? {
                 let text = redactor.push(&text);
                 if !text.is_empty() {
@@ -381,7 +422,12 @@ pub async fn stream_agent_step(
         }
     }
     for data in parser.finish() {
-        assembler.push(provider.kind, &data)?;
+        if provider.kind == ProviderKind::Anthropic {
+            anthropic_assembler.push(&data)?;
+        } else {
+            assembler.push(provider.kind, &data)?;
+        }
+        usage.push(provider.kind, &data);
         if let Some(text) = parse_delta(provider.kind, &data, provider.api_key.as_deref())? {
             let text = redactor.push(&text);
             if !text.is_empty() {
@@ -395,10 +441,272 @@ pub async fn stream_agent_step(
     if !remaining.is_empty() {
         on_delta(remaining);
     }
+    let (tool_calls, anthropic_content) = if provider.kind == ProviderKind::Anthropic {
+        let (content, calls) = anthropic_assembler.finish()?;
+        (calls, Some(content))
+    } else {
+        (assembler.finish()?, None)
+    };
     Ok(ProviderStep {
         text: output,
-        tool_calls: assembler.finish()?,
+        tool_calls,
+        anthropic_content,
+        usage: usage.finish(),
     })
+}
+
+fn effort_name(effort: Effort) -> &'static str {
+    match effort {
+        Effort::Low => "low",
+        Effort::Medium => "medium",
+        Effort::High => "high",
+    }
+}
+
+fn effort_budget(effort: Effort) -> u64 {
+    match effort {
+        Effort::Low => 2048,
+        Effort::Medium => 8192,
+        Effort::High => 24576,
+    }
+}
+
+#[derive(Default)]
+struct UsageAccumulator {
+    input: Option<u64>,
+    output: Option<u64>,
+}
+
+impl UsageAccumulator {
+    fn push(&mut self, kind: ProviderKind, data: &str) {
+        let Ok(value) = serde_json::from_str::<Value>(data) else {
+            return;
+        };
+        match kind {
+            ProviderKind::Openai => {
+                if let Some(usage) = value.get("usage") {
+                    self.input = usage.get("prompt_tokens").and_then(Value::as_u64);
+                    self.output = usage.get("completion_tokens").and_then(Value::as_u64);
+                }
+            }
+            ProviderKind::Anthropic => match value.get("type").and_then(Value::as_str) {
+                Some("message_start") => {
+                    if let Some(usage) = value.pointer("/message/usage") {
+                        self.input = Some(
+                            usage
+                                .get("input_tokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or_default()
+                                .saturating_add(
+                                    usage
+                                        .get("cache_read_input_tokens")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or_default(),
+                                )
+                                .saturating_add(
+                                    usage
+                                        .get("cache_creation_input_tokens")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or_default(),
+                                ),
+                        );
+                    }
+                }
+                Some("message_delta") => {
+                    self.output = value
+                        .pointer("/usage/output_tokens")
+                        .and_then(Value::as_u64);
+                }
+                _ => {}
+            },
+            ProviderKind::Cli => {}
+        }
+    }
+
+    fn finish(self) -> Option<Usage> {
+        (self.input.is_some() || self.output.is_some()).then_some(Usage {
+            input: self.input.unwrap_or_default(),
+            output: self.output.unwrap_or_default(),
+        })
+    }
+}
+
+#[derive(Default)]
+struct AnthropicContentAssembler {
+    blocks: BTreeMap<usize, AnthropicBlock>,
+}
+
+#[derive(Default)]
+struct AnthropicBlock {
+    kind: String,
+    text: String,
+    signature: String,
+    id: String,
+    name: String,
+    arguments: String,
+    closed: bool,
+}
+
+impl AnthropicContentAssembler {
+    fn push(&mut self, data: &str) -> Result<()> {
+        let value: Value = serde_json::from_str(data)
+            .map_err(|_| Error::Upstream("Provider returned an invalid streaming response.".into()))?;
+        let Some(index) = value.get("index").and_then(Value::as_u64) else {
+            return Ok(());
+        };
+        let index = index as usize;
+        match value.get("type").and_then(Value::as_str) {
+            Some("content_block_start") => {
+                let source = &value["content_block"];
+                let mut block = AnthropicBlock {
+                    kind: source
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    ..AnthropicBlock::default()
+                };
+                match block.kind.as_str() {
+                    "text" => {
+                        block.text = source
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                    }
+                    "thinking" => {
+                        block.text = source
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        block.signature = source
+                            .get("signature")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                    }
+                    "tool_use" => {
+                        block.id = source
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        block.name = source
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        block.arguments = source
+                            .get("input")
+                            .filter(|input| !input.is_null())
+                            .filter(|input| input.as_object().is_none_or(|object| !object.is_empty()))
+                            .map_or_else(String::new, Value::to_string);
+                    }
+                    _ => {}
+                }
+                self.blocks.insert(index, block);
+            }
+            Some("content_block_delta") => {
+                let Some(block) = self.blocks.get_mut(&index) else {
+                    return Ok(());
+                };
+                match value.pointer("/delta/type").and_then(Value::as_str) {
+                    Some("text_delta") => {
+                        if let Some(text) = value.pointer("/delta/text").and_then(Value::as_str) {
+                            block.text.push_str(text);
+                        }
+                    }
+                    Some("thinking_delta") => {
+                        if let Some(text) = value.pointer("/delta/thinking").and_then(Value::as_str)
+                        {
+                            block.text.push_str(text);
+                        }
+                    }
+                    Some("signature_delta") => {
+                        if let Some(signature) =
+                            value.pointer("/delta/signature").and_then(Value::as_str)
+                        {
+                            block.signature.push_str(signature);
+                        }
+                    }
+                    Some("input_json_delta") => {
+                        if let Some(arguments) =
+                            value.pointer("/delta/partial_json").and_then(Value::as_str)
+                        {
+                            block.arguments.push_str(arguments);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some("content_block_stop") => {
+                if let Some(block) = self.blocks.get_mut(&index) {
+                    block.closed = true;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(Vec<Value>, Vec<ToolCall>)> {
+        let mut content = Vec::new();
+        let mut calls = Vec::new();
+        for (index, block) in self.blocks {
+            match block.kind.as_str() {
+                "text" if !block.text.is_empty() => {
+                    content.push(serde_json::json!({"type":"text","text":block.text}));
+                }
+                "thinking" => {
+                    let mut thinking = serde_json::json!({
+                        "type":"thinking",
+                        "thinking":block.text,
+                    });
+                    if !block.signature.is_empty() {
+                        thinking["signature"] = Value::String(block.signature);
+                    }
+                    content.push(thinking);
+                }
+                "tool_use" => {
+                    if !block.closed {
+                        return Err(Error::Upstream(
+                            "Provider returned an incomplete tool call.".into(),
+                        ));
+                    }
+                    if block.name.is_empty() {
+                        return Err(Error::Upstream(
+                            "Provider returned a tool call without a name.".into(),
+                        ));
+                    }
+                    let arguments = if block.arguments.is_empty() {
+                        serde_json::json!({})
+                    } else {
+                        serde_json::from_str(&block.arguments).map_err(|_| {
+                            Error::Upstream("Provider returned invalid tool arguments.".into())
+                        })?
+                    };
+                    content.push(serde_json::json!({
+                        "type":"tool_use",
+                        "id":block.id,
+                        "name":block.name,
+                        "input":arguments,
+                    }));
+                    calls.push(ToolCall {
+                        id: if block.id.is_empty() {
+                            format!("tool-{index}")
+                        } else {
+                            block.id
+                        },
+                        name: block.name,
+                        arguments,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok((content, calls))
+    }
 }
 
 async fn stream_http_chat(
@@ -414,10 +722,21 @@ async fn stream_http_chat(
         .ok_or_else(|| Error::Invalid("Provider base URL is required.".into()))?;
     let host = provider_host(base);
     let (url, body) = match provider.kind {
-        ProviderKind::Openai => (
-            endpoint(base, "chat/completions")?,
-            serde_json::json!({ "model": model, "messages": messages, "stream": true }),
-        ),
+        ProviderKind::Openai => {
+            let messages: Vec<_> = messages
+                .iter()
+                .map(|message| {
+                    serde_json::json!({
+                        "role":message.role,
+                        "content":openai_message_content(message),
+                    })
+                })
+                .collect();
+            (
+                endpoint(base, "chat/completions")?,
+                serde_json::json!({ "model": model, "messages": messages, "stream": true }),
+            )
+        }
         ProviderKind::Anthropic => {
             let system = messages
                 .iter()
@@ -431,7 +750,7 @@ async fn stream_http_chat(
                 .map(|message| {
                     serde_json::json!({
                         "role": message.role,
-                        "content": message.content,
+                        "content": anthropic_message_content(message),
                     })
                 })
                 .collect();
@@ -510,6 +829,40 @@ async fn stream_http_chat(
     Ok(output)
 }
 
+fn openai_message_content(message: &ChatMessage) -> Value {
+    if message.images.is_empty() {
+        return Value::String(message.content.clone());
+    }
+    let mut content = vec![serde_json::json!({"type":"text","text":message.content})];
+    content.extend(message.images.iter().map(|image| {
+        serde_json::json!({
+            "type":"image_url",
+            "image_url":{
+                "url":format!("data:{};base64,{}", image.media_type, image.data),
+            },
+        })
+    }));
+    Value::Array(content)
+}
+
+fn anthropic_message_content(message: &ChatMessage) -> Value {
+    if message.images.is_empty() {
+        return Value::String(message.content.clone());
+    }
+    let mut content = vec![serde_json::json!({"type":"text","text":message.content})];
+    content.extend(message.images.iter().map(|image| {
+        serde_json::json!({
+            "type":"image",
+            "source":{
+                "type":"base64",
+                "media_type":image.media_type,
+                "data":image.data,
+            },
+        })
+    }));
+    Value::Array(content)
+}
+
 fn parse_delta(kind: ProviderKind, data: &str, api_key: Option<&str>) -> Result<Option<String>> {
     if kind == ProviderKind::Openai && data == "[DONE]" {
         return Ok(None);
@@ -561,8 +914,9 @@ impl ToolCallAssembler {
         if kind == ProviderKind::Openai && data == "[DONE]" {
             return Ok(());
         }
-        let value: Value = serde_json::from_str(data)
-            .map_err(|_| Error::Upstream("Provider returned an invalid streaming response.".into()))?;
+        let value: Value = serde_json::from_str(data).map_err(|_| {
+            Error::Upstream("Provider returned an invalid streaming response.".into())
+        })?;
         match kind {
             ProviderKind::Openai => {
                 if let Some(calls) = value
@@ -615,7 +969,9 @@ impl ToolCallAssembler {
                         partial.arguments = block
                             .get("input")
                             .filter(|input| !input.is_null())
-                            .filter(|input| input.as_object().is_none_or(|object| !object.is_empty()))
+                            .filter(|input| {
+                                input.as_object().is_none_or(|object| !object.is_empty())
+                            })
                             .map_or_else(String::new, Value::to_string);
                     }
                     Some("content_block_delta")
@@ -809,6 +1165,7 @@ fn cli_prompt_with_limit(messages: &[ChatMessage], max_bytes: usize) -> String {
     let Some(latest) = messages.last() else {
         return String::new();
     };
+    let latest_content = cli_message_content(latest);
     let turns: Vec<_> = messages[..messages.len() - 1]
         .iter()
         .map(|message| {
@@ -817,15 +1174,15 @@ fn cli_prompt_with_limit(messages: &[ChatMessage], max_bytes: usize) -> String {
             } else {
                 "User"
             };
-            format!("{role}: {}\n", message.content)
+            format!("{role}: {}\n", cli_message_content(message))
         })
         .collect();
     let header = "Conversation so far:\n";
-    let latest_turn = format!("\nUser: {}", latest.content);
+    let latest_turn = format!("\nUser: {latest_content}");
     let mut history_bytes: usize = turns.iter().map(String::len).sum();
     let mut start = 0;
     let mut prompt_bytes = if turns.is_empty() {
-        latest.content.len() + usize::from(latest.content.starts_with('-'))
+        latest_content.len() + usize::from(latest_content.starts_with('-'))
     } else {
         header.len() + history_bytes + latest_turn.len()
     };
@@ -834,14 +1191,14 @@ fn cli_prompt_with_limit(messages: &[ChatMessage], max_bytes: usize) -> String {
         history_bytes -= turns[start].len();
         start += 1;
         prompt_bytes = if start == turns.len() {
-            latest.content.len() + usize::from(latest.content.starts_with('-'))
+            latest_content.len() + usize::from(latest_content.starts_with('-'))
         } else {
             header.len() + history_bytes + latest_turn.len()
         };
     }
     let mut prompt = String::with_capacity(prompt_bytes);
     if start == turns.len() {
-        prompt.push_str(&latest.content);
+        prompt.push_str(&latest_content);
     } else {
         prompt.push_str(header);
         for turn in &turns[start..] {
@@ -854,6 +1211,14 @@ fn cli_prompt_with_limit(messages: &[ChatMessage], max_bytes: usize) -> String {
         format!(" {prompt}")
     } else {
         prompt
+    }
+}
+
+fn cli_message_content(message: &ChatMessage) -> String {
+    if message.images.is_empty() {
+        message.content.clone()
+    } else {
+        format!("{}\n\nImages are not sent to CLI agents.", message.content)
     }
 }
 
@@ -1087,6 +1452,7 @@ mod tests {
             cli_prompt(&[ChatMessage {
                 role: "user".into(),
                 content: "--help".into(),
+                images: Vec::new(),
             }]),
             " --help"
         );
@@ -1098,11 +1464,13 @@ mod tests {
             .map(|_| ChatMessage {
                 role: "user".into(),
                 content: "x".repeat(10_000),
+                images: Vec::new(),
             })
             .collect();
         messages.push(ChatMessage {
             role: "user".into(),
             content: "latest prompt".into(),
+            images: Vec::new(),
         });
 
         let prompt = cli_prompt(&messages);
@@ -1116,11 +1484,13 @@ mod tests {
             .map(|_| ChatMessage {
                 role: "user".into(),
                 content: "x".repeat(10_000),
+                images: Vec::new(),
             })
             .collect();
         messages.push(ChatMessage {
             role: "user".into(),
             content: "latest prompt".into(),
+            images: Vec::new(),
         });
 
         let prompt = cli_prompt_with_limit(&messages, 24_000);
