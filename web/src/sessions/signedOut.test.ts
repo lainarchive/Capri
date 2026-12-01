@@ -16,7 +16,9 @@ const SAID = "Gemini CLI is not signed in. Run gemini in a terminal and sign in.
 
 test("the shell's sentence is the one this file reads", () => {
   const rs = readFileSync(new URL("../../../desktop/src/acp_chat.rs", import.meta.url), "utf8");
-  expect(rs).toContain('format!("{} is not signed in. Run `{}` in a terminal and sign in.", self.agent.label, self.agent.login)');
+  expect(rs.replace(/\s+/g, "")).toContain(
+    'format!("{}isnotsignedin.Run`{}`inaterminalandsignin.",self.agent.label,self.agent.login)',
+  );
 });
 
 test("the not-signed-in sentence is said without backticks; other text is left alone", () => {

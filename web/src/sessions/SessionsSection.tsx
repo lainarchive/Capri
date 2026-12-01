@@ -20,7 +20,7 @@ import { busyFor, shortTime } from "../app/time";
 import { t } from "../i18n";
 import { composing } from "../lib/ime";
 import { AgentMark } from "./AgentMark";
-import { agentDef, agentLabel, draftFolder, folderChoices, folderName, installLine, isNews, isTerminalRec, menuFocus, menuOrder, missingNote, parentPath, SHELL, splitPaneName, termActivity, termFallbackName, terminalAgents, termMarkAgent, termStatus, tildePath, type AgentId, type AgentInfo, type RowMark, type SessionRec, type TermStatus, type Unseen } from "./agents";
+import { agentDef, agentLabel, chatAgents, draftFolder, folderChoices, folderName, installLine, isNews, isTerminalRec, menuFocus, menuOrder, missingNote, parentPath, SHELL, splitPaneName, termActivity, termFallbackName, terminalAgents, termMarkAgent, termStatus, tildePath, type AgentId, type AgentInfo, type RowMark, type SessionRec, type TermStatus, type Unseen } from "./agents";
 import { TermRowMark } from "./TermRowMark";
 import { TermOverlapMark } from "./OverlapMark";
 import { SplitGlyph, splitWith, useSplit, useSplitPrune } from "./SplitView";
@@ -41,7 +41,7 @@ import { getHost, type PastChat } from "./host";
 import { getSessions, useSessions } from "./sessions";
 import { pickTitle } from "./titles";
 import { pastRunning } from "./pastRunning";
-import { onOpenNewSessionMenu, openNewSessionMenu, useShells } from "./newMenu";
+import { onOpenNewChatMenu, onOpenNewSessionMenu, openNewChatMenu, openNewSessionMenu, useShells } from "./newMenu";
 import { onTermSettings, readTermSettings } from "./term/settings";
 import { TermLinkGone } from "./termLinkOpen";
 import { HandoverCard, handBots, handLabel } from "../handover/HandoverCard";
@@ -67,7 +67,7 @@ export function sessionAccountSuffix(groups: AccountGroup[] | null, agent: Agent
   return `as ${name}`;
 }
 
-export { openNewSessionMenu } from "./newMenu";
+export { openNewChatMenu, openNewSessionMenu } from "./newMenu";
 
 /** "New folder…" (the TERMINALS background menu and a folder header's menu): the native folder dialog, opened at the
  *  last folder used, else home. Its own New Folder button makes a new one; omher makes none. The folder picked is
@@ -92,12 +92,23 @@ export async function addTermFolder(): Promise<void> {
 
 export function SessionsHeader() {
   const [open, setOpen] = useState(false);
+  const [mode, setMode] = useState<"chat" | "terminal">("terminal");
   // a folder header's + opens this menu with its folder already picked
   const [inFolder, setInFolder] = useState<string | undefined>(undefined);
   const plus = useRef<HTMLButtonElement>(null);
   useEffect(
     () =>
       onOpenNewSessionMenu((f) => {
+        setMode("terminal");
+        setInFolder(f);
+        setOpen(true);
+      }),
+    [],
+  );
+  useEffect(
+    () =>
+      onOpenNewChatMenu((f) => {
+        setMode("chat");
         setInFolder(f);
         setOpen(true);
       }),
@@ -117,14 +128,15 @@ export function SessionsHeader() {
           aria-haspopup="menu"
           aria-expanded={open}
           onClick={() => {
+            setMode("terminal");
             setInFolder(undefined);
-            setOpen((v) => !v);
+            setOpen((v) => mode === "chat" || !v);
           }}
           data-testid="session-new"
         >
           <PlusIcon size={14} />
         </button>
-        {open && <NewSessionMenu key={inFolder ?? ""} initialFolder={inFolder} onClose={() => setOpen(false)} trigger={plus} />}
+        {open && <NewSessionMenu key={`${mode}:${inFolder ?? ""}`} mode={mode} initialFolder={inFolder} onClose={() => setOpen(false)} trigger={plus} />}
       </span>
       <TermLinkGone />
       <CloseToasts />
@@ -252,7 +264,7 @@ function useMoreBelow(el: RefObject<HTMLDivElement | null>, on: boolean, shape: 
  *  copies that line; omher installs nothing), then "Continue a conversation", there as the menu first opens. Picking
  *  an installed agent opens its New session chat at once (the folder is the chip under that chat's composer). Arrow
  *  keys move, Enter picks, Esc closes. */
-function NewSessionMenu({ onClose, trigger, initialFolder }: { onClose: () => void; trigger: RefObject<HTMLButtonElement | null>; initialFolder?: string }) {
+function NewSessionMenu({ onClose, trigger, initialFolder, mode = "terminal" }: { onClose: () => void; trigger: RefObject<HTMLButtonElement | null>; initialFolder?: string; mode?: "chat" | "terminal" }) {
   const ss = useSessions();
   const accounts = useAccounts();
   const box = useRef<HTMLDivElement>(null);
@@ -260,7 +272,7 @@ function NewSessionMenu({ onClose, trigger, initialFolder }: { onClose: () => vo
     if (ss.agents === null) void getSessions().loadAgents();
   }, [ss.agents]);
   const remote = false;
-  const all = ss.agents ? terminalAgents(ss.agents, ss.recent) : null;
+  const all = ss.agents ? (mode === "chat" ? chatAgents(ss.agents, ss.recent) : terminalAgents(ss.agents, ss.recent)) : null;
   const here = (a: { id: string }) => !remote || agentDef(a.id).mode !== "hermes";
   const parts = all && remote ? { shown: all.shown.filter(here), more: all.more.filter(here) } : all;
   const agents = parts ? [...parts.shown, ...parts.more] : null;
@@ -300,6 +312,12 @@ function NewSessionMenu({ onClose, trigger, initialFolder }: { onClose: () => vo
   const at = folder ?? (openCwd && !goneNow.includes(pathKey(openCwd)) ? openCwd : undefined) ?? draftFolder(ss.recent, ss.home);
   const pick = (id: AgentId) => {
     close("pick");
+    if (mode === "chat") {
+      const sessions = getSessions();
+      const session = sessions.draft(id);
+      if (at) sessions.setDraft(session, { cwd: at });
+      return;
+    }
     getSessions().startTerminal(id, at || undefined);
   };
   /** Shell ▸: a Shell row that runs shell `shell` (an id from the shell's own list). */
@@ -464,7 +482,7 @@ function NewSessionMenu({ onClose, trigger, initialFolder }: { onClose: () => vo
         )}
         <div className="ss-sep" />
         <div ref={list} className={`ss-scroll${more ? " more" : ""}`} style={fit ? { maxHeight: fit.max } : undefined} data-testid="session-menu-list">
-        {ready && (
+        {ready && mode === "terminal" && (
           <div className="ss-shell-row" key="shell">
             <button type="button" role="menuitem" className="ss-item" title={t("term.shellTip")} onClick={() => pick(SHELL)} data-testid="session-agent-shell">
               <span className="ss-ic">
@@ -492,7 +510,7 @@ function NewSessionMenu({ onClose, trigger, initialFolder }: { onClose: () => vo
             )}
           </div>
         )}
-        {ready && shellsOpen && shells && shells.length > 1 && (
+        {ready && mode === "terminal" && shellsOpen && shells && shells.length > 1 && (
           <div ref={shellList} className="ss-shells" role="group" aria-label={t("term.shellPick")} data-testid="session-shells">
             {shells.map((s) => {
               const isDefault = defaultShell ? s.id === defaultShell : s.default;

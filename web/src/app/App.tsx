@@ -7,7 +7,6 @@ import { MentionContext, type Mentions } from "../chat/parts/Mention";
 import { botResolver } from "../chat/parts/mentions";
 import { slots } from "../features";
 import { Sidebar } from "../sidebar/Sidebar";
-import { Chat } from "../chat/Chat";
 import { DetailsFallback } from "./DetailsFallback";
 import { PanelResizer } from "./PanelResizer";
 import { TermMenu } from "../sessions/term/TermMenu";
@@ -22,7 +21,7 @@ import { useAsksBadge } from "./badge";
 import { startPower } from "../lib/power";
 import { setTerminalCwd, useTermPanel } from "../terminal/state";
 import { RestorePicker } from "./RestorePicker";
-import { openNewSessionMenu } from "../sessions/SessionsSection";
+import { openNewChatMenu } from "../sessions/SessionsSection";
 import { t } from "../i18n";
 
 // The terminal view (and xterm with it) loads when a session is first opened.
@@ -65,7 +64,7 @@ export function App() {
   // a bot's chat shows its Details and Plans; a SESSIONS chat shows Plans for that session alone
   // on a server (rule 47) a session of this computer has no Plans panel: its agent's records are here, not there
   const onSession = s.ui.view === "session" && !!s.ui.session;
-  const panelOpen = s.ui.panelOpen && ((s.ui.view === "chat" && !!bot) || onSession);
+  const panelOpen = s.ui.panelOpen && onSession;
   // maximised in place: the panel takes the chat column's room; the chat stays mounted (draft, scroll, stream)
   const panelMax = panelOpen && !onSession && s.ui.panelMax;
   const Details = slots.detailsPanel;
@@ -88,11 +87,11 @@ export function App() {
           <Suspense fallback={null}>
             <SessionView />
           </Suspense>
-        ) : s.selectedBot ? <Chat /> : (
+        ) : (
           <div className="chat-empty" data-testid="agent-start">
             <h1>{t("app.empty.title")}</h1>
             <p>{t("app.empty.body")}</p>
-            <button type="button" onClick={() => openNewSessionMenu()}>{t("sessions.new")}</button>
+            <button type="button" onClick={() => openNewChatMenu()}>{t("app.empty.newChat")}</button>
           </div>
         )}
         {term.mounted && (

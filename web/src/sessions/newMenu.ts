@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { getShellHost, type ShellInfo } from "../terminal/host";
 
 const openers = new Set<(folder?: string) => void>();
+const chatOpeners = new Set<(folder?: string) => void>();
 
 let shellsAsked: Promise<ShellInfo[]> | null = null;
 /** The shells a Shell row may run here (the shell's `shells_available`, default first); [] when it cannot say. */
@@ -37,7 +38,18 @@ export function onOpenNewSessionMenu(f: (folder?: string) => void): () => void {
   };
 }
 
+export function onOpenNewChatMenu(f: (folder?: string) => void): () => void {
+  chatOpeners.add(f);
+  return () => {
+    chatOpeners.delete(f);
+  };
+}
+
 /** Open the + menu; `folder` (a folder header's +) is the folder its new terminal starts in. */
 export function openNewSessionMenu(folder?: string): void {
   for (const f of [...openers]) f(folder);
+}
+
+export function openNewChatMenu(folder?: string): void {
+  for (const f of [...chatOpeners]) f(folder);
 }

@@ -2,7 +2,7 @@
 // that the first message becomes the agent's first prompt in the folder chosen, and that closing a draft starts
 // nothing.
 import { describe, expect, it } from "vitest";
-import { AGENTS, draftAgent, draftFolder, folderChoices, INSTALL, installLine, lastAgent, menuOrder, menuParts, missingNote, registerAcp, rowModel, type AcpRow, type AgentInfo, type Recent, type SessionRec } from "./agents";
+import { AGENTS, chatAgents, draftAgent, draftFolder, folderChoices, INSTALL, installLine, lastAgent, menuOrder, menuParts, missingNote, opensAs, registerAcp, rowModel, terminalAgents, type AcpRow, type AgentInfo, type Recent, type SessionRec } from "./agents";
 import shellList from "./mockAcpAgents.json";
 import { MockHost, type MockCall } from "./host";
 import { createSessions } from "./sessions";
@@ -19,6 +19,13 @@ registerAcp(info([]));
 const rec = (agent: Recent["agent"], cwd: string, at: number): Recent => ({ agent, cwd, at });
 
 describe("draft defaults", () => {
+  it("lists Capri as a chat agent, never a terminal", () => {
+    const capri: AgentInfo = { id: "capri", label: "Models", mode: "chat", path: "endpoint" };
+    expect(opensAs("capri", [capri])).toEqual({ chat: true, terminal: false });
+    expect(chatAgents([capri], []).shown).toEqual([capri]);
+    expect(terminalAgents([capri], []).shown).toEqual([]);
+  });
+
   it("the agent: the last one used if installed, else the first installed in menu order", () => {
     expect(lastAgent([])).toBeNull();
     expect(lastAgent([rec("claude", "/a", 1), rec("codex", "/b", 3), rec("pi", "/c", 2)])).toBe("codex");

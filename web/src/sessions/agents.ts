@@ -268,7 +268,7 @@ export function parseOpens(raw: string | null): Opens {
  *  person who has Hermes and no `omh`, only the Hermes chat; DSH has no terminal here; Grok has no chat here. */
 export function opensAs(agent: AgentId, agents?: AgentInfo[] | null): Record<OpenAs, boolean> {
   if (agent === SHELL) return { chat: false, terminal: true };
-  if (agent === "dsh") return { chat: true, terminal: false };
+  if (agent === "dsh" || agent === "capri") return { chat: true, terminal: false };
   if (agent === "grok") return { chat: false, terminal: true };
   if (agent === "omh" && hermesOnly(agents)) return { chat: true, terminal: false };
   // an agent the person added (Settings › Agents) runs only through ACP on pipes: the shell's terminal start knows
@@ -413,6 +413,11 @@ export function isTerminalRec(agents: AgentInfo[] | null | undefined, rec: Pick<
 /** The agents the TERMINALS + menu offers: every one that has a terminal view (no DSH, no Hermes-only chat row). */
 export function terminalAgents(agents: AgentInfo[], list: Recent[]): { shown: AgentInfo[]; more: AgentInfo[] } {
   const { shown, more } = menuParts(agents.filter((a) => opensAs(a.id, agents).terminal), list);
+  return { shown, more };
+}
+
+export function chatAgents(agents: AgentInfo[], list: Recent[]): { shown: AgentInfo[]; more: AgentInfo[] } {
+  const { shown, more } = menuParts(agents.filter((a) => opensAs(a.id, agents).chat), list);
   return { shown, more };
 }
 
@@ -727,7 +732,7 @@ export function menuOrder(agents: AgentInfo[], list: Recent[]): AgentInfo[] {
   const installed = (a: AgentInfo) => (a.path ? 0 : 1);
   const group = (a: AgentInfo) => Math.floor(tierAt(a, agents) / 1000);
   const recent = (a: AgentInfo) => (a.path && a.id === last ? 0 : 1);
-  const offered = agents.filter((a) => isBuiltin(a.id) || !!parseAcpRow(a.acp));
+  const offered = agents.filter((a) => a.id === "capri" || isBuiltin(a.id) || !!parseAcpRow(a.acp));
   return offered.sort(
     (a, b) => installed(a) - installed(b) || group(a) - group(b) || recent(a) - recent(b) || tierAt(a, agents) - tierAt(b, agents),
   );
