@@ -14,6 +14,7 @@ pub mod provider;
 pub mod review;
 pub mod server;
 pub mod store;
+pub mod team;
 pub mod voice;
 
 #[derive(Debug, thiserror::Error)]
