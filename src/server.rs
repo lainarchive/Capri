@@ -33,6 +33,7 @@ pub async fn open_state(data_dir: &Path) -> Result<api::AppState> {
                 && run.status == "interrupted"
                 && run.resumes < 3
                 && auto_resume
+                && thread.autonomy == crate::store::Autonomy::High
             {
                 run.resumes += 1;
                 resumptions.push((thread.id.clone(), run.reason.clone().unwrap_or_default()));
@@ -292,6 +293,7 @@ mod tests {
             Some(project.to_string_lossy().into_owned()),
             route,
         );
+        thread.autonomy = crate::store::Autonomy::High;
         thread.id = "resume-thread".into();
         thread.run = Some(crate::store::RunMark {
             started_at: 1,
@@ -384,6 +386,31 @@ mod tests {
             run.reason.as_deref(),
             Some("Capri closed while this was running")
         );
+        assert_eq!(run.resumes, 0);
+    }
+
+    #[tokio::test]
+    async fn startup_does_not_auto_resume_low_autonomy_threads() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let data_dir = directory.path().join("data");
+        let store = Store::open(&data_dir).await.expect("store");
+        {
+            let mut stored = store.state.lock().await;
+            let mut thread = crate::store::Thread::new(String::new(), None, Vec::new());
+            thread.id = "low-autonomy-thread".into();
+            thread.run = Some(crate::store::RunMark {
+                started_at: 1,
+                status: "interrupted".into(),
+                reason: Some("interrupted before".into()),
+                resumes: 0,
+            });
+            stored.threads.push(thread);
+            store.save(&stored).await.expect("save fixture");
+        }
+        let state = open_state(&data_dir).await.expect("state");
+        let stored = state.store.state.lock().await;
+        let run = stored.threads[0].run.as_ref().expect("run mark");
+        assert_eq!(run.status, "interrupted");
         assert_eq!(run.resumes, 0);
     }
 
