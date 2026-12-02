@@ -429,7 +429,11 @@ async fn review_pull(
         }).collect::<Vec<_>>(),
     });
     if !dry_run {
-        let url = github_review_url(github_api_url, &pull_request.url)?;
+        let url = github_review_url(
+            github_api_url,
+            &pull_request.url,
+            pull_request_ref.number,
+        )?;
         let response = with_github_headers(clients.no_redirect.post(url), github_token)
             .json(&payload)
             .send()
@@ -439,31 +443,52 @@ async fn review_pull(
     Ok(payload)
 }
 
-fn github_review_url(github_api_url: &str, pull_request_url: &str) -> Result<Url> {
-    let api_url = Url::parse(github_api_url)
-        .map_err(|_| Error::Invalid("Invalid GitHub API URL.".into()))?;
-    let mut pull_request_url = Url::parse(pull_request_url)
+fn github_review_url(
+    github_api_url: &str,
+    pull_request_url: &str,
+    requested_number: u64,
+) -> Result<String> {
+    let pull_request_url = Url::parse(pull_request_url)
         .map_err(|_| Error::Upstream("GitHub returned an invalid pull request URL.".into()))?;
-    if api_url.scheme() != pull_request_url.scheme()
-        || api_url.host_str().is_none()
-        || api_url.host_str() != pull_request_url.host_str()
-        || api_url.port_or_known_default() != pull_request_url.port_or_known_default()
-        || !api_url.username().is_empty()
-        || api_url.password().is_some()
-        || !pull_request_url.username().is_empty()
-        || pull_request_url.password().is_some()
-        || pull_request_url.query().is_some()
-        || pull_request_url.fragment().is_some()
-    {
+    let mut segments = pull_request_url
+        .path_segments()
+        .ok_or_else(|| Error::Upstream("GitHub returned an invalid pull request URL.".into()))?
+        .collect::<Vec<_>>();
+    if segments.last() == Some(&"") {
+        segments.pop();
+    }
+    if segments.len() < 5 {
         return Err(Error::Upstream(
-            "GitHub pull request URL is outside the configured API origin.".into(),
+            "GitHub returned an invalid pull request URL.".into(),
         ));
     }
-    pull_request_url
-        .path_segments_mut()
-        .map_err(|_| Error::Upstream("GitHub returned an invalid pull request URL.".into()))?
-        .push("reviews");
-    Ok(pull_request_url)
+    let tail = &segments[segments.len() - 5..];
+    if tail[0] != "repos"
+        || tail[3] != "pulls"
+        || !valid_repository_part(tail[1])
+        || !valid_repository_part(tail[2])
+    {
+        return Err(Error::Upstream(
+            "GitHub returned an invalid pull request URL.".into(),
+        ));
+    }
+    let number = tail[4]
+        .parse::<u64>()
+        .ok()
+        .filter(|number| *number > 0)
+        .ok_or_else(|| Error::Upstream("GitHub returned an invalid pull request URL.".into()))?;
+    if number != requested_number {
+        return Err(Error::Upstream(
+            "GitHub pull request URL does not match the requested pull request.".into(),
+        ));
+    }
+    provider::endpoint(
+        github_api_url,
+        &format!(
+            "repos/{}/{}/pulls/{requested_number}/reviews",
+            tail[1], tail[2]
+        ),
+    )
 }
 
 async fn fetch_pull_request(
@@ -977,20 +1002,34 @@ mod tests {
     }
 
     #[test]
-    fn builds_review_url_only_on_the_configured_github_origin() {
+    fn builds_proxy_review_url_from_the_canonical_path() {
         let url = github_review_url(
-            "https://api.github.com",
+            "https://proxy.example/api/v3",
             "https://api.github.com/repos/owner/renamed/pulls/7",
+            7,
         )
-        .expect("same-origin pull request URL");
+        .expect("canonical pull request path");
         assert_eq!(
-            url.as_str(),
-            "https://api.github.com/repos/owner/renamed/pulls/7/reviews"
+            url,
+            "https://proxy.example/api/v3/repos/owner/renamed/pulls/7/reviews"
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_or_mismatched_canonical_pull_paths() {
+        assert!(
+            github_review_url(
+                "https://proxy.example/api/v3",
+                "https://api.github.com/repos/owner/repo/issues/7",
+                7,
+            )
+            .is_err()
         );
         assert!(
             github_review_url(
                 "https://api.github.com",
-                "https://example.com/repos/owner/repo/pulls/7",
+                "https://api.github.com/repos/owner/repo/pulls/8",
+                7,
             )
             .is_err()
         );
@@ -1185,32 +1224,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn posts_a_review_to_the_canonical_url_after_a_repository_rename() {
+    async fn posts_a_review_to_the_proxy_with_the_canonical_owner_after_a_rename() {
         let state = github_state();
         let app = Router::new()
             .route(
-                "/repos/owner/repo/pulls/42",
+                "/proxy/api/v3/repos/owner/repo/pulls/42",
                 get(|| async {
                     (
                         StatusCode::MOVED_PERMANENTLY,
-                        [(header::LOCATION, "/repos/owner/renamed-repo/pulls/42")],
+                        [(header::LOCATION, "/github/repos/owner/renamed-repo/pulls/42")],
                     )
                 }),
             )
             .route(
-                "/repos/{owner}/{repo}/pulls/{number}",
-                get(mock_pull_request),
+                "/github/repos/owner/renamed-repo/pulls/42",
+                get(|| async {
+                    Json(json!({
+                        "url":"https://api.github.com/repos/owner/renamed-repo/pulls/42",
+                        "title":"Review title",
+                        "body":"Review these changes",
+                        "head":{"sha":"commit-sha"},
+                    }))
+                }),
             )
             .route(
-                "/repos/{owner}/{repo}/pulls/{number}/files",
+                "/proxy/api/v3/repos/owner/repo/pulls/42/files",
                 get(mock_pull_files),
             )
             .route(
-                "/repos/{owner}/{repo}/pulls/{number}/reviews",
+                "/proxy/api/v3/repos/owner/renamed-repo/pulls/42/reviews",
                 post(mock_create_review),
             )
             .with_state(state.clone());
         let (github_url, github_server) = mock_server(app).await;
+        let github_api_url = format!("{github_url}/proxy/api/v3");
         let reply = r#"{"summary":"Review after rename.","comments":[]}"#;
         let (model_url, _, model_server) = mock_model(reply).await;
         let github_client = client();
@@ -1221,7 +1268,7 @@ mod tests {
         };
         let review = review_pull(
             &clients,
-            &github_url,
+            &github_api_url,
             "github-token",
             &parse_reference("owner/repo#42").expect("reference"),
             &mock_provider(&model_url),
@@ -1233,7 +1280,7 @@ mod tests {
 
         assert_eq!(
             state.review_paths.lock().await.as_slice(),
-            ["/repos/owner/renamed-repo/pulls/42/reviews"]
+            ["/proxy/api/v3/repos/owner/renamed-repo/pulls/42/reviews"]
         );
         let posted = state.reviews.lock().await;
         assert_eq!(posted.len(), 1);
