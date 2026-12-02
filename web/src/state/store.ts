@@ -433,6 +433,7 @@ export type TypecheckItem = {
   command: string;
   count: number;
   lines: string[];
+  skipped?: boolean;
 };
 
 /** The chat key of the bot a teammate message names (`ref`, a profile as the bridge that read it knows it), when that
@@ -1911,6 +1912,7 @@ function reduceEvent(state: AppState, ev: BridgeEvent, now: number): AppState {
           command: ev.command,
           count: ev.count,
           lines: ev.lines,
+          skipped: ev.skipped,
         };
         return withItems(c, [...c.items, item]);
       });

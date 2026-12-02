@@ -2950,6 +2950,7 @@ fn translate_core_event(
             value["command"] = source.get("command").cloned().unwrap_or(Value::Null);
             value["count"] = source.get("count").cloned().unwrap_or(Value::Null);
             value["lines"] = source.get("lines").cloned().unwrap_or_else(|| json!([]));
+            value["skipped"] = source.get("skipped").cloned().unwrap_or(Value::Bool(false));
             vec![value]
         }
         "goal" => {

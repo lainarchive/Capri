@@ -1205,7 +1205,7 @@ export type BridgeEvent =
       event: "thread.auto_message";
       message: { id: string; role: "user"; content: string; created_at: number; auto: true };
     })
-  | (EventBase & { event: "thread.diagnostics"; command: string; count: number; lines: string[] })
+  | (EventBase & { event: "thread.diagnostics"; command: string; count: number; lines: string[]; skipped?: boolean })
   | (EventBase & { event: "thread.goal"; goal: ThreadGoal | null })
   /** What Hermes now says of the chat's lost turns (`session.info`'s `pending`): one discarded elsewhere, or a new one. */
   | (EventBase & { event: "chat.lost"; lost: LostTurn[] })

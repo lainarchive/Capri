@@ -6590,6 +6590,26 @@ fn goal_complete(content: &str) -> bool {
     content.lines().any(|line| line.trim() == "GOAL COMPLETE")
 }
 
+async fn record_check_skipped(
+    state: &AppState,
+    thread_id: &str,
+    command: &str,
+    sender: &UnboundedSender<String>,
+) {
+    let message = "Check skipped: needs Medium or High autonomy";
+    let mut stored = state.store.state.lock().await;
+    if let Some(thread) = stored.threads.iter_mut().find(|thread| thread.id == thread_id)
+        && let Some(assistant) = thread.messages.iter_mut().rev().find(|message| message.role == "assistant")
+    {
+        assistant.notes.push(format!("{message}\nCommand: {command}"));
+        let _ = state.store.save(&stored).await;
+    }
+    emit(
+        sender,
+        json!({"type":"diagnostics","command":command,"count":0,"lines":[],"skipped":true}),
+    );
+}
+
 async fn post_turn(
     state: &AppState,
     thread_id: &str,
@@ -6613,6 +6633,8 @@ async fn post_turn(
         .rev()
         .find(|message| message.role == "assistant");
     let final_content = final_assistant.map(|message| message.content.as_str()).unwrap_or("");
+    let can_run_project_checks =
+        matches!(thread.autonomy, Autonomy::Medium | Autonomy::High);
 
     if let (Some(automation_id), Some(message)) = (
         thread.automation_id.as_deref(),
@@ -6645,6 +6667,10 @@ async fn post_turn(
             .filter(|check| !check.trim().is_empty());
         let command = configured.or_else(|| detect_project_check(Path::new(project_dir)));
         if let Some(command) = command {
+            if !can_run_project_checks {
+                record_check_skipped(state, thread_id, &command, sender).await;
+                return PostTurnResult::None;
+            }
             let output = run_project_command_for_thread_with_timeout(
                 state,
                 &thread,
@@ -6712,6 +6738,10 @@ async fn post_turn(
     };
     goal.turns = goal.turns.saturating_add(1);
     let result = if let Some(check) = goal.check.as_deref().filter(|check| !check.trim().is_empty()) {
+        if !can_run_project_checks {
+            record_check_skipped(state, thread_id, check, sender).await;
+            return PostTurnResult::None;
+        }
         let output = if let Some(project_dir) = thread.project_dir.as_deref() {
             run_project_command_for_thread_with_timeout(
                 state,
@@ -7207,6 +7237,82 @@ mod tests {
         let stored = state.store.state.lock().await;
         assert_eq!(stored.threads[0].goal.as_ref().unwrap().turns, 0);
         assert_eq!(stored.threads[0].check_rounds, 1);
+    }
+
+    #[tokio::test]
+    async fn post_turn_skips_typecheck_below_medium_autonomy() {
+        let project = tempfile::tempdir().expect("project");
+        let (_data, state, mut thread) =
+            test_post_turn_state(Some(project.path()), "still working").await;
+        thread.check_loop = true;
+        thread.autonomy = Autonomy::Low;
+        {
+            let mut stored = state.store.state.lock().await;
+            stored.threads[0] = thread.clone();
+            stored.project_scripts.insert(
+                project.path().to_string_lossy().into_owned(),
+                crate::store::ProjectScripts {
+                    setup: String::new(),
+                    run: String::new(),
+                    check: Some("cargo --version".into()),
+                },
+            );
+        }
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let result = post_turn(
+            &state,
+            &thread.id,
+            vec!["src/main.rs".into()],
+            &sender,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(result, PostTurnResult::None));
+        let event: Value = serde_json::from_str(&receiver.recv().await.expect("diagnostic"))
+            .expect("diagnostic JSON");
+        assert_eq!(event["skipped"], true);
+        assert_eq!(event["lines"], json!([]));
+        assert!(
+            state.store.state.lock().await.threads[0].messages[0]
+                .notes
+                .iter()
+                .any(|note| note.contains("Check skipped: needs Medium or High autonomy"))
+        );
+    }
+
+    #[tokio::test]
+    async fn post_turn_skips_goal_check_below_medium_autonomy() {
+        let project = tempfile::tempdir().expect("project");
+        let (_data, state, mut thread) =
+            test_post_turn_state(Some(project.path()), "still working").await;
+        thread.check_loop = false;
+        thread.autonomy = Autonomy::Low;
+        thread.goal = Some(crate::store::Goal {
+            objective: "finish the feature".into(),
+            check: Some("cargo --version".into()),
+            max_turns: 20,
+            turns: 0,
+            status: crate::store::GoalStatus::Active,
+            last_check: None,
+        });
+        state.store.state.lock().await.threads[0] = thread.clone();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let result = post_turn(
+            &state,
+            &thread.id,
+            Vec::new(),
+            &sender,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(result, PostTurnResult::None));
+        let event: Value = serde_json::from_str(&receiver.recv().await.expect("diagnostic"))
+            .expect("diagnostic JSON");
+        assert_eq!(event["skipped"], true);
+        let stored = state.store.state.lock().await;
+        let goal = stored.threads[0].goal.as_ref().expect("goal");
+        assert_eq!(goal.status, crate::store::GoalStatus::Active);
+        assert_eq!(goal.turns, 0);
     }
 
     #[tokio::test]

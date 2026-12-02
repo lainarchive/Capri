@@ -29,4 +29,13 @@ describe("typecheck card", () => {
     );
     expect(html).toContain("Typecheck clean ✓");
   });
+
+  it("labels a check skipped for low autonomy", () => {
+    const html = renderToStaticMarkup(
+      <TypecheckCard
+        item={{ kind: "typecheck", id: "check-3", ts: 1, command: "cargo check", count: 0, lines: [], skipped: true }}
+      />,
+    );
+    expect(html).toContain("Check skipped: needs Medium or High autonomy");
+  });
 });
