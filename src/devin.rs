@@ -13,7 +13,7 @@ const API_BASE: &str = "https://api.devin.ai";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const PAGE_SIZE: &str = "100";
 const MAX_PAGES: usize = 20;
-const REJECTED_KEY: &str = "Devin rejected the API key (needs a personal access token or service user that can view and message this session)";
+const REJECTED_KEY: &str = "Devin rejected the API key (401). Check that it's a current personal access token or service-user key.";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct SessionMessage {
@@ -160,7 +160,12 @@ async fn list_messages_at(
             request = request.query(&[("after", cursor)]);
         }
         let response = request.send().await?;
-        ensure_success(response.status())?;
+        let response = ensure_success(
+            response,
+            settings,
+            "ViewOrgSessions (or view access to this session)",
+        )
+        .await?;
         let page: Page = response.json().await?;
         items.extend(page.items);
         end_cursor.clone_from(&page.end_cursor);
@@ -198,14 +203,58 @@ async fn send_message_at(
         .json(&SendMessage { message })
         .send()
         .await?;
-    ensure_success(response.status())
+    ensure_success(response, settings, "ManageOrgSessions").await?;
+    Ok(())
 }
 
-fn ensure_success(status: StatusCode) -> Result<()> {
+async fn ensure_success(
+    response: reqwest::Response,
+    settings: &DevinSettings,
+    needs: &str,
+) -> Result<reqwest::Response> {
+    let status = response.status();
     if status.is_success() {
-        Ok(())
+        Ok(response)
     } else if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-        Err(Error::Upstream(REJECTED_KEY.into()))
+        let detail = response
+            .json::<Value>()
+            .await
+            .ok()
+            .and_then(|body| {
+                body.get("detail")
+                    .and_then(Value::as_str)
+                    .filter(|detail| !detail.is_empty())
+                    .or_else(|| {
+                        body.get("message")
+                            .and_then(Value::as_str)
+                            .filter(|message| !message.is_empty())
+                    })
+                    .map(str::to_owned)
+            })
+            .map(|detail| {
+                let detail = if settings.api_key.is_empty() {
+                    detail
+                } else {
+                    detail.replace(&settings.api_key, "[REDACTED]")
+                };
+                detail.chars().take(200).collect::<String>()
+            });
+        let message = if status == StatusCode::UNAUTHORIZED {
+            REJECTED_KEY.to_owned()
+        } else {
+            let bot_hint = if conversation_id(settings).starts_with("bot-") {
+                " — or paste the conversation's devin- session ID instead of the bot ID"
+            } else {
+                ""
+            };
+            format!(
+                "Devin refused access (403): the key needs {needs} in {}{}.",
+                settings.org_id, bot_hint,
+            )
+        };
+        Err(Error::Upstream(
+            detail.map_or(message.clone(), |detail| format!("{message}: {detail}")),
+        ))
     } else if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
         Err(Error::ConversationChanged)
     } else {
@@ -364,7 +413,103 @@ mod tests {
         let result = list_messages_at(&test_client(), &base, &settings(), None).await;
 
         task.abort();
-        assert!(matches!(result, Err(Error::Upstream(message)) if message == REJECTED_KEY));
+        assert!(
+            matches!(result, Err(Error::Upstream(message)) if message == "Devin rejected the API key (401). Check that it's a current personal access token or service-user key.")
+        );
+    }
+
+    #[tokio::test]
+    async fn maps_forbidden_to_permission_error_with_bot_id_hint() {
+        let app = Router::new().route(
+            "/v3/organizations/org-abc/sessions/bot-abc/messages",
+            get(|| async { StatusCode::FORBIDDEN }),
+        );
+        let (base, task) = mock_server(app).await;
+        let config = DevinSettings {
+            session_id: String::new(),
+            ..settings()
+        };
+
+        let result = list_messages_at(&test_client(), &base, &config, None).await;
+
+        task.abort();
+        let expected = "Devin refused access (403): the key needs ViewOrgSessions (or view access to this session) in org-abc — or paste the conversation's devin- session ID instead of the bot ID.";
+        assert!(matches!(result, Err(Error::Upstream(message)) if message == expected));
+    }
+
+    #[tokio::test]
+    async fn maps_forbidden_to_permission_error_without_bot_id_hint() {
+        let app = Router::new().route(
+            "/v3/organizations/org-abc/sessions/devin-xyz/messages",
+            post(|| async { StatusCode::FORBIDDEN }),
+        );
+        let (base, task) = mock_server(app).await;
+
+        let result = send_message_at(&test_client(), &base, &settings(), "hello").await;
+
+        task.abort();
+        let expected = "Devin refused access (403): the key needs ManageOrgSessions in org-abc.";
+        assert!(matches!(result, Err(Error::Upstream(message)) if message == expected));
+    }
+
+    #[tokio::test]
+    async fn appends_truncated_detail_or_message_without_echoing_the_api_key() {
+        for (field, status, send) in [
+            ("detail", StatusCode::UNAUTHORIZED, false),
+            ("message", StatusCode::FORBIDDEN, true),
+        ] {
+            let config = settings();
+            let detail = format!("Access denied for {} {}", config.api_key, "x".repeat(220));
+            let mut body = json!({});
+            body[field] = json!(detail);
+            let path = "/v3/organizations/org-abc/sessions/devin-xyz/messages";
+            let app = if send {
+                Router::new().route(
+                    path,
+                    post(move || {
+                        let body = body.clone();
+                        async move { (status, Json(body)) }
+                    }),
+                )
+            } else {
+                Router::new().route(
+                    path,
+                    get(move || {
+                        let body = body.clone();
+                        async move { (status, Json(body)) }
+                    }),
+                )
+            };
+            let (base, task) = mock_server(app).await;
+            let error = if send {
+                send_message_at(&test_client(), &base, &config, "hello")
+                    .await
+                    .expect_err("forbidden response")
+            } else {
+                list_messages_at(&test_client(), &base, &config, None)
+                    .await
+                    .expect_err("unauthorized response")
+            };
+            task.abort();
+
+            let base_message = if status == StatusCode::UNAUTHORIZED {
+                REJECTED_KEY.to_owned()
+            } else {
+                "Devin refused access (403): the key needs ManageOrgSessions in org-abc."
+                    .to_owned()
+            };
+            let safe_detail = detail
+                .replace(&config.api_key, "[REDACTED]")
+                .chars()
+                .take(200)
+                .collect::<String>();
+            let message = match error {
+                Error::Upstream(message) => message,
+                other => panic!("unexpected error: {other:?}"),
+            };
+            assert_eq!(message, format!("{base_message}: {safe_detail}"));
+            assert!(!message.contains(&config.api_key));
+        }
     }
 
     #[tokio::test]
