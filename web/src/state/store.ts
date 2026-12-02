@@ -604,6 +604,7 @@ export interface Look {
   missionControl: boolean;
   reviewMode: boolean;
   commandPalette: boolean;
+  reduceTransparency: boolean | null;
   /** "default" (the palette's own gradient), a built-in wallpaper id, or "custom" (an imported image). */
   background: string;
 }
@@ -832,7 +833,7 @@ const emptyChat = (): Chat => ({
   turnSeq: 0,
 });
 
-const DEFAULT_LOOK: Look = { palette: "tahoe", bubbles: "soft", text: "small", layout: "omher", missionControl: true, reviewMode: true, commandPalette: true, background: "default" };
+const DEFAULT_LOOK: Look = { palette: "tahoe", bubbles: "soft", text: "small", layout: "omher", missionControl: true, reviewMode: true, commandPalette: true, background: "default", reduceTransparency: null };
 
 function readStoreItem(key: string): string | null {
   try {
@@ -872,6 +873,7 @@ function readLook(): Look {
       reviewMode: v.reviewMode !== false,
       commandPalette: v.commandPalette !== false,
       background: isBackgroundId(v.background) ? v.background : DEFAULT_LOOK.background,
+      reduceTransparency: typeof v.reduceTransparency === "boolean" ? v.reduceTransparency : DEFAULT_LOOK.reduceTransparency,
     };
   } catch {
     return { ...DEFAULT_LOOK };
@@ -4387,7 +4389,7 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       // /usage and /status during the thread's turn: at once, nothing queued (runNow)
       if (runNow(key, bot, t, thread)) return false;
       // typed while the thread's turn runs: the same steer queue as the main chat (held, ↵ ↓ × buttons, sent in order)
-      if (holdIfBusy(key, id, { text: t, wire: t }, { type: "local.user", bot: key, id, text: t, now: now() })) return false;
+      if (holdIfBusy(key, id, { text: t, wire: t }, { type: "local.user", bot: key, id, text: t, now: now() })) return true;
       dispatch({ type: "local.user", bot: key, id, text: t, now: now() });
       const row = (state.threads[bot] ?? []).find((r) => r.thread === thread);
       // the row reads the first words at once; Hermes' own title replaces them when it lands
