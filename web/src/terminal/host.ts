@@ -60,7 +60,7 @@ export interface ShellHost {
   /** `resume` (a Shell row with `link`, or a bottom-panel pane with its key `panel`, `panel-<n>`; Settings › Terminal
    *  "Programs may ask to restart" on): its shell gets an `OSC7577_TOKEN` the page never sees; `true` also brings back
    *  the program that row or pane kept, once. A panel key gives the shell no variable. */
-  start(cwd: string | null, cols: number, rows: number, onData: (d: Uint8Array | string) => void, onExit: (code: number | null) => void, shell?: string, link?: string, resume?: boolean, panel?: string): Promise<ShellStarted>;
+  start(cwd: string | null, cols: number, rows: number, onData: (d: Uint8Array | string) => void, onExit: (code: number | null) => void, shell?: string, link?: string, resume?: boolean, panel?: string, port?: number | null): Promise<ShellStarted>;
   /** Program Resume after omher started: the rows (link ids) that came back paused and the panel panes put back
    *  (`panel-<n>`) keep their records, every other record goes; [key, program name] for each kept one. */
   resumeRecords(keep: string[]): Promise<[string, string][]>;
@@ -86,7 +86,7 @@ export interface ShellHost {
 class TauriShellHost implements ShellHost {
   readonly kind = "tauri" as const;
   private core = () => import("@tauri-apps/api/core");
-  async start(cwd: string | null, cols: number, rows: number, onData: (d: Uint8Array) => void, onExit: (c: number | null) => void, shell?: string, link?: string, resume?: boolean, panel?: string) {
+  async start(cwd: string | null, cols: number, rows: number, onData: (d: Uint8Array) => void, onExit: (c: number | null) => void, shell?: string, link?: string, resume?: boolean, panel?: string, port?: number | null) {
     const { invoke, Channel } = await this.core();
     const data = new Channel<ArrayBuffer>();
     data.onmessage = (b) => onData(new Uint8Array(b));
@@ -96,7 +96,7 @@ class TauriShellHost implements ShellHost {
     const key = link || panel;
     // shell integration (rule 67): read as the shell starts, so a change applies to shells started after it
     const integrate = readTermSettings().shellIntegration;
-    return invoke<ShellStarted>("shell_start", { cwd, shellId: shell || null, link: link || null, panel: (!link && panel) || null, resume: key && resume !== undefined ? resume : null, integrate, cols, rows, onData: data, onExit: exit });
+    return invoke<ShellStarted>("shell_start", { cwd, shellId: shell || null, link: link || null, panel: (!link && panel) || null, resume: key && resume !== undefined ? resume : null, integrate, port: port ?? null, cols, rows, onData: data, onExit: exit });
   }
   async resumeRecords(keep: string[]) {
     const { invoke } = await this.core();
@@ -241,7 +241,7 @@ export class MockShellHost implements ShellHost {
     saveMockResume(kept);
     return Object.entries(kept);
   }
-  async start(cwd: string | null, cols: number, rows: number, onData: (d: string) => void, onExit: (c: number | null) => void, shell?: string, link?: string, resume?: boolean, panel?: string) {
+  async start(cwd: string | null, cols: number, rows: number, onData: (d: string) => void, onExit: (c: number | null) => void, shell?: string, link?: string, resume?: boolean, panel?: string, _port?: number | null) {
     await learnThisHost();
     // as the shell does: the id is looked up in this computer's list again; one that is not there starts the default
     const list = await this.shells();

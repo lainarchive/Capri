@@ -398,6 +398,60 @@
   color: var(--quiet);
   font-size: 12px;
 }
+.thread-scripts {
+  position: relative;
+  flex: none;
+}
+.thread-scripts-popover {
+  position: absolute;
+  z-index: 10;
+  top: calc(100% + 6px);
+  right: 0;
+  display: grid;
+  width: min(320px, calc(100vw - 24px));
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--glass, var(--raise));
+  box-shadow: var(--shadow-pop);
+  backdrop-filter: blur(18px);
+}
+.thread-scripts-popover label {
+  display: grid;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.thread-scripts-popover textarea {
+  width: 100%;
+  resize: vertical;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  color: var(--body);
+  background: color-mix(in srgb, var(--glass, var(--raise)) 92%, transparent);
+  font: 12px/1.5 var(--mono);
+}
+.thread-setup-notice {
+  flex: none;
+  margin: 8px 12px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--accent);
+  border-radius: var(--r-sm);
+  color: var(--body);
+  background: var(--glass, var(--raise));
+  font-size: 12px;
+}
+.thread-setup-notice pre {
+  max-height: 120px;
+  margin: 6px 0 0;
+  overflow: auto;
+  color: var(--muted);
+  font: 11px/1.4 var(--mono);
+  white-space: pre-wrap;
+}
 /* a new thread's one empty line, in the timeline where "Say hi to <bot>" stands in a main chat (it used to sit above
    the composer while "Say hi" stayed at the top: two different empty lines in one view) */
 .thread > .th-empty {

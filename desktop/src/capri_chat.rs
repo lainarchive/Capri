@@ -132,13 +132,15 @@ fn allowed_query(route: &str, query: &str) -> bool {
     if route.starts_with("/api/threads/") && route.ends_with("/raw") {
         return query.starts_with("path=") && !query.contains('&');
     }
-    if route != "/api/devin/messages" {
-        return false;
-    }
-    let Some(cursor) = query.strip_prefix("after=") else {
+    let value = match route {
+        "/api/devin/messages" => query.strip_prefix("after="),
+        "/api/projects/scripts" => query.strip_prefix("project="),
+        _ => None,
+    };
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
         return false;
     };
-    let bytes = cursor.as_bytes();
+    let bytes = value.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
         let byte = bytes[index];
@@ -844,9 +846,18 @@ mod tests {
         assert!(super::api_path_allowed("/api/providers"));
         assert!(super::api_path_allowed("/api/devin/messages?after=cursor-1"));
         assert!(super::api_path_allowed("/api/devin/messages?after=cursor%3D1"));
+        assert!(super::api_path_allowed(
+            "/api/projects/scripts?project=%2Fhome%2Fuser%2Fproject"
+        ));
         assert!(!super::api_path_allowed("/api/devin/messages?after=one&after=two"));
         assert!(!super::api_path_allowed("/api/providers?after=cursor"));
         assert!(!super::api_path_allowed("/api/devin/messages?after=%xx"));
+        assert!(!super::api_path_allowed(
+            "/api/projects/scripts?project=%xx"
+        ));
+        assert!(!super::api_path_allowed(
+            "/api/projects/scripts?project=%2Fhome%2Fuser%2Fproject&extra=1"
+        ));
     }
 
     #[tokio::test]

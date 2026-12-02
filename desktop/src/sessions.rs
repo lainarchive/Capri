@@ -1243,12 +1243,26 @@ impl Sessions {
     /// leaves the store before the shell starts, and the line that brings it back comes with the answer
     /// ([`crate::program_resume::typed_line`]: omher's own program and a one-use launch file, never the command).
     /// `integrate`: load omher's shell integration ([`crate::shell_init`]) when the shell is one it knows.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn start_shell_resumable<F>(&self, cwd: Option<&str>, shell: Option<&str>, link: Option<&str>, resume: Option<ShellResume>, integrate: bool, home: &Path, cols: u16, rows: u16, sink: F) -> Result<ShellStart, String>
     where
         F: FnMut(Output) + Send + 'static,
     {
-        let env = terminal_env("shell", link)?;
+        self.start_shell_resumable_with_port(cwd, shell, link, resume, integrate, home, cols, rows, None, sink)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_shell_resumable_with_port<F>(&self, cwd: Option<&str>, shell: Option<&str>, link: Option<&str>, resume: Option<ShellResume>, integrate: bool, home: &Path, cols: u16, rows: u16, port: Option<u16>, sink: F) -> Result<ShellStart, String>
+    where
+        F: FnMut(Output) + Send + 'static,
+    {
+        let mut env = terminal_env("shell", link)?;
+        if let Some(port) = port {
+            let port = port.to_string();
+            env.push(("CAPRI_PORT".into(), port.clone()));
+            env.push(("PORT".into(), port));
+        }
         let etc_shells = std::fs::read_to_string("/etc/shells").unwrap_or_default();
         let (argv, missing) = shell_argv_for(shell, &host_env, &etc_shells, is_program_file, Os::current())?;
         let at = shell_cwd(cwd, home);

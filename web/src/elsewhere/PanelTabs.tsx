@@ -764,6 +764,7 @@ export function GitWorkspace({
   reviewLayout = false,
   onPreviewFile,
   onComment,
+  headerExtra,
 }: {
   status: GitStatus;
   compareUrl: string | null;
@@ -776,6 +777,7 @@ export function GitWorkspace({
   reviewLayout?: boolean;
   onPreviewFile?: (path: string) => void;
   onComment?: (path: string, side: "old" | "new", line: number, lineText: string, comment: string) => void;
+  headerExtra?: ReactNode;
 }) {
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
@@ -852,6 +854,7 @@ export function GitWorkspace({
         <span className="codex-chip git-branch">{status.branch}</span>
         <span>{t("pn.files", { n: status.files.length })} <i>+{totals.added}</i> <i>−{totals.removed}</i></span>
         {actions(true)}
+        {headerExtra}
       </header>
       {error && <div className="git-error" role="alert">{error}</div>}
       <div className="git-review-grid">

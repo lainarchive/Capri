@@ -334,11 +334,23 @@ pub async fn stream_chat(
     cwd: Option<&Path>,
     on_delta: impl FnMut(String),
 ) -> Result<String> {
+    stream_chat_with_port(client, provider, model, messages, cwd, None, on_delta).await
+}
+
+pub async fn stream_chat_with_port(
+    client: &reqwest::Client,
+    provider: &Provider,
+    model: &str,
+    messages: &[ChatMessage],
+    cwd: Option<&Path>,
+    port: Option<u16>,
+    on_delta: impl FnMut(String),
+) -> Result<String> {
     match provider.kind {
         ProviderKind::Openai | ProviderKind::Anthropic => {
             stream_http_chat(client, provider, model, messages, on_delta).await
         }
-        ProviderKind::Cli => stream_cli_chat(provider, messages, cwd, on_delta).await,
+        ProviderKind::Cli => stream_cli_chat(provider, messages, cwd, port, on_delta).await,
     }
 }
 
@@ -1420,6 +1432,7 @@ async fn stream_cli_chat(
     provider: &Provider,
     messages: &[ChatMessage],
     cwd: Option<&Path>,
+    port: Option<u16>,
     on_delta: impl FnMut(String),
 ) -> Result<String> {
     let preset_id = provider
@@ -1434,6 +1447,7 @@ async fn stream_cli_chat(
         preset.arguments,
         &prompt,
         cwd,
+        port,
         on_delta,
         None,
     )
@@ -1524,6 +1538,7 @@ async fn run_cli_command(
     arguments: &[&str],
     prompt: &str,
     cwd: Option<&Path>,
+    port: Option<u16>,
     mut on_delta: impl FnMut(String),
     api_key: Option<&str>,
 ) -> Result<String> {
@@ -1547,6 +1562,9 @@ async fn run_cli_command(
         .kill_on_drop(true);
     if let Some(directory) = cwd.filter(|directory| directory.is_dir()) {
         command.current_dir(directory);
+    }
+    if let Some(port) = port {
+        command.env("CAPRI_PORT", port.to_string()).env("PORT", port.to_string());
     }
     #[cfg(windows)]
     command.env("PATH", crate::command_path::child_search_path(None));
@@ -2105,6 +2123,7 @@ mod tests {
             &["-c", "printf 'streamed'; printf 'failure' >&2; exit 0"],
             "prompt",
             None,
+            None,
             |text| {
                 let _ = sender.send(text);
             },
@@ -2120,11 +2139,25 @@ mod tests {
             &["-c", "printf 'failed' >&2; exit 7"],
             "prompt",
             None,
+            None,
             |_| {},
             None,
         )
         .await
         .expect_err("nonzero exit");
         assert!(error.to_string().contains("failed"));
+
+        let ports = run_cli_command(
+            "sh",
+            &["-c", "printf '%s:%s' \"$CAPRI_PORT\" \"$PORT\""],
+            "prompt",
+            None,
+            Some(43123),
+            |_| {},
+            None,
+        )
+        .await
+        .expect("CLI provider process");
+        assert_eq!(ports, "43123:43123");
     }
 }

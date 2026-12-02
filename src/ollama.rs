@@ -140,17 +140,33 @@ fn validate_model_name(model: &str) -> Result<()> {
 }
 
 fn upsert_provider(stored: &mut State, models: Vec<String>) -> Provider {
+    upsert_openai_provider(
+        stored,
+        OLLAMA_ID,
+        "Ollama",
+        OLLAMA_BASE_URL,
+        models,
+    )
+}
+
+pub(crate) fn upsert_openai_provider(
+    stored: &mut State,
+    id: &str,
+    name: &str,
+    base_url: &str,
+    models: Vec<String>,
+) -> Provider {
     let mut provider = stored
         .providers
         .iter()
-        .find(|provider| provider.id == OLLAMA_ID)
+        .find(|provider| provider.id == id)
         .cloned()
         .unwrap_or(Provider {
-            id: OLLAMA_ID.into(),
+            id: id.into(),
             kind: ProviderKind::Openai,
-            name: "Ollama".into(),
+            name: name.into(),
             enabled: true,
-            base_url: Some(OLLAMA_BASE_URL.into()),
+            base_url: Some(base_url.into()),
             api_key: None,
             models: Vec::new(),
             prices: BTreeMap::new(),
@@ -169,15 +185,15 @@ fn upsert_provider(stored: &mut State, models: Vec<String>) -> Provider {
         })
         .collect();
     provider.kind = ProviderKind::Openai;
-    provider.name = "Ollama".into();
-    provider.base_url = Some(OLLAMA_BASE_URL.into());
+    provider.name = name.into();
+    provider.base_url = Some(base_url.into());
     provider.api_key = None;
     provider.models = models;
     provider.prices = prices.clone();
     provider.cli = None;
-    stored.providers.retain(|candidate| candidate.id != OLLAMA_ID);
+    stored.providers.retain(|candidate| candidate.id != id);
     stored.providers.push(provider.clone());
-    stored.model_prices.insert(OLLAMA_ID.into(), prices);
+    stored.model_prices.insert(id.into(), prices);
     provider
 }
 

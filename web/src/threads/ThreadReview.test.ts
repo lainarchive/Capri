@@ -3,9 +3,18 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { GitWorkspace } from "../elsewhere/PanelTabs";
 import { DiffView } from "../chat/activity/Work";
-import { loadThreadReview, parseReviewDiff } from "./ThreadReview";
+import { loadThreadReview, parseReviewDiff, scriptsProjectPath } from "./ThreadReview";
 
 describe("thread review", () => {
+  it("uses the repository path for worktree scripts and falls back to the thread cwd", () => {
+    expect(scriptsProjectPath({ cwd: "/repo/worktree" })).toBe("/repo/worktree");
+    expect(scriptsProjectPath({
+      cwd: "/repo/worktree",
+      worktree: { repo: "/repo", branch: "feature", path: "/repo/worktree", base: "abc" },
+    })).toBe("/repo");
+    expect(scriptsProjectPath(undefined)).toBeUndefined();
+  });
+
   it("loads status and the first file diff from git operations", async () => {
     const status = vi.fn().mockResolvedValue({ branch: "work", ahead: 0, files: [{ path: "src/a.ts", status: " M", added: 2, removed: 1 }] });
     const diff = vi.fn().mockResolvedValue({ diff: "+new" });

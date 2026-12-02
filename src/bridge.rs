@@ -1802,6 +1802,7 @@ async fn thread_list(
                 "auto_approve":thread.auto_approve,
                 "shared":thread.shared,
                 "worktree":thread.worktree,
+                "port":thread.port,
                 "compare_group":thread.compare_group,
                 "provider":route.map(|route| route.provider_id.clone()).unwrap_or_default(),
                 "model":route.map(|route| route.model.clone()).unwrap_or_default(),
@@ -1812,6 +1813,11 @@ async fn thread_list(
         })
         .collect::<Vec<_>>();
     Ok(json!({"threads":threads}))
+}
+
+fn allocate_thread_port() -> std::io::Result<u16> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    Ok(listener.local_addr()?.port())
 }
 
 async fn thread_create(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
@@ -1854,10 +1860,19 @@ async fn thread_create(state: &AppState, request: &Value) -> Result<Value, Bridg
         .to_owned();
     let mut thread = Thread::new(title, project_dir, route);
     thread.agent_id = Some(agent.id);
+    let mut setup_task = None;
     if request.get("worktree").and_then(Value::as_bool) == Some(true) {
         let Some(project_dir) = thread.project_dir.as_deref() else {
             return Err(("bad_request", "This folder isn't a git repository.".into()));
         };
+        let canonical_project = std::fs::canonicalize(project_dir).map_err(|error| {
+            ("bad_request", format!("Project folder could not be resolved: {error}"))
+        })?;
+        let scripts = stored
+            .project_scripts
+            .get(&canonical_project.to_string_lossy().into_owned())
+            .cloned()
+            .unwrap_or_default();
         let worktree = crate::git::create_worktree(
             state.store.data_dir(),
             std::path::Path::new(project_dir),
@@ -1875,8 +1890,19 @@ async fn thread_create(state: &AppState, request: &Value) -> Result<Value, Bridg
                     .to_owned(),
             )
         })?;
+        let port = allocate_thread_port()
+            .map_err(|error| ("internal", format!("Could not assign a project port: {error}")))?;
+        let worktree_path = worktree.path.clone();
         thread.project_dir = Some(worktree.path.clone());
         thread.worktree = Some(worktree);
+        thread.port = Some(port);
+        if !scripts.setup.trim().is_empty() {
+            thread.setup_notice = Some(crate::store::SetupNotice {
+                status: "Setup running".into(),
+                output: String::new(),
+            });
+            setup_task = Some((thread.id.clone(), worktree_path, port, scripts.setup));
+        }
     }
     let model = thread
         .route
@@ -1899,6 +1925,7 @@ async fn thread_create(state: &AppState, request: &Value) -> Result<Value, Bridg
         "auto_approve":thread.auto_approve,
         "shared":thread.shared,
         "worktree":thread.worktree,
+        "port":thread.port,
         "message_count":0,
         "preview":"",
         "last":thread.updated_at as f64 / 1000.0,
@@ -1912,6 +1939,39 @@ async fn thread_create(state: &AppState, request: &Value) -> Result<Value, Bridg
         .save(&stored)
         .await
         .map_err(|error| ("internal", error.to_string()))?;
+    if let Some((thread_id, project_dir, port, command)) = setup_task {
+        let store = state.store.clone();
+        tokio::spawn(async move {
+            let result = crate::api::run_project_command_with_timeout(
+                &project_dir,
+                &command,
+                Some(port),
+                std::time::Duration::from_secs(10 * 60),
+            )
+            .await;
+            let (status, output) = match result {
+                Ok(output) => ("Setup finished", output),
+                Err(error) => ("Setup failed", error.to_string()),
+            };
+            let output = output
+                .lines()
+                .rev()
+                .take(40)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut stored = store.state.lock().await;
+            if let Some(thread) = stored.threads.iter_mut().find(|thread| thread.id == thread_id) {
+                thread.setup_notice = Some(crate::store::SetupNotice {
+                    status: status.into(),
+                    output,
+                });
+                let _ = store.save(&stored).await;
+            }
+        });
+    }
     Ok(row)
 }
 
@@ -3108,6 +3168,11 @@ mod tests {
 
     use super::*;
     use crate::{provider::ProviderKind, store::Provider};
+
+    #[test]
+    fn worktree_port_allocator_returns_a_nonzero_port() {
+        assert_ne!(allocate_thread_port().expect("worktree port"), 0);
+    }
 
     #[test]
     fn plugin_id_is_separate_from_the_request_correlation_id() {
@@ -4345,6 +4410,17 @@ mod tests {
         tokio::fs::write(project.path().join("readme.txt"), "base\n").await.expect("initial file");
         git(project.path(), &["add", "readme.txt"]).await;
         git(project.path(), &["commit", "-qm", "initial"]).await;
+        let project_key = std::fs::canonicalize(project.path())
+            .expect("canonical project path")
+            .to_string_lossy()
+            .into_owned();
+        state.store.state.lock().await.project_scripts.insert(
+            project_key,
+            crate::store::ProjectScripts {
+                setup: "echo setup-ok".into(),
+                run: String::new(),
+            },
+        );
 
         let created = thread_create(
             &state,
@@ -4354,11 +4430,34 @@ mod tests {
         .expect("worktree thread");
         let thread_id = created["thread"].as_str().expect("thread id");
         assert_eq!(created["cwd"], created["worktree"]["path"]);
+        let port = u16::try_from(created["port"].as_u64().expect("thread port"))
+            .expect("valid thread port");
+        assert_ne!(port, 0);
         assert!(created["worktree"]["branch"].as_str().is_some_and(|branch| branch.starts_with("capri/fix-the-parser-")));
         let stored = state.store.state.lock().await;
         let thread = stored.threads.iter().find(|thread| thread.id == thread_id).expect("thread stored");
         assert_eq!(thread.project_dir.as_deref(), created["worktree"]["path"].as_str());
+        assert_eq!(thread.port, Some(port));
         drop(stored);
+        let mut setup = None;
+        for _ in 0..100 {
+            let stored = state.store.state.lock().await;
+            if let Some(notice) = stored
+                .threads
+                .iter()
+                .find(|thread| thread.id == thread_id)
+                .and_then(|thread| thread.setup_notice.as_ref())
+                .filter(|notice| notice.status != "Setup running")
+            {
+                setup = Some((notice.status.clone(), notice.output.clone()));
+                break;
+            }
+            drop(stored);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(setup.is_some_and(|(status, output)| {
+            status == "Setup finished" && output.trim() == "setup-ok"
+        }));
         server.abort();
 
         let data = tempfile::tempdir().expect("non-git data directory");

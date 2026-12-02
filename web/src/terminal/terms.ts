@@ -183,7 +183,7 @@ function create([{ Terminal }, { FitAddon }]: Xterm, key: number, want: string |
 /** The history key of pane `key`. */
 const histKey = (key: number) => `panel-${key}`;
 
-async function start(key: number, p: PanelTerm, want: string | null, restored: boolean, gh?: { host: string | null }): Promise<void> {
+async function start(key: number, p: PanelTerm, want: string | null, restored: boolean, gh?: { host: string | null }, port?: number | null): Promise<void> {
   const host = getShellHost();
   // a tab put back after a restart shows what it showed before first, dimmed, under a divider
   if (restored) {
@@ -197,7 +197,7 @@ async function start(key: number, p: PanelTerm, want: string | null, restored: b
   // back once as its shell starts, as a resumed TERMINALS Shell row does. A gh sign-in tab is never told it may ask.
   const prog = readTermSettings().programResume ? restored : undefined;
   const begin = (onData: (d: Uint8Array | string) => void, onExit: (code: number | null) => void) =>
-    gh ? host.startGhLogin(gh.host, p.term.cols, p.term.rows, onData, onExit) : host.start(want, p.term.cols, p.term.rows, onData, onExit, undefined, undefined, prog, prog === undefined ? undefined : histKey(key));
+    gh ? host.startGhLogin(gh.host, p.term.cols, p.term.rows, onData, onExit) : host.start(want, p.term.cols, p.term.rows, onData, onExit, undefined, undefined, prog, prog === undefined ? undefined : histKey(key), port);
   void begin(
       (d) => {
         // acknowledged once drawn, in order: the shell reads no further ahead of the page than its credit
@@ -276,7 +276,7 @@ function typeResume(key: number, p: PanelTerm, id: number, line: string): void {
 }
 
 /** Put pane `key`'s terminal into `box` (made and its shell started the first time). Returns what takes it out. */
-export function attachTerm(key: number, want: string | null, box: HTMLElement, mode: "dark" | "light", restored = false, gh?: { host: string | null }): () => void {
+export function attachTerm(key: number, want: string | null, box: HTMLElement, mode: "dark" | "light", restored = false, gh?: { host: string | null }, port?: number | null): () => void {
   look = mode;
   let gone = false;
   let detach: (() => void) | null = null;
@@ -292,7 +292,7 @@ export function attachTerm(key: number, want: string | null, box: HTMLElement, m
     }
     applyLook(pt.term, termTheme(look, readTermSettings()), readTermSettings());
     refit(pt);
-    if (fresh) void start(key, pt, want, restored, gh);
+    if (fresh) void start(key, pt, want, restored, gh, port);
     const ro = new ResizeObserver(() => refit(pt));
     ro.observe(box);
     // and when its cells change size (the GPU renderer arrived after this fit, or went)

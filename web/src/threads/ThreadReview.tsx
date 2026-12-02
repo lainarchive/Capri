@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
+import { capriApi } from "../lib/capriApi";
 import { useStore } from "../state/store";
 import { GitWorkspace } from "../elsewhere/PanelTabs";
 import { t } from "../i18n";
-import type { GitStatus } from "../threads/types";
+import type { GitStatus, ThreadRow } from "../threads/types";
 import type { DiffFile } from "../lib/protocol";
 import { DiffView } from "../chat/activity/Work";
 import { DiffCommentBar } from "./DiffCommentBar";
@@ -26,9 +27,15 @@ export async function loadThreadReview(
   return { status: git, path: file?.path ?? null, diff: file ? parseReviewDiff(file.path, (await diff(file.path)).diff, file.status, file.added, file.removed) : null };
 }
 
+export function scriptsProjectPath(threadRow?: Pick<ThreadRow, "cwd" | "worktree">): string | undefined {
+  return threadRow?.worktree?.repo ?? threadRow?.cwd;
+}
+
 export function ThreadReview({ bot, thread }: { bot: string; thread: string }) {
   const s = useStore();
   const chat = s.chats[`fold:${bot}:${thread}`];
+  const threadRow = (s.threads[bot] ?? []).find((row) => row.thread === thread);
+  const scriptsProject = scriptsProjectPath(threadRow);
   const [status, setStatus] = useState<GitStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
@@ -61,6 +68,7 @@ export function ThreadReview({ bot, thread }: { bot: string; thread: string }) {
   return <div className="thread-review">
     <GitWorkspace status={status} compareUrl={compareUrl} reviewLayout
       selectedPath={selected} fileDiff={diff} onSelectFile={setSelected}
+      headerExtra={scriptsProject ? <ScriptsPopover project={scriptsProject} /> : undefined}
       onPreviewFile={(path) => { savePreviewUrl(bot, thread, path); s.setPanelTab("preview"); }}
       onComment={onComment}
       onRevert={async (path) => {
@@ -80,4 +88,42 @@ export function ThreadReview({ bot, thread }: { bot: string; thread: string }) {
     {error && <p role="status">{error}</p>}
     <DiffCommentBar bot={bot} thread={thread} />
   </div>;
+}
+
+function ScriptsPopover({ project }: { project: string }) {
+  const [open, setOpen] = useState(false);
+  const [setup, setSetup] = useState("");
+  const [run, setRun] = useState("");
+  const [message, setMessage] = useState("");
+  const load = async () => {
+    setOpen((value) => !value);
+    if (open) return;
+    try {
+      const scripts = await capriApi<{ setup: string; run: string }>("GET", `/api/projects/scripts?project=${encodeURIComponent(project)}`);
+      setSetup(scripts.setup);
+      setRun(scripts.run);
+      setMessage("");
+    } catch (reason) {
+      setMessage(reason instanceof Error ? reason.message : String(reason));
+    }
+  };
+  const save = async () => {
+    try {
+      await capriApi("PUT", `/api/projects/scripts?project=${encodeURIComponent(project)}`, { setup, run });
+      setMessage("Scripts saved.");
+    } catch (reason) {
+      setMessage(reason instanceof Error ? reason.message : String(reason));
+    }
+  };
+  return (
+    <div className="thread-scripts">
+      <button type="button" className="ui-btn" aria-expanded={open} onClick={() => void load()}>Scripts</button>
+      {open && <div className="thread-scripts-popover" role="dialog" aria-label="Worktree scripts">
+        <label>Setup<textarea value={setup} onChange={(event) => setSetup(event.target.value)} rows={3} /></label>
+        <label>Run<textarea value={run} onChange={(event) => setRun(event.target.value)} rows={3} /></label>
+        <button type="button" className="st-btn primary" onClick={() => void save()}>Save</button>
+        {message && <p role="status">{message}</p>}
+      </div>}
+    </div>
+  );
 }

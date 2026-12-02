@@ -466,6 +466,7 @@ async fn shell_start(
     panel: Option<String>,
     resume: Option<bool>,
     integrate: Option<bool>,
+    port: Option<u16>,
     cols: u16,
     rows: u16,
     on_data: Channel<InvokeResponseBody>,
@@ -487,7 +488,7 @@ async fn shell_start(
             }),
             _ => None,
         };
-        let started = sessions.start_shell_resumable(
+        let started = sessions.start_shell_resumable_with_port(
             cwd.as_deref(),
             shell_id.as_deref(),
             link.as_deref(),
@@ -496,6 +497,7 @@ async fn shell_start(
             &home,
             cols,
             rows,
+            port,
             move |ev| match ev {
                 Output::Data(b) => {
                     let _ = on_data.send(InvokeResponseBody::Raw(b));

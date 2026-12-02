@@ -20,6 +20,7 @@ export interface TermPane {
   want: string | null;
   /** the folder the shell started in, once it has */
   cwd: string | null;
+  port?: number | null;
   /** the folder its shell last reported (OSC 7): only names the pane, never kept or used to start a shell */
   said?: string;
   /** the CLI in the shell's foreground (`session-fg`), null for the shell itself */
@@ -38,6 +39,7 @@ export interface TermTab {
   want: string | null;
   /** the focused pane's folder, once its shell started */
   cwd: string | null;
+  port?: number | null;
   /** the folder the focused pane's shell last reported (OSC 7), for its name only */
   said?: string;
   /** the focused pane's foreground CLI */
@@ -62,6 +64,7 @@ export interface TermPanelState {
   active: number | null;
   /** where a new tab starts (setTerminalCwd); null: home */
   cwd: string | null;
+  port: number | null;
   /** bumped each time the panel opens or a tab or pane is picked: the focused pane in front takes the keyboard */
   focus: number;
 }
@@ -117,7 +120,7 @@ function save(): void {
 }
 
 const saved0 = readSaved();
-let state: TermPanelState = { open: false, mounted: false, tabs: saved0.tabs, active: saved0.active, cwd: null, focus: 0 };
+let state: TermPanelState = { open: false, mounted: false, tabs: saved0.tabs, active: saved0.active, cwd: null, port: null, focus: 0 };
 let nextKey = saved0.tabs.reduce((m, t) => Math.max(m, t.key), 0);
 let nextPane = nextKey;
 const listeners = new Set<() => void>();
@@ -156,10 +159,10 @@ export function useTermPanel(): TermPanelState {
 
 /** The open thread's folder, for the next tab the panel opens (null: home). Only an absolute path counts here; the
  *  desktop shell checks again that it is an existing folder and starts at home otherwise. */
-export function setTerminalCwd(path: string | null): void {
+export function setTerminalCwd(path: string | null, port: number | null = null): void {
   const p = typeof path === "string" && path.trim() ? path.trim() : null;
-  if (p === state.cwd) return;
-  set({ cwd: p });
+  if (p === state.cwd && port === state.port) return;
+  set({ cwd: p, port });
 }
 
 /** The tab with its name fields taken from its focused pane. */
@@ -176,8 +179,8 @@ function putTab(tab: TermTab, patch: Partial<TermPanelState> = {}): void {
 
 /** A new tab (a new login shell) in the folder setTerminalCwd last named, in front. */
 export function addTerminalTab(): void {
-  const pane: TermPane = { id: ++nextPane, want: state.cwd, cwd: null };
-  const tab: TermTab = { key: ++nextKey, want: state.cwd, cwd: null, layout: { pane: pane.id }, panes: [pane], focus: pane.id };
+  const pane: TermPane = { id: ++nextPane, want: state.cwd, cwd: null, port: state.port };
+  const tab: TermTab = { key: ++nextKey, want: state.cwd, cwd: null, port: state.port, layout: { pane: pane.id }, panes: [pane], focus: pane.id };
   set({ tabs: [...state.tabs, tab], active: tab.key, open: true, mounted: true, focus: state.focus + 1 });
 }
 
@@ -354,7 +357,7 @@ export function leafName(path: string | null): string {
 
 /** Tests: start from nothing. */
 export function resetTermPanel(): void {
-  state = { open: false, mounted: false, tabs: [], active: null, cwd: null, focus: 0 };
+  state = { open: false, mounted: false, tabs: [], active: null, cwd: null, port: null, focus: 0 };
   nextKey = 0;
   nextPane = 0;
   save();

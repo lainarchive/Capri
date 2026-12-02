@@ -1,6 +1,7 @@
 // A thread of a bot in the main column: the bot's own header, timeline and composer, fed by the thread's chat
 // (`fold:<bot>:<thread>`). Same Chat parts as the main chat; only where the words go differs.
 import { useEffect, useState } from "react";
+import { capriApi } from "../lib/capriApi";
 import { selectAsks, useStore } from "../state/store";
 import type { Bot } from "../lib/protocol";
 import { Timeline } from "../chat/parts/Timeline";
@@ -24,6 +25,7 @@ export function ThreadChat({ bot, thread, hideHeader = false }: { bot: Bot; thre
   const key = threadKey(bot.name, thread);
   const chat = s.chats[key];
   const [commands, setCommands] = useState<{ bot: string; rows: AgentCommand[] } | null>(null);
+  const [setupNotice, setSetupNotice] = useState<{ status: string; output: string } | null>(null);
   useEffect(() => {
     let active = true;
     void s.slashCommands(bot.name).then((rows) => {
@@ -33,6 +35,26 @@ export function ThreadChat({ bot, thread, hideHeader = false }: { bot: Bot; thre
       active = false;
     };
   }, [bot.name, s.slashCommands]);
+  useEffect(() => {
+    let active = true;
+    let timer = 0;
+    const poll = async () => {
+      try {
+        const data = await capriApi<{ setup_notice?: { status: string; output: string } | null }>("GET", `/api/threads/${encodeURIComponent(thread)}`);
+        if (!active) return;
+        const notice = data.setup_notice ?? null;
+        setSetupNotice(notice);
+        if (notice?.status === "Setup running") timer = window.setTimeout(poll, 1000);
+      } catch {
+        if (active) setSetupNotice(null);
+      }
+    };
+    void poll();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [thread]);
   const row = (s.threads[bot.name] ?? []).find((r) => r.thread === thread);
   const title = row?.title || t("thread.untitled");
   const away = s.conn !== "open";
@@ -43,6 +65,10 @@ export function ThreadChat({ bot, thread, hideHeader = false }: { bot: Bot; thre
   const Picker = slots.modelPicker;
   return (
     <>
+      {setupNotice && <div className="thread-setup-notice" role="status" data-testid="setup-notice">
+        <strong>{setupNotice.status}</strong>
+        {setupNotice.output && <pre>{setupNotice.output}</pre>}
+      </div>}
       {!hideHeader && <header className="head th-head" data-testid="thread-header">
         <button type="button" className="who-btn" onClick={() => void s.openThread(bot.name, null)} title={bot.display_name} data-testid="thread-back">
           <Avatar bot={bot.name} size={26} />
