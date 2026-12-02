@@ -3184,7 +3184,7 @@ export const en = {
   "devin.save": "Save",
   "devin.clear": "Clear",
   "devin.identity": "Bot ID: {id}",
-  "devin.message": "Message Devin…",
+  "devin.message": "Message Capri…",
   "devin.send": "Send message",
   "devin.empty": "Start a conversation with Devin Bot.",
   "devin.you": "You",

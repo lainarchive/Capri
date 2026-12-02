@@ -6,13 +6,23 @@ Capri is a local workspace for coding agents. You keep threads in project folder
 
 It works with the CLI agents you already have logged in (Claude Code, Devin, Gemini CLI, OpenCode, Codex, Droid) and with any OpenAI or Anthropic compatible endpoint at whatever base URL you give it: OpenRouter, Ollama, LM Studio, a vLLM box on your LAN, a company proxy.
 
-## Download
+## Install
 
-Download the latest Windows installer from [Capri releases](https://github.com/lainarchive/capri/releases/latest).
+Download installers from [Capri releases](https://github.com/lainarchive/capri/releases/latest).
 
-The installer is not signed yet, so Windows SmartScreen may show “Windows protected your PC.” Select **More info**, then **Run anyway**.
+### Windows
 
-On Windows, Capri stores its data in `%APPDATA%\Capri` (`state.json` is inside).
+Download the `.exe` or `.msi` installer. It is not signed yet, so Windows SmartScreen may show “Windows protected your PC.” Select **More info**, then **Run anyway**.
+
+Capri stores its data in `%APPDATA%\Capri` (`state.json` is inside).
+
+### macOS
+
+Download the universal `.dmg`. The app is unsigned; right-click `Capri.app` and select **Open** the first time, or run `xattr -dr com.apple.quarantine /Applications/Capri.app`.
+
+### Linux
+
+Download the `.AppImage`, `.deb`, or `.rpm` package for your system.
 
 ## Running it
 
