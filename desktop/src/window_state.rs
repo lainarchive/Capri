@@ -800,6 +800,21 @@ fn allows_navigation(url: &Url, own: &str) -> bool {
     let Ok(own) = Url::parse(own) else {
         return false;
     };
+    if url.scheme() == "blob" {
+        return url
+            .as_str()
+            .strip_prefix("blob:")
+            .and_then(|inner| Url::parse(inner).ok())
+            .is_some_and(|inner| inner.origin() == own.origin());
+    }
+    if url.scheme() == "http"
+        && matches!(
+            url.host_str(),
+            Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+        )
+    {
+        return true;
+    }
     url.scheme() == own.scheme()
         && url.host_str() == own.host_str()
         && url.port_or_known_default() == own.port_or_known_default()
@@ -848,7 +863,7 @@ mod tests {
             own.as_str()
         ));
         assert!(!allows_navigation(
-            &Url::parse("http://localhost:5208").expect("different port"),
+            &Url::parse("http://192.168.1.5:5208").expect("network host"),
             own.as_str()
         ));
         assert!(!allows_navigation(
@@ -857,6 +872,46 @@ mod tests {
         ));
         assert!(!allows_navigation(
             &Url::parse("about:blank").expect("blank page"),
+            own.as_str()
+        ));
+    }
+
+    #[test]
+    fn navigation_allows_same_origin_blob_previews() {
+        let own = Url::parse("http://localhost:5207").expect("dev URL");
+        assert!(allows_navigation(
+            &Url::parse("blob:http://localhost:5207/preview").expect("same-origin blob"),
+            own.as_str()
+        ));
+        assert!(!allows_navigation(
+            &Url::parse("blob:http://localhost:5208/preview").expect("different-origin blob"),
+            own.as_str()
+        ));
+        assert!(!allows_navigation(
+            &Url::parse("blob:https://example.com/preview").expect("external blob"),
+            own.as_str()
+        ));
+    }
+
+    #[test]
+    fn navigation_allows_only_loopback_http_hosts() {
+        let own = Url::parse("http://localhost:5207").expect("dev URL");
+        for url in [
+            "http://localhost:5175/",
+            "http://127.0.0.1:5175/",
+            "http://[::1]:5175/",
+        ] {
+            assert!(allows_navigation(
+                &Url::parse(url).expect("loopback URL"),
+                own.as_str()
+            ));
+        }
+        assert!(!allows_navigation(
+            &Url::parse("http://192.168.1.5:5175/").expect("network URL"),
+            own.as_str()
+        ));
+        assert!(!allows_navigation(
+            &Url::parse("https://localhost:5175/").expect("non-HTTP URL"),
             own.as_str()
         ));
     }
