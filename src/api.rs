@@ -6708,18 +6708,32 @@ async fn post_turn(
             if cancellation.is_cancelled() {
                 return PostTurnResult::None;
             }
+            let failed = output.is_err();
             let output_text = match output {
                 Ok(output) => output,
                 Err(error) => error.to_string(),
             };
-            let lines = filter_check_lines(&output_text, &wrote_files, &command);
-            let count = lines.len();
+            let matching_lines = filter_check_lines(&output_text, &wrote_files, &command);
+            let count = matching_lines.len();
+            let lines = if failed && count == 0 {
+                tail_lines(&output_text, 20)
+                    .lines()
+                    .map(str::to_owned)
+                    .collect()
+            } else {
+                matching_lines
+            };
             {
                 let mut stored = state.store.state.lock().await;
                 if let Some(current) = stored.threads.iter_mut().find(|row| row.id == thread_id) {
                     if let Some(message) = current.messages.iter_mut().rev().find(|message| message.role == "assistant") {
+                        let title = if failed && count == 0 {
+                            "Check failed (not in files you changed)".to_owned()
+                        } else {
+                            format!("Typecheck: {count} problems")
+                        };
                         message.notes.push(format!(
-                            "Typecheck: {count} problems\nCommand: {command}\n{}",
+                            "{title}\nCommand: {command}\n{}",
                             lines.join("\n")
                         ));
                     }
@@ -6733,7 +6747,7 @@ async fn post_turn(
             }
             emit(
                 sender,
-                json!({"type":"diagnostics","command":command,"count":count,"lines":lines}),
+                json!({"type":"diagnostics","command":command,"count":count,"lines":lines,"failed":failed}),
             );
             if count > 0 {
                 if thread.check_rounds < 3 {
@@ -7344,6 +7358,52 @@ mod tests {
         let goal = stored.threads[0].goal.as_ref().expect("goal");
         assert_eq!(goal.status, crate::store::GoalStatus::Active);
         assert_eq!(goal.turns, 0);
+    }
+
+    #[tokio::test]
+    async fn post_turn_reports_failed_check_without_matching_file_diagnostics() {
+        let project = tempfile::tempdir().expect("project");
+        let (_data, state, mut thread) =
+            test_post_turn_state(Some(project.path()), "still working").await;
+        thread.check_loop = true;
+        thread.autonomy = Autonomy::High;
+        #[cfg(windows)]
+        let command = "echo unrelated failure & exit /b 1";
+        #[cfg(not(windows))]
+        let command = "echo unrelated failure; exit 1";
+        {
+            let mut stored = state.store.state.lock().await;
+            stored.threads[0] = thread.clone();
+            stored.project_scripts.insert(
+                project.path().to_string_lossy().into_owned(),
+                crate::store::ProjectScripts {
+                    setup: String::new(),
+                    run: String::new(),
+                    check: Some(command.into()),
+                },
+            );
+        }
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let result = post_turn(
+            &state,
+            &thread.id,
+            vec!["src/changed.rs".into()],
+            &sender,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(result, PostTurnResult::None));
+        let event: Value = serde_json::from_str(&receiver.recv().await.expect("diagnostic"))
+            .expect("diagnostic JSON");
+        assert_eq!(event["failed"], true);
+        assert_eq!(event["count"], 0);
+        assert!(event["lines"].as_array().is_some_and(|lines| !lines.is_empty()));
+        assert!(
+            state.store.state.lock().await.threads[0].messages[0]
+                .notes
+                .iter()
+                .any(|note| note.contains("Check failed (not in files you changed)"))
+        );
     }
 
     #[tokio::test]

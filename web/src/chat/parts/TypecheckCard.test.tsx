@@ -38,4 +38,22 @@ describe("typecheck card", () => {
     );
     expect(html).toContain("Check skipped: needs Medium or High autonomy");
   });
+
+  it("shows unscoped command failures instead of a clean result", () => {
+    const html = renderToStaticMarkup(
+      <TypecheckCard
+        item={{
+          kind: "typecheck",
+          id: "check-4",
+          ts: 1,
+          command: "cargo check",
+          count: 0,
+          lines: ["could not compile"],
+          failed: true,
+        }}
+      />,
+    );
+    expect(html).toContain("Check failed (not in files you changed)");
+    expect(html).toContain("could not compile");
+  });
 });

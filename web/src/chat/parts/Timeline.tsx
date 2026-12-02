@@ -35,7 +35,7 @@ const GAP = 30 * 60;
 export function TypecheckCard({ item }: { item: TypecheckItem }) {
   return (
     <section className="typecheck-card" data-testid="typecheck-card">
-      <strong>{item.skipped ? "Check skipped: needs Medium or High autonomy" : item.count ? `Typecheck: ${item.count} problems` : "Typecheck clean ✓"}</strong>
+      <strong>{item.skipped ? "Check skipped: needs Medium or High autonomy" : item.failed && item.count === 0 ? "Check failed (not in files you changed)" : item.count ? `Typecheck: ${item.count} problems` : "Typecheck clean ✓"}</strong>
       <code>{item.command}</code>
       {item.lines.length > 0 && (
         <details>
