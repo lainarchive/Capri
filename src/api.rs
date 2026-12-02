@@ -6595,23 +6595,26 @@ async fn wrote_files_from_tools(tools: &[ToolRun], project_dir: Option<&str>) ->
     if tools.iter().any(|tool| tool.name == "run_command") {
         if let Some(project_dir) = project_dir {
             if let Ok(output) = Command::new("git")
-                .args(["status", "--porcelain", "--untracked-files=all"])
+                .args(["status", "--porcelain=v1", "--untracked-files=all", "-z"])
                 .current_dir(project_dir)
                 .output()
                 .await
             {
                 if output.status.success() {
-                    for line in String::from_utf8_lossy(&output.stdout).lines() {
-                        let Some(path) = line.get(3..) else {
+                    let mut records = output.stdout.split(|byte| *byte == 0);
+                    while let Some(record) = records.next() {
+                        let Some(path) = record.get(3..) else {
                             continue;
                         };
-                        let path = path
-                            .rsplit_once(" -> ")
-                            .map(|(_, destination)| destination)
-                            .unwrap_or(path)
-                            .replace('\\', "/");
+                        let path = String::from_utf8_lossy(path).replace('\\', "/");
                         if !path.is_empty() && !files.contains(&path) {
                             files.push(path);
+                        }
+                        if record
+                            .get(..2)
+                            .is_some_and(|status| status.contains(&b'R') || status.contains(&b'C'))
+                        {
+                            let _ = records.next();
                         }
                     }
                 }
