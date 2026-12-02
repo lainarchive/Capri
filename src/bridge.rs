@@ -2250,6 +2250,8 @@ async fn thread_open(
         "auto_approve":thread.autonomy == crate::store::Autonomy::High,
         "autonomy":thread.autonomy,
         "run":thread.run,
+        "goal":thread.goal,
+        "check_loop":thread.check_loop,
         "shared":thread.shared,
         "todos":thread.todos.iter().map(|todo| json!({
             "text":todo.text,
@@ -4699,12 +4701,29 @@ mod tests {
             .expect("thread list");
         assert_eq!(listed["threads"].as_array().expect("threads").len(), 1);
         assert_eq!(listed["threads"][0]["auto_approve"], true);
+        {
+            let mut stored = state.store.state.lock().await;
+            let thread = stored.threads.iter_mut().find(|thread| thread.id == id).expect("thread");
+            thread.goal = Some(crate::store::Goal {
+                objective: "finish research".into(),
+                check: Some("cargo test".into()),
+                max_turns: 10,
+                turns: 2,
+                status: crate::store::GoalStatus::Active,
+                last_check: None,
+            });
+            thread.check_loop = true;
+            state.store.save(&stored).await.expect("save thread settings");
+        }
         let opened = thread_open(&state, &runtime, &json!({"bot":"bot","thread":id}))
             .await
             .expect("thread open");
         assert_eq!(opened["thread"], id);
         assert_eq!(opened["model"], "m");
         assert_eq!(opened["auto_approve"], true);
+        assert_eq!(opened["goal"]["objective"], "finish research");
+        assert_eq!(opened["goal"]["check"], "cargo test");
+        assert_eq!(opened["check_loop"], true);
         let persisted = crate::store::Store::open(&directory.path().join("data"))
             .await
             .expect("reopen state");
