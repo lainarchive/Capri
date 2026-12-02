@@ -450,28 +450,38 @@ struct TeamSettingsView {
     server_url: String,
     display_name: String,
     has_token: bool,
+    shared_count: usize,
+    unshared: usize,
 }
 
-impl From<Option<&TeamSettings>> for TeamSettingsView {
-    fn from(settings: Option<&TeamSettings>) -> Self {
-        match settings {
-            Some(settings) => Self {
-                server_url: settings.server_url.clone(),
-                display_name: settings.display_name.clone(),
-                has_token: !settings.token.is_empty(),
-            },
-            None => Self {
-                server_url: String::new(),
-                display_name: String::new(),
-                has_token: false,
-            },
+impl TeamSettingsView {
+    fn new(settings: Option<&TeamSettings>, shared_count: usize, unshared: usize) -> Self {
+        let (server_url, display_name, has_token) = match settings {
+            Some(settings) => (
+                settings.server_url.clone(),
+                settings.display_name.clone(),
+                !settings.token.is_empty(),
+            ),
+            None => (String::new(), String::new(), false),
+        };
+        Self {
+            server_url,
+            display_name,
+            has_token,
+            shared_count,
+            unshared,
         }
     }
 }
 
 async fn get_team_settings(State(state): State<AppState>) -> Json<TeamSettingsView> {
     let stored = state.store.state.lock().await;
-    Json(TeamSettingsView::from(stored.team.as_ref()))
+    let shared_count = stored.threads.iter().filter(|thread| thread.shared).count();
+    Json(TeamSettingsView::new(
+        stored.team.as_ref(),
+        shared_count,
+        0,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -513,14 +523,26 @@ async fn update_team_settings(
         token,
         display_name,
     };
-    if server_changed {
+    let unshared = if server_changed {
+        let mut count = 0;
         for thread in &mut stored.threads {
-            thread.shared = false;
+            if thread.shared {
+                thread.shared = false;
+                count += 1;
+            }
         }
-    }
+        count
+    } else {
+        0
+    };
     stored.team = Some(settings.clone());
     state.store.save(&stored).await?;
-    Ok(Json(TeamSettingsView::from(Some(&settings))))
+    let shared_count = stored.threads.iter().filter(|thread| thread.shared).count();
+    Ok(Json(TeamSettingsView::new(
+        Some(&settings),
+        shared_count,
+        unshared,
+    )))
 }
 
 fn validate_team_server_url(value: &str) -> Result<String> {
@@ -5926,6 +5948,11 @@ data: [DONE]
             store.save(&stored).await.expect("save fixture");
         }
         let app = router(store.clone(), Vec::new()).expect("router");
+        let before = api_request(app.clone(), "GET", "/api/team/settings", None).await;
+        let before: Value =
+            serde_json::from_str(&response_text(before).await).expect("settings before update");
+        assert_eq!(before["shared_count"], 1);
+
         let missing_token = api_request(
             app.clone(),
             "PUT",
@@ -5953,6 +5980,10 @@ data: [DONE]
         )
         .await;
         assert_eq!(saved.status(), StatusCode::OK);
+        let saved: Value =
+            serde_json::from_str(&response_text(saved).await).expect("saved settings");
+        assert_eq!(saved["unshared"], 1);
+        assert_eq!(saved["shared_count"], 0);
         let stored = store.state.lock().await;
         assert_eq!(stored.team.as_ref().unwrap().server_url, "https://new.example");
         assert!(!stored.threads[0].shared);

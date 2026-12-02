@@ -3,7 +3,44 @@ import { capriApi } from "../lib/capriApi";
 import { TEAM_SETTINGS_EVENT, type TeamSettingsView } from "./types";
 import "./team.css";
 
-const EMPTY: TeamSettingsView = { server_url: "", display_name: "", has_token: false };
+const EMPTY: TeamSettingsView = {
+  server_url: "",
+  display_name: "",
+  has_token: false,
+  shared_count: 0,
+  unshared: 0,
+};
+
+function normalizedTeamServerUrl(value: string): string {
+  try {
+    return new URL(value.trim()).href;
+  } catch {
+    return value.trim();
+  }
+}
+
+export function teamServerChangeWarning(serverUrl: string, savedServerUrl: string, sharedCount: number): string {
+  return sharedCount > 0 && normalizedTeamServerUrl(serverUrl) !== normalizedTeamServerUrl(savedServerUrl)
+    ? `Changing the server turns off sharing for ${sharedCount} threads.`
+    : "";
+}
+
+export function teamSettingsSaveStatus(unshared: number): string {
+  return unshared > 0 ? `Sharing turned off for ${unshared} threads.` : "Team settings saved.";
+}
+
+export function TeamServerChangeWarning({
+  serverUrl,
+  savedServerUrl,
+  sharedCount,
+}: {
+  serverUrl: string;
+  savedServerUrl: string;
+  sharedCount: number;
+}) {
+  const message = teamServerChangeWarning(serverUrl, savedServerUrl, sharedCount);
+  return message ? <span className="team-settings-warning" role="status">{message}</span> : null;
+}
 
 export async function saveTeamSettings(server_url: string, token: string, display_name: string) {
   const saved = await capriApi<TeamSettingsView>("PUT", "/api/team/settings", {
@@ -21,6 +58,7 @@ export function testTeamSettings(server_url: string, token: string) {
 
 export function TeamSettingsPage() {
   const [settings, setSettings] = useState(EMPTY);
+  const [savedServerUrl, setSavedServerUrl] = useState("");
   const [token, setToken] = useState("");
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
@@ -29,7 +67,11 @@ export function TeamSettingsPage() {
   useEffect(() => {
     let active = true;
     void capriApi<TeamSettingsView>("GET", "/api/team/settings")
-      .then((value) => active && setSettings(value))
+      .then((value) => {
+        if (!active) return;
+        setSettings(value);
+        setSavedServerUrl(value.server_url);
+      })
       .catch((reason) => active && setError(String(reason)));
     return () => {
       active = false;
@@ -45,8 +87,9 @@ export function TeamSettingsPage() {
     try {
       const saved = await saveTeamSettings(settings.server_url, token, settings.display_name);
       setSettings(saved);
+      setSavedServerUrl(saved.server_url);
       setToken("");
-      setStatus("Team settings saved.");
+      setStatus(teamSettingsSaveStatus(saved.unshared));
     } catch (reason) {
       setError(String(reason));
     } finally {
@@ -85,6 +128,11 @@ export function TeamSettingsPage() {
               autoComplete="url"
             />
           </label>
+          <TeamServerChangeWarning
+            serverUrl={settings.server_url}
+            savedServerUrl={savedServerUrl}
+            sharedCount={settings.shared_count}
+          />
           <label>
             <span>Token</span>
             <input

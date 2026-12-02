@@ -30,6 +30,10 @@
 .team-settings-actions [role="alert"] {
   color: var(--danger);
 }
+.team-settings-warning {
+  color: var(--a2);
+  font-size: 11px;
+}
 .team-sidebar {
   margin: 2px 12px 8px;
   min-height: 0;

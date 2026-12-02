@@ -4,7 +4,13 @@ import { describe, expect, it, vi } from "vitest";
 const { capriApi } = vi.hoisted(() => ({ capriApi: vi.fn() }));
 vi.mock("../lib/capriApi", () => ({ capriApi }));
 
-import { saveTeamSettings, testTeamSettings } from "./TeamSettingsPage";
+import {
+  saveTeamSettings,
+  teamServerChangeWarning,
+  teamSettingsSaveStatus,
+  TeamServerChangeWarning,
+  testTeamSettings,
+} from "./TeamSettingsPage";
 import { setThreadShared, teamShareChecked } from "./TeamShareToggle";
 import { focusTeamComment, restoreTeamDraft, TeamTranscript } from "./TeamThreadView";
 import type { TeamThread } from "./types";
@@ -15,13 +21,16 @@ describe("team threads", () => {
       server_url: "https://team.example",
       display_name: "Jaden",
       has_token: true,
+      shared_count: 0,
+      unshared: 2,
     });
-    await saveTeamSettings("https://team.example", "private-token", "Jaden");
+    const saved = await saveTeamSettings("https://team.example", "private-token", "Jaden");
     expect(capriApi).toHaveBeenCalledWith("PUT", "/api/team/settings", {
       server_url: "https://team.example",
       token: "private-token",
       display_name: "Jaden",
     });
+    expect(teamSettingsSaveStatus(saved.unshared)).toBe("Sharing turned off for 2 threads.");
   });
 
   it("calls the share route for a thread", async () => {
@@ -41,6 +50,18 @@ describe("team threads", () => {
       server_url: "http://127.0.0.1:8790",
       token: "form-token",
     });
+  });
+
+  it("warns before saving a changed server URL with shared threads", () => {
+    const markup = renderToStaticMarkup(
+      <TeamServerChangeWarning
+        serverUrl="https://new.example"
+        savedServerUrl="https://old.example"
+        sharedCount={3}
+      />,
+    );
+    expect(markup).toContain("Changing the server turns off sharing for 3 threads.");
+    expect(teamServerChangeWarning("https://team.example", "https://team.example/", 2)).toBe("");
   });
 
   it("keeps a new unshared thread unchecked after sharing another thread", () => {

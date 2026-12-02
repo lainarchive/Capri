@@ -4,6 +4,8 @@ export interface TeamSettingsView {
   server_url: string;
   display_name: string;
   has_token: boolean;
+  shared_count: number;
+  unshared: number;
 }
 
 export interface TeamMessage {
