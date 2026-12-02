@@ -6938,10 +6938,6 @@ async fn post_turn(
     };
     goal.turns = goal.turns.saturating_add(1);
     let result = if let Some(check) = goal.check.as_deref().filter(|check| !check.trim().is_empty()) {
-        if !can_run_project_checks {
-            record_check_skipped(state, thread_id, check, sender).await;
-            return PostTurnResult::None;
-        }
         emit(sender, json!({"type":"status","text":"Running check…"}));
         let output = if let Some(project_dir) = thread.project_dir.as_deref() {
             run_project_command_for_thread_with_timeout(
@@ -7540,24 +7536,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_turn_skips_typecheck_below_medium_autonomy() {
+    async fn post_turn_skips_detected_typecheck_at_low_autonomy() {
         let project = tempfile::tempdir().expect("project");
         let (_data, state, mut thread) =
             test_post_turn_state(Some(project.path()), "still working").await;
+        std::fs::write(
+            project.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("Cargo manifest");
         thread.check_loop = true;
         thread.autonomy = Autonomy::Low;
-        {
-            let mut stored = state.store.state.lock().await;
-            stored.threads[0] = thread.clone();
-            stored.project_scripts.insert(
-                project.path().to_string_lossy().into_owned(),
-                crate::store::ProjectScripts {
-                    setup: String::new(),
-                    run: String::new(),
-                    check: Some("cargo --version".into()),
-                },
-            );
-        }
+        state.store.state.lock().await.threads[0] = thread.clone();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let result = post_turn(
             &state,
@@ -7589,7 +7579,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_turn_skips_goal_check_below_medium_autonomy() {
+    async fn post_turn_runs_user_goal_check_at_low_autonomy() {
         let project = tempfile::tempdir().expect("project");
         let (_data, state, mut thread) =
             test_post_turn_state(Some(project.path()), "still working").await;
@@ -7597,7 +7587,7 @@ mod tests {
         thread.autonomy = Autonomy::Low;
         thread.goal = Some(crate::store::Goal {
             objective: "finish the feature".into(),
-            check: Some("cargo --version".into()),
+            check: Some("echo goal-check-passed".into()),
             max_turns: 20,
             turns: 0,
             status: crate::store::GoalStatus::Active,
@@ -7613,17 +7603,24 @@ mod tests {
             &CancellationToken::new(),
         )
         .await;
-        assert!(matches!(result, PostTurnResult::None));
-        let raw = receiver.recv().await.expect("diagnostic");
-        let event: Value = serde_json::from_str(
-            raw.strip_prefix("data: ").expect("event data").trim(),
-        )
-        .expect("diagnostic JSON");
-        assert_eq!(event["skipped"], true);
+        assert!(matches!(result, PostTurnResult::Notice(notice) if notice.contains("Goal met")));
+        let mut events = Vec::new();
+        while let Ok(raw) = receiver.try_recv() {
+            let event: Value = serde_json::from_str(
+                raw.strip_prefix("data: ").expect("event data").trim(),
+            )
+            .expect("goal event JSON");
+            events.push(event);
+        }
+        assert!(events.iter().any(|event| {
+            event["type"] == "goal" && event["goal"]["status"] == "met"
+        }));
+        assert!(!events.iter().any(|event| event["skipped"] == true));
         let stored = state.store.state.lock().await;
         let goal = stored.threads[0].goal.as_ref().expect("goal");
-        assert_eq!(goal.status, crate::store::GoalStatus::Active);
-        assert_eq!(goal.turns, 0);
+        assert_eq!(goal.status, crate::store::GoalStatus::Met);
+        assert_eq!(goal.turns, 1);
+        assert!(goal.last_check.as_deref().unwrap_or_default().contains("goal-check-passed"));
     }
 
     #[tokio::test]

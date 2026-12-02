@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     api::{AppState, PostMessage},
-    store::{Autonomy, Goal, GoalStatus, Mode, RouteEntry, Store, Thread, now_ms},
+    store::{Goal, GoalStatus, Mode, RouteEntry, Store, Thread, now_ms},
 };
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -408,7 +408,6 @@ async fn run_automation(store: Store, automation: Automation) {
 
 fn apply_goal_check(thread: &mut Thread, automation: &Automation) {
     if let Some(check) = automation.goal_check.as_ref() {
-        thread.autonomy = Autonomy::Medium;
         thread.goal = Some(Goal {
             objective: automation.prompt.clone(),
             check: Some(check.clone()),
@@ -665,12 +664,12 @@ mod tests {
     }
 
     #[test]
-    fn goal_checks_enable_medium_autonomy_and_wait_for_terminal_goal_status() {
+    fn goal_checks_keep_low_autonomy_and_wait_for_terminal_goal_status() {
         let mut thread = Thread::new("automation".into(), None, Vec::new());
         let mut job = automation("every 5 minutes", true, 0);
         job.goal_check = Some("cargo test".into());
         apply_goal_check(&mut thread, &job);
-        assert_eq!(thread.autonomy, Autonomy::Medium);
+        assert_eq!(thread.autonomy, crate::store::Autonomy::Low);
         assert_eq!(
             thread.goal.as_ref().and_then(|goal| goal.check.as_deref()),
             Some("cargo test")
