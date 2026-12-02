@@ -156,6 +156,27 @@
   color: var(--accent);
   outline: none;
 }
+.dv-no.comment-gutter::after {
+  position: absolute;
+  z-index: 2;
+  left: calc(100% + 4px);
+  bottom: calc(100% + 4px);
+  display: none;
+  width: max-content;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  color: var(--body);
+  background: var(--raise);
+  content: attr(data-tooltip);
+  font: 11px/1.3 var(--font);
+  text-align: left;
+  pointer-events: none;
+}
+.dv-no.comment-gutter:hover::after,
+.dv-no.comment-gutter:focus-visible::after {
+  display: block;
+}
 .dv-no::before {
   content: attr(data-n);
 }

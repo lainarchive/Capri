@@ -34,7 +34,7 @@ function DiffFileView({
           className={className}
           data-n={line}
           aria-label={`Comment on ${side} line ${line}`}
-          title={`Comment on ${side} line ${line}`}
+          data-tooltip={`Comment on ${side} line ${line}`}
           onClick={() => {
             setActive({ side, line, lineText: rows.find((row) => row[side] === line)?.text ?? "" });
             setComment("");
