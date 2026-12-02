@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useStore, selectSidebarBots } from "../state/store";
-import { threadKey } from "../threads/types";
+import { threadKey, type ThreadRow } from "../threads/types";
 import { parseCommands } from "../chat/parts/commands";
 import { openNewChatMenu } from "../sessions/SessionsSection";
 import { toggleTerminal } from "../terminal/state";
@@ -24,41 +24,72 @@ export function layoutActionLabel(layout: Layout): string {
   return t("palette.switchToLayout", { layout: names[layout] });
 }
 
-export function fuzzyRank(text: string, query: string): number | null {
+function fuzzyMatch(text: string, query: string): { score: number; span: number } | null {
   const haystack = text.toLocaleLowerCase();
   const needle = query.toLocaleLowerCase().trim();
-  if (!needle) return 0;
+  if (!needle) return { score: 0, span: 0 };
   let at = 0;
   let score = 0;
   let previous = -2;
+  let first = -1;
   for (const char of needle) {
     const found = haystack.indexOf(char, at);
     if (found < 0) return null;
+    if (first < 0) first = found;
     score += found === previous + 1 ? 2 : Math.max(0, 8 - found);
     previous = found;
     at = found + 1;
   }
-  return score;
+  return { score, span: previous - first + 1 };
+}
+
+export function fuzzyRank(text: string, query: string): number | null {
+  return fuzzyMatch(text, query)?.score ?? null;
 }
 
 export function rankPalette(items: PaletteItem[], query: string, recent: string[] = []): PaletteItem[] {
   const recency = new Map(recent.map((id, index) => [id, index]));
   const needle = query.toLocaleLowerCase().trim();
-  const rank = (item: PaletteItem): { tier: number; quality: number } | null => {
+  const rank = (item: PaletteItem): { tier: number; quality: number; span?: number } | null => {
     if (!needle) return { tier: 0, quality: 0 };
     const candidates = [item.label, item.search].map((text) => text.toLocaleLowerCase().trim()).filter(Boolean);
     if (candidates.some((text) => text === needle)) return { tier: 0, quality: 0 };
     if (candidates.some((text) => text.startsWith(needle))) return { tier: 1, quality: 0 };
     if (candidates.some((text) => text.split(/[\s/._-]+/).some((word) => word.startsWith(needle)))) return { tier: 2, quality: 0 };
     if (candidates.some((text) => text.includes(needle))) return { tier: 3, quality: 0 };
-    const scores = candidates.map((text) => fuzzyRank(text, needle)).filter((score): score is number => score !== null);
-    return scores.length ? { tier: 4, quality: Math.max(...scores) } : null;
+    const matches = candidates.map((text) => fuzzyMatch(text, needle)).filter((match): match is { score: number; span: number } => match !== null);
+    const best = matches.sort((a, b) => b.score - a.score || a.span - b.span)[0];
+    return best ? { tier: 4, quality: best.score, span: best.span } : null;
   };
-  return items.map((item, index) => ({ item, index, rank: rank(item) }))
-    .filter((entry): entry is { item: PaletteItem; index: number; rank: { tier: number; quality: number } } => entry.rank !== null)
+  const ranked = items.map((item, index) => ({ item, index, rank: rank(item) }))
+    .filter((entry): entry is { item: PaletteItem; index: number; rank: { tier: number; quality: number; span?: number } } => entry.rank !== null);
+  const hasStrongMatch = ranked.some(({ rank: itemRank }) => itemRank.tier < 4);
+  const seen = new Set<string>();
+  return ranked
+    .filter(({ rank: itemRank }) => !hasStrongMatch || itemRank.tier < 4 || (itemRank.span ?? 0) <= needle.length * 3)
     .sort((a, b) => a.rank.tier - b.rank.tier || b.rank.quality - a.rank.quality ||
       (recency.get(a.item.id) ?? Infinity) - (recency.get(b.item.id) ?? Infinity) || a.index - b.index)
-    .slice(0, 50).map(({ item }) => item);
+    .filter(({ item }) => {
+      if (seen.has(item.id)) return false;
+      seen.add(item.id);
+      return true;
+    })
+    .slice(0, 50)
+    .map(({ item }) => item);
+}
+
+export function groupPalette(items: PaletteItem[]): { name: string; items: PaletteItem[] }[] {
+  const groups = new Map<string, PaletteItem[]>();
+  for (const item of items) {
+    const group = groups.get(item.group);
+    if (group) group.push(item);
+    else groups.set(item.group, [item]);
+  }
+  return Array.from(groups, ([name, grouped]) => ({ name, items: grouped }));
+}
+
+export function threadPaletteHint(row: Pick<ThreadRow, "compare_group" | "model">, botName: string): string {
+  return row.compare_group && row.model ? row.model : botName;
 }
 
 export function activatePaletteItem(item: PaletteItem) { item.run(); }
@@ -102,7 +133,8 @@ export function CommandPalette() {
     if (!s.ui.paletteOpen || !s.ui.look.commandPalette) return [];
     const result: PaletteItem[] = [];
     for (const owner of s.bots) {
-      for (const row of s.threads[owner.name] ?? []) result.push({ id: `thread:${owner.name}:${row.thread}`, group: t("palette.threads"), label: row.title, search: owner.display_name || owner.name, hint: owner.display_name || owner.name, run: () => void s.openThread(owner.name, row.thread) });
+      const botName = owner.display_name || owner.name;
+      for (const row of s.threads[owner.name] ?? []) result.push({ id: `thread:${owner.name}:${row.thread}`, group: t("palette.threads"), label: row.title, search: botName, hint: threadPaletteHint(row, botName), run: () => void s.openThread(owner.name, row.thread) });
     }
     for (const owner of selectSidebarBots(s)) result.push({ id: `bot:${owner.name}`, group: t("palette.bots"), label: owner.display_name || owner.name, search: owner.name, hint: owner.name, run: () => void s.selectBot(owner.name) });
     const page = (id: string, label: string, run: () => void): PaletteItem => ({ id, group: t("palette.pages"), label, search: label, run });
@@ -127,13 +159,9 @@ export function CommandPalette() {
     for (const command of list) result.push({ id: `slash:${command.prefix}${command.name}`, group: t("palette.commands"), label: `${command.prefix}${command.name}`, search: command.description, run: () => s.prefillChat(s.ui.thread && s.selectedBot ? threadKey(s.selectedBot, s.ui.thread) : s.selectedBot ?? "", `${command.prefix}${command.name} `) });
     return result;
   }, [s, commands]);
-  const shown = rankPalette(items, query, recent);
-  const groups = shown.reduce<{ name: string; items: { item: PaletteItem; index: number }[] }[]>((result, item, index) => {
-    const last = result.at(-1);
-    if (last?.name === item.group) last.items.push({ item, index });
-    else result.push({ name: item.group, items: [{ item, index }] });
-    return result;
-  }, []);
+  const groups = groupPalette(rankPalette(items, query, recent));
+  const shown = groups.flatMap((group) => group.items);
+  const itemIndexes = new Map(shown.map((item, index) => [item.id, index]));
   useEffect(() => setActive(0), [query]);
   if (!s.ui.look.commandPalette || !s.ui.paletteOpen) return null;
   const close = () => { s.setPaletteOpen(false); setQuery(""); };
@@ -161,9 +189,12 @@ export function CommandPalette() {
       <div role="listbox" aria-label={t("palette.results")} aria-activedescendant={shown[active] ? `palette-${active}` : undefined}>
         {groups.map((group) => <div className="palette-group" key={group.name}>
           <h2>{group.name}</h2>
-          {group.items.map(({ item, index }) => <button id={`palette-${index}`} role="option" aria-selected={index === active} key={item.id} onMouseEnter={() => setActive(index)} onClick={() => pick(item)}>
-            <PaletteIcon group={item.group} /><span className="palette-label">{item.label}</span><kbd>{paletteHint(item)}</kbd>
-          </button>)}
+          {group.items.map((item) => {
+            const index = itemIndexes.get(item.id) ?? 0;
+            return <button id={`palette-${index}`} role="option" aria-selected={index === active} key={item.id} onMouseEnter={() => setActive(index)} onClick={() => pick(item)}>
+              <PaletteIcon group={item.group} /><span className="palette-label">{item.label}</span><kbd>{paletteHint(item)}</kbd>
+            </button>;
+          })}
         </div>)}
       </div>
       <footer className="palette-footer"><span><kbd>↑↓</kbd> {t("palette.navigate")}</span><span><kbd>↵</kbd> {t("palette.open")}</span><span><kbd>{t("palette.escape")}</kbd> {t("palette.close")}</span></footer>
