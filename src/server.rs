@@ -27,7 +27,7 @@ pub fn router(
     web_dir: &Path,
     allowed_hosts: Vec<String>,
     access_token: Option<String>,
-    _revoked: Option<CancellationToken>,
+    revoked: Option<CancellationToken>,
 ) -> Result<Router> {
     validate_access_token(access_token.as_deref())?;
     let api = api::router_with_state(state, allowed_hosts)?;
