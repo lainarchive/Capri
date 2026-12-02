@@ -2523,7 +2523,7 @@ async fn run_browser_tool(
     }
     let executable = resolve_executable("agent-browser")
         .ok_or_else(|| Error::Upstream("agent-browser is not installed.".into()))?;
-    let child = Command::new(executable)
+    let child = Command::new(&executable)
         .args(&argv)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
