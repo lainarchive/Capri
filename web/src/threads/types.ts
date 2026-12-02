@@ -1,6 +1,6 @@
 // Bridge ops and events of threads under a bot (bridge `thread.*`). Kept here, not in lib/protocol.ts, so this lane
 // merges cleanly beside the others; the shapes are the bridge's (omher_bridge.py op_thread_*).
-import type { LostTurn } from "../lib/protocol";
+import type { DiffFile, LostTurn } from "../lib/protocol";
 
 /** One thread as `thread.list` / `thread.create` give it. `thread` is Hermes' stored session id (stable across
  *  restarts); its events arrive tagged `session: <thread>` and land in the store under `fold:<bot>:<thread>`. */
@@ -40,6 +40,7 @@ export interface ThreadOpenResult {
     duration_ms?: number | null;
     tools?: { id: string; name: string; args: unknown; ok: boolean; output: string }[];
     changes?: { path: string; before?: string | null; after: string }[];
+    turn_diffs?: DiffFile[];
   }[];
   running: boolean;
   /** Turns of this thread Hermes lost in a restart (as `chat.open`'s). */

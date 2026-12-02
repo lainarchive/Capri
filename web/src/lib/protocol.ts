@@ -232,6 +232,7 @@ export interface Msg {
   duration_ms?: number | null;
   tools?: { id: string; name: string; args: unknown; ok: boolean; output: string }[];
   changes?: { path: string; before?: string | null; after: string }[];
+  turn_diffs?: DiffFile[];
 }
 
 /** A bot's `message_agent` call (rule 59): whom it is to as the bot wrote it, the bot of this computer that is when it

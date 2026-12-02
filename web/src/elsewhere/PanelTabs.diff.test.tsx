@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { GitWorkspace, ReviewEmptyState, shouldWaitForWorktrees, usesGitWorkspace } from "./PanelTabs";
+import { GitWorkspace, ReviewEmptyState, preferStoredTurnFiles, shouldWaitForWorktrees, usesGitWorkspace } from "./PanelTabs";
 
 describe("DiffTab worktree loading", () => {
   it("lets a thread diff load when Capri has no worktree list", () => {
@@ -64,5 +64,11 @@ describe("DiffTab worktree loading", () => {
     expect(html).toContain("class=\"pn-empty\"");
     expect(html).not.toContain("pn-empty bad");
     expect(html).toContain("No changes yet");
+  });
+
+  it("uses stored checkpoint files when the selected transcript turn is not restored", () => {
+    const stored = [{ path: "styles.css", kind: "update" as const, lines: ["+new"], added: 1, removed: 0 }];
+    expect(preferStoredTurnFiles([], stored)).toEqual(stored);
+    expect(preferStoredTurnFiles([{ path: "menu.js" }], stored)).toEqual([{ path: "menu.js" }]);
   });
 });

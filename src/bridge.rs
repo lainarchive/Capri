@@ -1768,28 +1768,21 @@ async fn thread_open(
         .get("thread")
         .and_then(Value::as_str)
         .ok_or(("bad_request", "A thread id is required.".into()))?;
-    let stored = state.store.state.lock().await;
-    let thread = stored
-        .threads
-        .iter()
-        .find(|thread| thread.id == id && thread.agent_id.as_deref() == Some(agent.id.as_str()))
-        .ok_or(("not_found", "Thread not found.".into()))?;
-    let route = thread.route.first();
-    let messages = thread
-        .messages
-        .iter()
-        .map(|message| {
-            json!({
-                "id":message.id,
-                "role":message.role,
-                "text":message.content,
-                "ts":message.created_at as f64 / 1000.0,
-                "duration_ms":message.duration_ms,
-                "tools":message.tools,
-                "changes":message.changes
+    let thread = {
+        let stored = state.store.state.lock().await;
+        stored
+            .threads
+            .iter()
+            .find(|thread| {
+                thread.id == id && thread.agent_id.as_deref() == Some(agent.id.as_str())
             })
-        })
-        .collect::<Vec<_>>();
+            .cloned()
+            .ok_or(("not_found", "Thread not found.".into()))?
+    };
+    let route = thread.route.first();
+    let messages = opened_messages(state.store.data_dir(), &thread)
+        .await
+        .map_err(|error| ("internal", error.to_string()))?;
     Ok(json!({
         "thread":thread.id,
         "session_id":thread.id,
@@ -1817,6 +1810,31 @@ async fn thread_open(
             }
         })).collect::<Vec<_>>()
     }))
+}
+
+async fn opened_messages(data_dir: &Path, thread: &Thread) -> crate::Result<Vec<Value>> {
+    let diffs =
+        crate::checkpoint::transcript_diffs(data_dir, &thread.id, &thread.messages).await?;
+    Ok(thread
+        .messages
+        .iter()
+        .enumerate()
+        .map(|(index, message)| {
+            let mut row = json!({
+                "id":message.id,
+                "role":message.role,
+                "text":message.content,
+                "ts":message.created_at as f64 / 1000.0,
+                "duration_ms":message.duration_ms,
+                "tools":message.tools,
+                "changes":message.changes
+            });
+            if !diffs[index].is_empty() {
+                row["turn_diffs"] = json!(diffs[index]);
+            }
+            row
+        })
+        .collect())
 }
 
 async fn thread_remove(
@@ -2387,30 +2405,15 @@ async fn chat_open(state: &AppState, request: &Value) -> Result<Value, (&'static
     {
         stored.threads[index].route.push(route);
     }
-    let thread = &stored.threads[index];
-    let messages: Vec<_> = thread
-        .messages
-        .iter()
-        .map(|message| {
-            json!({
-                "id":message.id,
-                "role":message.role,
-                "text":message.content,
-                "ts":message.created_at as f64 / 1000.0,
-                "duration_ms":message.duration_ms,
-                "tools":message.tools,
-                "changes":message.changes
-            })
-        })
-        .collect();
+    let thread = stored.threads[index].clone();
     let route = thread.route.first();
     let provider = route
         .map(|route| route.provider_id.clone())
         .unwrap_or_default();
     let model = route.map(|route| route.model.clone()).unwrap_or_default();
     let session = thread.id.clone();
-    let result = json!({
-        "session_id":session,"messages":messages,"running":false,
+    let mut result = json!({
+        "session_id":session,"messages":[],"running":false,
         "model":model,"provider":provider,"reasoning":"","reasoning_wire":"",
         "auto_approve":thread.auto_approve,
         "worktree":thread.worktree,
@@ -2430,6 +2433,12 @@ async fn chat_open(state: &AppState, request: &Value) -> Result<Value, (&'static
         .save(&stored)
         .await
         .map_err(|error| ("internal", error.to_string()))?;
+    drop(stored);
+    result["messages"] = json!(
+        opened_messages(state.store.data_dir(), &thread)
+            .await
+            .map_err(|error| ("internal", error.to_string()))?
+    );
     Ok(result)
 }
 

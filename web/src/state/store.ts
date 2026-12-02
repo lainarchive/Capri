@@ -1230,7 +1230,7 @@ export function replyChipFor(a: Away): ReplyChip | null {
 const SOURCE_NAMES: Record<string, string> = { slack: "Slack", discord: "Discord", telegram: "Telegram" };
 
 function transcriptActivity(message: Msg): ActivityItem | null {
-  if (message.role !== "assistant" || (!message.tools?.length && !message.changes?.length)) return null;
+  if (message.role !== "assistant" || (!message.tools?.length && !message.changes?.length && !message.turn_diffs?.length)) return null;
   const at = message.ts * 1000;
   const startedAt = at - (message.duration_ms ?? 0);
   const steps: Step[] = (message.tools ?? []).map((tool, i) => {
@@ -1251,7 +1251,7 @@ function transcriptActivity(message: Msg): ActivityItem | null {
     if (lines.at(-1) === "") lines.pop();
     return lines;
   };
-  const diffs = (message.changes ?? []).map((change) => {
+  const diffs = message.turn_diffs?.length ? message.turn_diffs : (message.changes ?? []).map((change) => {
     const before = toLines(change.before ?? "");
     const after = toLines(change.after ?? "");
     return {

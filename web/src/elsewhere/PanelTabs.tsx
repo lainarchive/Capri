@@ -316,6 +316,10 @@ export function usesGitWorkspace(layout: string): boolean {
   return layout === "codex" || layout === "rail";
 }
 
+export function preferStoredTurnFiles<T>(reviewFiles: T[], storedFiles?: T[]): T[] {
+  return reviewFiles.length ? reviewFiles : storedFiles ?? [];
+}
+
 export function ReviewEmptyState() {
   return <div className="pn-empty">{t("pn.noChangesYet")}</div>;
 }
@@ -544,6 +548,7 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
   const diff = useLoad(`d:${bot.name}:${target ?? ""}:${chat?.sessionId ?? ""}`, () =>
     act().panelDiff(bot.name, target ?? undefined, chat?.sessionId ?? undefined),
   );
+  const turnFiles = preferStoredTurnFiles(reviewFiles, diff.data?.turn_files);
   const lines = useMemo(() => (diff.data?.patch ?? "").split("\n"), [diff.data]);
   const fresh = useMemo(() => (diff.data?.files ?? []).filter((f) => f.untracked), [diff.data]);
   const [undoError, setUndoError] = useState("");
@@ -571,13 +576,13 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
     if (!chat?.sessionId) return <div className="pn-body" data-testid="panel-diff"><ReviewEmptyState /></div>;
     return (
       <div className="pn-body" data-testid="panel-diff">
-        {reviewFiles.length > 0 && (
-          <section className="pn-turn-diff" data-testid="turn-diff" data-turn={review?.id}>
+        {turnFiles.length > 0 && (
+          <section className="pn-turn-diff" data-testid="turn-diff" data-turn={review?.id ?? diff.data?.turn_id}>
             <div className="pn-sec">
               {t("pn.turnChanges")}
-              <span>{reviewFiles.length === 1 ? t("pn.file1") : t("pn.files", { n: reviewFiles.length })}</span>
+              <span>{turnFiles.length === 1 ? t("pn.file1") : t("pn.files", { n: turnFiles.length })}</span>
             </div>
-            <DiffView files={reviewFiles} />
+            <DiffView files={turnFiles} />
           </section>
         )}
         {git.data ? (
