@@ -3017,7 +3017,7 @@ mod tests {
                 tools: Vec::new(),
                 usage: input
                     .zip(output)
-                    .map(|(input, output)| crate::store::Usage { input, output, cost: None }),
+                    .map(|(input, output)| crate::store::Usage { input, output, cost: None, billed_input: None }),
                 attachments: Vec::new(),
                 images: Vec::new(),
                 changes: Vec::new(),
@@ -3056,7 +3056,7 @@ mod tests {
             duration_ms: None,
             notes: Vec::new(),
             tools: Vec::new(),
-            usage: Some(crate::store::Usage { input, output, cost }),
+            usage: Some(crate::store::Usage { input, output, cost, billed_input: None }),
             attachments: Vec::new(),
             images: Vec::new(),
             changes: Vec::new(),

@@ -3189,13 +3189,7 @@ async fn run_agent_attempt(
             }
         };
         if let Some(step_usage) = step.usage {
-            let total = usage.get_or_insert(Usage {
-                input: 0,
-                output: 0,
-                cost: None,
-            });
-            total.input = step_usage.input;
-            total.output = total.output.saturating_add(step_usage.output);
+            record_step_usage(&mut usage, step_usage.input, step_usage.output);
         }
         if step.tool_calls.is_empty() {
             return Ok(AgentOutcome {
@@ -3742,12 +3736,25 @@ async fn priced_usage(
     let mut usage = usage?;
     let stored = state.store.state.lock().await;
     let fetched = stored.model_prices.get(&provider.id);
+    let input = usage.billed_input.unwrap_or(usage.input);
     usage.cost = provider::model_price(provider, model, fetched).map(|price| {
-        (usage.input as f64 * price.input_per_mtok
+        (input as f64 * price.input_per_mtok
             + usage.output as f64 * price.output_per_mtok)
             / 1_000_000.0
     });
     Some(usage)
+}
+
+fn record_step_usage(total: &mut Option<Usage>, input: u64, output: u64) {
+    let usage = total.get_or_insert(Usage {
+        input: 0,
+        output: 0,
+        cost: None,
+        billed_input: Some(0),
+    });
+    usage.input = input;
+    usage.output = usage.output.saturating_add(output);
+    usage.billed_input = Some(usage.billed_input.unwrap_or_default().saturating_add(input));
 }
 
 fn emit(sender: &UnboundedSender<String>, event: Value) {
@@ -3798,11 +3805,45 @@ mod tests {
             &AppState::test(store),
             &provider,
             "model",
-            Some(Usage { input: 1_000, output: 500, cost: None }),
+            Some(Usage { input: 1_000, output: 500, cost: None, billed_input: None }),
         )
         .await
         .expect("priced usage");
         assert_eq!(usage.cost, Some(0.02));
+    }
+
+    #[tokio::test]
+    async fn tool_turn_cost_uses_the_saturating_sum_of_step_inputs() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        store.state.lock().await.model_prices.insert(
+            "provider".into(),
+            BTreeMap::from([(
+                "model".into(),
+                ModelPrice { input_per_mtok: 1.0, output_per_mtok: 0.0 },
+            )]),
+        );
+        let provider = Provider {
+            id: "provider".into(),
+            kind: ProviderKind::Openai,
+            name: "Provider".into(),
+            enabled: true,
+            base_url: None,
+            api_key: None,
+            models: vec!["model".into()],
+            prices: BTreeMap::new(),
+            cli: None,
+        };
+        let mut usage = None;
+        record_step_usage(&mut usage, 100, 0);
+        record_step_usage(&mut usage, 150, 0);
+
+        let usage = priced_usage(&AppState::test(store), &provider, "model", usage)
+            .await
+            .expect("priced usage");
+        assert_eq!(usage.input, 150);
+        assert_eq!(usage.billed_input, Some(250));
+        assert_eq!(usage.cost, Some(250e-6));
     }
 
     #[test]

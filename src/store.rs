@@ -107,6 +107,8 @@ pub struct Usage {
     pub output: u64,
     #[serde(default)]
     pub cost: Option<f64>,
+    #[serde(skip)]
+    pub billed_input: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
