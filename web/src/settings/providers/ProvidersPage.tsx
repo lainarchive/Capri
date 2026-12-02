@@ -14,6 +14,8 @@ type Provider = {
   prices: Record<string, { input_per_mtok: number; output_per_mtok: number }>;
 };
 
+export type OllamaStatus = { running: boolean; models: string[] };
+
 type Draft = {
   kind: "openai" | "anthropic";
   name: string;
@@ -41,8 +43,16 @@ export function ProvidersPage() {
   const [editing, setEditing] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [ollama, setOllama] = useState<OllamaStatus | null>(null);
+  const [ollamaError, setOllamaError] = useState("");
+  const [pullModel, setPullModel] = useState("");
+  const [ollamaBusy, setOllamaBusy] = useState(false);
   const load = async () => setProviders((await capriApi<Provider[]>("GET", "/api/providers")).filter((provider) => provider.kind !== "cli"));
-  useEffect(() => { void load().catch((reason: unknown) => setError(String(reason))); }, []);
+  const loadOllama = async () => setOllama(await capriApi<OllamaStatus>("GET", "/api/ollama"));
+  useEffect(() => {
+    void load().catch((reason: unknown) => setError(String(reason)));
+    void loadOllama().catch((reason: unknown) => setOllamaError(String(reason)));
+  }, []);
   const set = <K extends keyof Draft>(key: K, value: Draft[K]) => setDraft((current) => ({ ...current, [key]: value }));
   const save = async () => {
     setBusy(true);
@@ -143,9 +153,47 @@ export function ProvidersPage() {
       setError(String(reason));
     }
   };
+  const connectOllama = async () => {
+    setOllamaBusy(true);
+    setOllamaError("");
+    try {
+      await refreshBotsAfterProviderMutation(() => capriApi("POST", "/api/ollama/connect"));
+      await Promise.all([load(), loadOllama()]);
+    } catch (reason) {
+      setOllamaError(String(reason));
+    } finally {
+      setOllamaBusy(false);
+    }
+  };
+  const pullOllama = async () => {
+    setOllamaBusy(true);
+    setOllamaError("");
+    try {
+      let status: OllamaStatus | undefined;
+      await refreshBotsAfterProviderMutation(async () => {
+        status = await capriApi<OllamaStatus>("POST", "/api/ollama/pull", { model: pullModel.trim() });
+      });
+      if (status) setOllama(status);
+      await load();
+    } catch (reason) {
+      setOllamaError(String(reason));
+    } finally {
+      setOllamaBusy(false);
+    }
+  };
   const editedProvider = providers.find((provider) => provider.id === editing);
   return (
     <div className="st-page st-wide" data-testid="providers-page">
+      <OllamaCard
+        status={ollama}
+        connected={providers.some((provider) => provider.id === "ollama")}
+        busy={ollamaBusy}
+        error={ollamaError}
+        model={pullModel}
+        onModelChange={setPullModel}
+        onConnect={() => void connectOllama()}
+        onPull={() => void pullOllama()}
+      />
       <div className="st-gh">{t("provider.title")}</div>
       {error && <p role="alert" className="st-upd-note err">{error}</p>}
       <div className="st-grp">
@@ -193,5 +241,70 @@ export function ProvidersPage() {
         {!providers.length && <div className="st-row"><div className="st-k"><span>{t("provider.empty")}</span></div></div>}
       </div>
     </div>
+  );
+}
+
+export function OllamaCard({
+  status,
+  connected,
+  busy,
+  error,
+  model,
+  onModelChange,
+  onConnect,
+  onPull,
+}: {
+  status: OllamaStatus | null;
+  connected: boolean;
+  busy: boolean;
+  error: string;
+  model: string;
+  onModelChange: (model: string) => void;
+  onConnect: () => void;
+  onPull: () => void;
+}) {
+  return (
+    <>
+      <div className="st-gh">{t("ollama.title")}</div>
+      <div className="st-grp" data-testid="ollama-card">
+        {status?.running ? (
+          <>
+            <div className="st-row">
+              <div className="st-k"><b>{t("ollama.running", { n: status.models.length })}</b></div>
+              <div className="st-v">
+                {connected ? (
+                  <span className="st-val">{t("ollama.connected")}</span>
+                ) : (
+                  <button className="st-btn" type="button" disabled={busy} onClick={onConnect}>{t("ollama.connect")}</button>
+                )}
+              </div>
+            </div>
+            <div className="st-row">
+              <div className="st-k"><b>{t("ollama.pull")}</b></div>
+              <div className="st-v st-pair">
+                <input
+                  className="bots-q"
+                  aria-label={t("ollama.pull")}
+                  placeholder="llama3.2"
+                  value={model}
+                  onChange={(event) => onModelChange(event.target.value)}
+                />
+                <button className="st-btn" type="button" disabled={busy || !model.trim()} onClick={onPull}>
+                  {busy ? t("ollama.pulling") : t("ollama.pull")}
+                </button>
+              </div>
+            </div>
+          </>
+        ) : status ? (
+          <div className="st-row">
+            <div className="st-k"><b>{t("ollama.notRunning")}</b></div>
+            <div className="st-v"><a href="https://ollama.com/download" target="_blank" rel="noreferrer">{t("ollama.download")}</a></div>
+          </div>
+        ) : (
+          <div className="st-row"><div className="st-k"><span>{t("ollama.checking")}</span></div></div>
+        )}
+        {error && <div className="st-row"><p role="alert" className="st-upd-note err">{error}</p></div>}
+      </div>
+    </>
   );
 }

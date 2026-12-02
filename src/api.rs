@@ -44,7 +44,7 @@ type ClarificationMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sen
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) store: Store,
-    client: reqwest::Client,
+    pub(crate) client: reqwest::Client,
     running: Arc<Mutex<HashMap<String, CancellationToken>>>,
     pub(crate) approvals: ApprovalMap,
     pub(crate) session_auto_approve: Arc<tokio::sync::Mutex<HashSet<String>>>,
@@ -136,6 +136,9 @@ pub(crate) fn router_with_state(state: AppState, allowed_hosts: Vec<String>) -> 
         .route("/bridge", get(crate::bridge::upgrade))
         .route("/api/health", get(health))
         .route("/api/providers", get(list_providers).post(create_provider))
+        .route("/api/ollama", get(ollama_status))
+        .route("/api/ollama/connect", post(ollama_connect))
+        .route("/api/ollama/pull", post(ollama_pull))
         .route(
             "/api/settings/voice",
             get(get_voice_settings)
@@ -232,6 +235,31 @@ impl IntoResponse for ApiError {
 
 async fn health() -> Json<Value> {
     Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }))
+}
+
+async fn ollama_status(State(state): State<AppState>) -> Json<crate::ollama::Status> {
+    Json(crate::ollama::status(&state.client).await)
+}
+
+async fn ollama_connect(
+    State(state): State<AppState>,
+) -> std::result::Result<Json<ProviderView>, ApiError> {
+    let provider = crate::ollama::connect(&state.client, &state.store).await?;
+    Ok(Json(provider::view(&provider)))
+}
+
+#[derive(Deserialize)]
+struct OllamaPull {
+    model: String,
+}
+
+async fn ollama_pull(
+    State(state): State<AppState>,
+    Json(input): Json<OllamaPull>,
+) -> std::result::Result<Json<crate::ollama::Status>, ApiError> {
+    Ok(Json(
+        crate::ollama::pull(&state.client, &state.store, &input.model).await?,
+    ))
 }
 
 async fn list_providers(State(state): State<AppState>) -> Json<Vec<ProviderView>> {

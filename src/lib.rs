@@ -6,6 +6,7 @@ pub mod command_path;
 pub mod checkpoint;
 pub mod git;
 pub mod mcp;
+pub mod ollama;
 pub mod plugin;
 pub mod provider;
 pub mod server;
