@@ -6764,77 +6764,77 @@ async fn post_turn(
         if let Some(command) = command {
             if !can_run_project_checks {
                 record_check_skipped(state, thread_id, &command, sender).await;
-                return PostTurnResult::None;
-            }
-            emit(sender, json!({"type":"status","text":"Running check…"}));
-            let output = run_project_command_for_thread_with_timeout(
-                state,
-                &thread,
-                project_dir,
-                &command,
-                cancellation,
-                Duration::from_secs(5 * 60),
-            )
-            .await;
-            if cancellation.is_cancelled() {
-                return PostTurnResult::None;
-            }
-            let failed = output.is_err();
-            let output_text = match output {
-                Ok(output) => output,
-                Err(error) => error.to_string(),
-            };
-            let matching_lines = filter_check_lines(&output_text, &wrote_files, &command);
-            let count = matching_lines.len();
-            let lines = if failed && count == 0 {
-                tail_lines(&output_text, 20)
-                    .lines()
-                    .map(str::to_owned)
-                    .collect()
             } else {
-                matching_lines
-            };
-            {
-                let mut stored = state.store.state.lock().await;
-                if let Some(current) = stored.threads.iter_mut().find(|row| row.id == thread_id) {
-                    if let Some(message) = current.messages.iter_mut().rev().find(|message| message.role == "assistant") {
-                        let title = if failed && count == 0 {
-                            "Check failed (not in files you changed)".to_owned()
+                emit(sender, json!({"type":"status","text":"Running check…"}));
+                let output = run_project_command_for_thread_with_timeout(
+                    state,
+                    &thread,
+                    project_dir,
+                    &command,
+                    cancellation,
+                    Duration::from_secs(5 * 60),
+                )
+                .await;
+                if cancellation.is_cancelled() {
+                    return PostTurnResult::None;
+                }
+                let failed = output.is_err();
+                let output_text = match output {
+                    Ok(output) => output,
+                    Err(error) => error.to_string(),
+                };
+                let matching_lines = filter_check_lines(&output_text, &wrote_files, &command);
+                let count = matching_lines.len();
+                let lines = if failed && count == 0 {
+                    tail_lines(&output_text, 20)
+                        .lines()
+                        .map(str::to_owned)
+                        .collect()
+                } else {
+                    matching_lines
+                };
+                {
+                    let mut stored = state.store.state.lock().await;
+                    if let Some(current) = stored.threads.iter_mut().find(|row| row.id == thread_id) {
+                        if let Some(message) = current.messages.iter_mut().rev().find(|message| message.role == "assistant") {
+                            let title = if failed && count == 0 {
+                                "Check failed (not in files you changed)".to_owned()
+                            } else {
+                                format!("Typecheck: {count} problems")
+                            };
+                            message.notes.push(format!(
+                                "{title}\nCommand: {command}\n{}",
+                                lines.join("\n")
+                            ));
+                        }
+                        current.check_rounds = if count == 0 {
+                            0
                         } else {
-                            format!("Typecheck: {count} problems")
+                            current.check_rounds
                         };
-                        message.notes.push(format!(
-                            "{title}\nCommand: {command}\n{}",
+                        let _ = state.store.save(&stored).await;
+                    }
+                }
+                emit(
+                    sender,
+                    json!({"type":"diagnostics","command":command,"count":count,"lines":lines,"failed":failed}),
+                );
+                if count > 0 {
+                    if thread.check_rounds < 3 {
+                        let mut stored = state.store.state.lock().await;
+                        if let Some(current) = stored.threads.iter_mut().find(|row| row.id == thread_id) {
+                            current.check_rounds = thread.check_rounds.saturating_add(1);
+                            let _ = state.store.save(&stored).await;
+                        }
+                        return PostTurnResult::Continue(format!(
+                            "The typecheck found problems in files you changed. Fix them before finishing:\n{}",
                             lines.join("\n")
                         ));
                     }
-                    current.check_rounds = if count == 0 {
-                        0
-                    } else {
-                        current.check_rounds
-                    };
-                    let _ = state.store.save(&stored).await;
+                    return PostTurnResult::Notice(
+                        "Still failing after 3 fix attempts; stopping.".into(),
+                    );
                 }
-            }
-            emit(
-                sender,
-                json!({"type":"diagnostics","command":command,"count":count,"lines":lines,"failed":failed}),
-            );
-            if count > 0 {
-                if thread.check_rounds < 3 {
-                    let mut stored = state.store.state.lock().await;
-                    if let Some(current) = stored.threads.iter_mut().find(|row| row.id == thread_id) {
-                        current.check_rounds = thread.check_rounds.saturating_add(1);
-                        let _ = state.store.save(&stored).await;
-                    }
-                    return PostTurnResult::Continue(format!(
-                        "The typecheck found problems in files you changed. Fix them before finishing:\n{}",
-                        lines.join("\n")
-                    ));
-                }
-                return PostTurnResult::Notice(
-                    "Still failing after 3 fix attempts; stopping.".into(),
-                );
             }
         }
     }
@@ -7484,6 +7484,56 @@ mod tests {
         let goal = stored.threads[0].goal.as_ref().expect("goal");
         assert_eq!(goal.status, crate::store::GoalStatus::Active);
         assert_eq!(goal.turns, 0);
+    }
+
+    #[tokio::test]
+    async fn skipped_typecheck_still_advances_a_goal_without_a_command() {
+        let project = tempfile::tempdir().expect("project");
+        let (_data, state, mut thread) =
+            test_post_turn_state(Some(project.path()), "still working").await;
+        thread.check_loop = true;
+        thread.autonomy = Autonomy::Low;
+        thread.goal = Some(crate::store::Goal {
+            objective: "finish the feature".into(),
+            check: None,
+            max_turns: 5,
+            turns: 0,
+            status: crate::store::GoalStatus::Active,
+            last_check: None,
+        });
+        {
+            let mut stored = state.store.state.lock().await;
+            stored.threads[0] = thread.clone();
+            stored.project_scripts.insert(
+                project.path().to_string_lossy().into_owned(),
+                crate::store::ProjectScripts {
+                    setup: String::new(),
+                    run: String::new(),
+                    check: Some("echo typecheck skipped".into()),
+                },
+            );
+        }
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let result = post_turn(
+            &state,
+            &thread.id,
+            vec!["src/main.rs".into()],
+            &sender,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(result, PostTurnResult::Continue(prompt) if prompt.contains("Keep working toward")));
+        let stored = state.store.state.lock().await;
+        let goal = stored.threads[0].goal.as_ref().expect("goal");
+        assert_eq!(goal.turns, 1);
+        assert_eq!(goal.status, crate::store::GoalStatus::Active);
+        drop(stored);
+        let raw = receiver.recv().await.expect("skipped check diagnostic");
+        let event: Value = serde_json::from_str(
+            raw.strip_prefix("data: ").expect("event data").trim(),
+        )
+        .expect("diagnostic JSON");
+        assert_eq!(event["skipped"], true);
     }
 
     #[tokio::test]
