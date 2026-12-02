@@ -371,20 +371,19 @@ export interface AppPreset {
   required: string[];
 }
 
-/** A curated plugin catalog entry (the bot profile's `cache/plugin-catalog.json`, read-only). */
-export interface CatalogEntry {
+export interface PluginStoreEntry {
+  id: string;
   name: string;
-  title: string;
-  description: string;
-  tier: string;
-  category: string;
   version: string;
-  repo: string;
-  maintainer: string;
-  platforms: string[];
-  tools: string[];
-  hooks: string[];
-  requires_env: string[];
+  description: string;
+  author: string;
+  installed_version: string | null;
+  update_available: boolean;
+}
+
+export interface PluginStoreCatalog {
+  entries: PluginStoreEntry[];
+  error: string | null;
 }
 
 /** One installed plugin of a bot (`plugins.manage list` through the bot's gateway). */
@@ -651,22 +650,6 @@ export interface VoiceSpeech {
   provider?: string;
 }
 
-export interface CatalogResult {
-  total: number;
-  matched: number;
-  entries: CatalogEntry[];
-  categories: Record<string, number>;
-  generated_at: string | null;
-}
-
-export interface InspectResult {
-  entry: CatalogEntry;
-  sha: string;
-  agent: boolean;
-  desktop: boolean;
-  warnings: string[];
-}
-
 /** One question of a clarify ask. Hermes' clarify tool asks 1-5 at once ("interview"); `qid` is its id. */
 export interface ClarifyQuestion {
   qid: string;
@@ -832,10 +815,8 @@ export interface OpMap {
   "automations.remove": { params: { id: string }; result: { id: string } };
   "automations.run_now": { params: { id: string }; result: { id: string } };
   "plugins.list": { params: { bot?: string }; result: { plugins: PluginManagerEntry[] } };
-  "plugins.catalog": {
-    params: { bot?: string; query?: string; category?: string; limit?: number };
-    result: CatalogResult;
-  };
+  "plugins.catalog": { params: Record<string, never>; result: PluginStoreCatalog };
+  "plugins.store_install": { params: { id: string }; result: { plugin: PluginManagerEntry } };
   "plugins.inspect": {
     params: { bot?: string; id: string };
     result: { plugin: PluginManagerEntry };

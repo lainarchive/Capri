@@ -9,6 +9,7 @@ pub mod git;
 pub mod mcp;
 pub mod ollama;
 pub mod plugin;
+pub mod plugin_store;
 pub mod provider;
 pub mod review;
 pub mod server;

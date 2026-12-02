@@ -13,6 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::{SinkExt, StreamExt};
+use reqwest::Client;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -20,7 +21,7 @@ use uuid::Uuid;
 
 use crate::{
     api::{AppState, PostMessage},
-    plugin,
+    plugin, plugin_store,
     store::{Agent, Image, Mode, RouteEntry, Store, Thread},
 };
 
@@ -1382,7 +1383,25 @@ async fn dispatch(
             Ok(json!({"tools":tools}))
         }
         "plugins.catalog" => {
-            Ok(json!({"total":0,"matched":0,"entries":[],"categories":{},"generated_at":null}))
+            plugin_store_catalog(&state.store).await
+        }
+        "plugins.store_install" => {
+            let id = plugin_id_param(request)?;
+            let client = Client::builder()
+                .build()
+                .map_err(|error| ("upstream", error.to_string()))?;
+            let index = plugin_store::fetch_index(&client)
+                .await
+                .map_err(plugin_store_bridge_error)?;
+            let entry = index
+                .plugins
+                .iter()
+                .find(|entry| entry.id == id)
+                .ok_or(("not_found", "Plugin is not in the store index.".into()))?;
+            let plugin = plugin_store::install(&state.store, &client, entry)
+                .await
+                .map_err(plugin_store_bridge_error)?;
+            Ok(json!({"plugin":plugin}))
         }
         "plugins.inspect" => {
             let id = plugin_id_param(request)?;
@@ -1616,6 +1635,63 @@ fn plugin_bridge_error(error: plugin::PluginError) -> BridgeError {
         _ => "bad_request",
     };
     (code, error.to_string())
+}
+
+fn plugin_store_bridge_error(error: plugin_store::PluginStoreError) -> BridgeError {
+    match error {
+        plugin_store::PluginStoreError::Plugin(error) => plugin_bridge_error(error),
+        error => {
+            let code = match &error {
+                plugin_store::PluginStoreError::Http(_)
+                | plugin_store::PluginStoreError::Status(_) => "upstream",
+                plugin_store::PluginStoreError::Io(_) => "internal",
+                _ => "bad_request",
+            };
+            (code, error.to_string())
+        }
+    }
+}
+
+async fn plugin_store_catalog(store: &Store) -> Result<Value, BridgeError> {
+    plugin_store_catalog_at(store, &plugin_store::configured_index_url()).await
+}
+
+async fn plugin_store_catalog_at(store: &Store, url: &str) -> Result<Value, BridgeError> {
+    let client = match Client::builder().build() {
+        Ok(client) => client,
+        Err(error) => return Ok(json!({"entries":[],"error":error.to_string()})),
+    };
+    let index = match plugin_store::fetch_index_at(&client, url).await {
+        Ok(index) => index,
+        Err(error) => return Ok(json!({"entries":[],"error":error.to_string()})),
+    };
+    let installed = plugin::list(store).await.map_err(plugin_bridge_error)?;
+    let installed_versions = installed
+        .iter()
+        .map(|plugin| (plugin.id.as_str(), plugin.version.as_str()))
+        .collect::<HashMap<_, _>>();
+    let entries = index
+        .plugins
+        .into_iter()
+        .map(|entry| {
+            let installed_version = installed_versions
+                .get(entry.id.as_str())
+                .map(|version| (*version).to_owned());
+            let update_available = installed_version
+                .as_ref()
+                .is_some_and(|version| version != &entry.version);
+            json!({
+                "id":entry.id,
+                "name":entry.name,
+                "version":entry.version,
+                "description":entry.description,
+                "author":entry.author,
+                "installed_version":installed_version,
+                "update_available":update_available,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({"entries":entries,"error":null}))
 }
 
 async fn thread_list(
@@ -2927,7 +3003,7 @@ mod tests {
         body::Body,
         http::header,
         response::Response,
-        routing::post,
+        routing::{get, post},
     };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -2946,6 +3022,50 @@ mod tests {
             "op": "plugins.toggle"
         });
         assert_eq!(plugin_id_param(&request).expect("plugin id"), "word-count");
+    }
+
+    #[tokio::test]
+    async fn plugin_store_catalog_marks_an_installed_older_version_for_update() {
+        let data = tempfile::tempdir().expect("data directory");
+        let store = Store::open(data.path()).await.expect("store");
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/plugins/word-count");
+        plugin::install(&store, &example, false)
+            .await
+            .expect("install example");
+        let app = Router::new().route(
+            "/index.json",
+            get(|| async {
+                Json(json!({
+                    "version":1,
+                    "plugins":[{
+                        "id":"word-count",
+                        "name":"Word Count",
+                        "version":"2.0.0",
+                        "description":"Count words.",
+                        "author":"Capri",
+                        "files":[]
+                    }]
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock listener");
+        let address = listener.local_addr().expect("mock address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("mock server");
+        });
+
+        let catalog = plugin_store_catalog_at(&store, &format!("http://{address}/index.json"))
+            .await
+            .expect("catalog");
+        assert_eq!(catalog["entries"][0]["installed_version"], "1.0.0");
+        assert_eq!(
+            catalog["entries"][0]["update_available"].as_bool(),
+            Some(true)
+        );
+        assert!(catalog["error"].is_null());
+        server.abort();
     }
 
     #[test]

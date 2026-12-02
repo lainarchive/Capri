@@ -2825,6 +2825,8 @@ export interface Actions {
   pluginManagerList(): Promise<PluginManagerEntry[]>;
   pluginManagerInspect(id: string): Promise<PluginManagerEntry>;
   pluginManagerInstall(path: string, replace: boolean): Promise<PluginManagerEntry>;
+  pluginManagerStoreCatalog(): Promise<OpMap["plugins.catalog"]["result"]>;
+  pluginManagerStoreInstall(id: string): Promise<PluginManagerEntry>;
   pluginManagerToggle(id: string, enabled: boolean): Promise<void>;
   pluginManagerRemove(id: string): Promise<void>;
   pluginManagerReload(): Promise<PluginManagerEntry[]>;
@@ -4057,6 +4059,13 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
     },
     async pluginManagerInstall(path, replace) {
       const result = await bridge.request("plugins.install", { bot: "", path, replace });
+      return result.plugin;
+    },
+    pluginManagerStoreCatalog() {
+      return bridge.request("plugins.catalog", {});
+    },
+    async pluginManagerStoreInstall(id) {
+      const result = await bridge.request("plugins.store_install", { id });
       return result.plugin;
     },
     async pluginManagerToggle(id, enabled) {
