@@ -181,10 +181,10 @@ describe("Plugins page", () => {
     expect(markup).not.toContain("Update to v1.9.0");
   });
 
-  it("shows Install after removing a plugin and reopening Store despite cached catalog state", async () => {
+  it("shows Install after another client removes a plugin before Store reopens", async () => {
     const cachedEntry = { ...storeEntry, installed_version: "1.0.0" };
     const store = {
-      pluginManagerList: vi.fn().mockResolvedValue([]),
+      pluginManagerList: vi.fn().mockResolvedValueOnce([plugin]).mockResolvedValueOnce([]),
       pluginManagerInspect: vi.fn().mockResolvedValue(plugin),
       pluginManagerInstall: vi.fn().mockResolvedValue(plugin),
       pluginManagerStoreCatalog: vi.fn().mockResolvedValue({ entries: [cachedEntry], error: null }),
@@ -194,10 +194,11 @@ describe("Plugins page", () => {
       pluginManagerReload: vi.fn().mockResolvedValue([]),
     };
     const actions = createPluginPageActions(store);
-    const plugins = await actions.remove("word-count");
+    await actions.storeData();
+    const reopenedStore = await actions.storeData();
     const panel = PluginStorePanel({
-      entries: [cachedEntry],
-      plugins,
+      entries: reopenedStore.catalog.entries,
+      plugins: reopenedStore.plugins,
       loading: false,
       error: "",
       busy: false,
@@ -207,7 +208,9 @@ describe("Plugins page", () => {
     });
     const markup = renderToStaticMarkup(panel);
 
-    expect(store.pluginManagerRemove).toHaveBeenCalledWith("word-count");
+    expect(store.pluginManagerList).toHaveBeenCalledTimes(2);
+    expect(store.pluginManagerStoreCatalog).toHaveBeenCalledTimes(2);
+    expect(reopenedStore.plugins).toEqual([]);
     expect(markup).toContain(">Install</button>");
   });
 

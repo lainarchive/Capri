@@ -56,7 +56,13 @@ export function createPluginPageActions(store: PluginPageStore) {
       const plugin = await store.pluginManagerInstall(path, replace);
       return { plugin, plugins: await store.pluginManagerList() };
     },
-    storeCatalog: () => store.pluginManagerStoreCatalog(),
+    async storeData() {
+      const [catalog, plugins] = await Promise.all([
+        store.pluginManagerStoreCatalog(),
+        store.pluginManagerList(),
+      ]);
+      return { catalog, plugins };
+    },
     async storeInstall(id: string) {
       const plugin = await store.pluginManagerStoreInstall(id);
       return { plugin, plugins: await store.pluginManagerList() };
@@ -195,9 +201,10 @@ export function LocalPluginsPage() {
     setStoreLoading(true);
     setStoreError("");
     try {
-      const result = await actions.storeCatalog();
-      setStoreEntries(result.entries);
-      setStoreError(result.error ?? "");
+      const result = await actions.storeData();
+      setStoreEntries(result.catalog.entries);
+      setPlugins(result.plugins);
+      setStoreError(result.catalog.error ?? "");
     } catch (reason) {
       setStoreEntries([]);
       setStoreError(errorMessage(reason));
