@@ -15,6 +15,7 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
@@ -67,6 +68,7 @@ pub(crate) async fn upgrade(
     headers: HeaderMap,
     uri: Uri,
     access: Option<Extension<BridgeAccess>>,
+    revoked: Option<Extension<CancellationToken>>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     let mut origins = headers.get_all(ORIGIN).iter();
@@ -90,7 +92,10 @@ pub(crate) async fn upgrade(
     if !allowed {
         return StatusCode::FORBIDDEN.into_response();
     }
-    upgrade.on_upgrade(move |socket| run(state, socket))
+    let revoked = revoked
+        .map(|Extension(token)| token)
+        .unwrap_or_else(CancellationToken::new);
+    upgrade.on_upgrade(move |socket| run(state, socket, revoked))
 }
 
 fn bridge_origin_allowed(
@@ -159,7 +164,7 @@ fn normalize_authority_host(host: &str) -> &str {
         .unwrap_or(host)
 }
 
-async fn run(state: AppState, socket: WebSocket) {
+async fn run(state: AppState, socket: WebSocket, revoked: CancellationToken) {
     let (mut sink, mut stream) = socket.split();
     let (outgoing, mut messages) = mpsc::unbounded_channel::<Message>();
     let mut events = state.store.subscribe_events();
@@ -183,13 +188,25 @@ async fn run(state: AppState, socket: WebSocket) {
     });
     tokio::spawn(async move {
         while let Some(message) = messages.recv().await {
-            if sink.send(message).await.is_err() {
+            let close = matches!(message, Message::Close(_));
+            if sink.send(message).await.is_err() || close {
                 break;
             }
         }
     });
     let runtime = BridgeRuntime::default();
-    while let Some(Ok(Message::Text(text))) = stream.next().await {
+    let mut revoked_now = false;
+    loop {
+        let message = tokio::select! {
+            _ = revoked.cancelled() => {
+                revoked_now = true;
+                break;
+            }
+            message = stream.next() => message,
+        };
+        let Some(Ok(Message::Text(text))) = message else {
+            break;
+        };
         let request: Value = match serde_json::from_str(&text) {
             Ok(request) => request,
             Err(_) => {
@@ -242,6 +259,9 @@ async fn run(state: AppState, socket: WebSocket) {
                 pending,
             ));
         }
+    }
+    if revoked_now {
+        let _ = outgoing.send(Message::Close(None));
     }
     let active = runtime
         .inner
@@ -2899,9 +2919,21 @@ mod tests {
     use std::{
         collections::HashMap,
         sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
     };
 
-    use axum::{Json, Router, body::Body, http::header, response::Response, routing::post};
+    use axum::{
+        Json, Router,
+        body::Body,
+        http::header,
+        response::Response,
+        routing::post,
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        time::timeout,
+    };
 
     use super::*;
     use crate::{provider::ProviderKind, store::Provider};
@@ -2921,6 +2953,64 @@ mod tests {
         assert_eq!(mode_command("creator").1, "Creator");
         assert_eq!(mode_command("plan").1, "Plan");
         assert_eq!(mode_command("build").1, "Build");
+    }
+
+    #[tokio::test]
+    async fn bridge_socket_closes_when_access_is_revoked() {
+        let data = tempfile::tempdir().expect("data directory");
+        let store = Store::open(data.path()).await.expect("store");
+        let state = AppState::test(store);
+        let revoked = CancellationToken::new();
+        let app = crate::server::router(
+            state,
+            data.path(),
+            Vec::new(),
+            None,
+            Some(revoked.clone()),
+        )
+        .expect("phone router");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("server");
+        });
+        let mut stream = TcpStream::connect(address).await.expect("connect");
+        stream
+            .write_all(
+                b"GET /bridge HTTP/1.1\r\n\
+                  Host: localhost\r\n\
+                  Connection: Upgrade\r\n\
+                  Upgrade: websocket\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  Sec-WebSocket-Version: 13\r\n\
+                  \r\n",
+            )
+            .await
+            .expect("websocket request");
+        let mut headers = Vec::new();
+        loop {
+            let mut byte = [0; 1];
+            stream.read_exact(&mut byte).await.expect("response headers");
+            headers.push(byte[0]);
+            if headers.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(headers.starts_with(b"HTTP/1.1 101"));
+
+        revoked.cancel();
+        let mut close_frame = [0; 2];
+        timeout(
+            Duration::from_secs(2),
+            stream.read_exact(&mut close_frame),
+        )
+        .await
+        .expect("websocket close timeout")
+        .expect("close frame");
+        assert_eq!(close_frame[0] & 0x0f, 0x08);
+        server.abort();
     }
 
     #[tokio::test]

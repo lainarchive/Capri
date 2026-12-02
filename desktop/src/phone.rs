@@ -8,6 +8,7 @@ use qrcode::{render::svg, QrCode};
 use serde::Serialize;
 use tauri::{AppHandle, State};
 use tokio::{net::TcpListener, process::Command, sync::Mutex, task::JoinHandle, time::timeout};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const PHONE_PORT: u16 = 8788;
@@ -30,6 +31,7 @@ pub struct PhoneAccessStatus {
 
 struct PhoneRuntime {
     task: Option<JoinHandle<()>>,
+    revoked: Option<CancellationToken>,
     status: PhoneAccessStatus,
 }
 
@@ -37,6 +39,7 @@ impl Default for PhoneRuntime {
     fn default() -> Self {
         Self {
             task: None,
+            revoked: None,
             status: PhoneAccessStatus {
                 on: false,
                 port: 0,
@@ -68,6 +71,9 @@ pub async fn phone_access_set(
 ) -> Result<PhoneAccessStatus, String> {
     let mut runtime = state.runtime.lock().await;
     if !on {
+        if let Some(revoked) = runtime.revoked.take() {
+            revoked.cancel();
+        }
         if let Some(task) = runtime.task.take() {
             task.abort();
         }
@@ -101,20 +107,22 @@ pub async fn phone_access_set(
     };
     let allowed_hosts = allowed_hosts(wifi, tailscale);
     let (_, web_dir) = super::capri_server_dirs(&app).map_err(|error| error.to_string())?;
+    let revoked = CancellationToken::new();
     let router = capri::server::router(
         server_state.inner().clone(),
         &web_dir,
         allowed_hosts,
         Some(token),
-        None,
+        Some(revoked.clone()),
     )
-        .map_err(|error| error.to_string())?;
+    .map_err(|error| error.to_string())?;
     let task = tokio::spawn(async move {
         if let Err(error) = axum::serve(listener, router).await {
             eprintln!("Capri phone server failed: {error}");
         }
     });
     runtime.task = Some(task);
+    runtime.revoked = Some(revoked);
     runtime.status = PhoneAccessStatus {
         on: true,
         port,
