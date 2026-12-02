@@ -229,6 +229,7 @@ async fn resolve_provider(
                     "Provider {provider_id} is not configured in Capri."
                 ))
             })?;
+        validate_review_provider(&provider)?;
         return Ok((provider, model.to_owned()));
     }
 
@@ -279,6 +280,16 @@ async fn resolve_provider(
         },
         model,
     ))
+}
+
+fn validate_review_provider(provider: &Provider) -> Result<()> {
+    if provider.kind == ProviderKind::Cli {
+        return Err(Error::Invalid(
+            "capri review needs an HTTP provider; CLI agents would run PR text with local permissions"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 fn parse_reference(reference: &str) -> Result<PullRequestRef> {
@@ -835,6 +846,20 @@ mod tests {
             prices: BTreeMap::new(),
             cli: None,
         }
+    }
+
+    #[test]
+    fn rejects_cli_providers_for_untrusted_pull_request_text() {
+        let mut provider = mock_provider("http://127.0.0.1:1234");
+        provider.kind = ProviderKind::Cli;
+
+        let error = validate_review_provider(&provider)
+            .expect_err("CLI provider must be rejected")
+            .to_string();
+        assert_eq!(
+            error,
+            "Invalid request: capri review needs an HTTP provider; CLI agents would run PR text with local permissions"
+        );
     }
 
     fn client() -> Client {
