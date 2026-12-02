@@ -6099,6 +6099,10 @@ async fn run_route(
         );
         return;
     }
+    let git_status_at_start = match thread.project_dir.as_deref() {
+        Some(project_dir) => git_status_snapshot(project_dir).await,
+        None => None,
+    };
     let base_messages = provider_chat_messages(&thread, None).await;
     let system_prompt = agent_system_prompt(&state, &thread).await;
     let cwd = thread
@@ -6356,8 +6360,12 @@ async fn run_route(
                 record_usage(&state, &candidate.id, outcome.usage).await;
                 let now = now_ms();
                 let usage = priced_usage(&state, &candidate, &entry.model, outcome.usage).await;
-                let wrote_files =
-                    wrote_files_from_tools(&outcome.tools, thread.project_dir.as_deref()).await;
+                let wrote_files = wrote_files_from_tools(
+                    &outcome.tools,
+                    thread.project_dir.as_deref(),
+                    git_status_at_start.as_ref(),
+                )
+                .await;
                 let assistant = StoredMessage {
                     id: Uuid::new_v4().to_string(),
                     role: "assistant".into(),
@@ -6574,7 +6582,45 @@ enum PostTurnResult {
     Notice(String),
 }
 
-async fn wrote_files_from_tools(tools: &[ToolRun], project_dir: Option<&str>) -> Vec<String> {
+struct GitStatusSnapshot {
+    records: Vec<Vec<u8>>,
+}
+
+async fn git_status_snapshot(project_dir: &str) -> Option<GitStatusSnapshot> {
+    let output = Command::new("git")
+        .args(["status", "--porcelain=v1", "--untracked-files=all", "-z"])
+        .current_dir(project_dir)
+        .output()
+        .await
+        .ok()?;
+    output.status.success().then(|| GitStatusSnapshot {
+        records: porcelain_records(&output.stdout),
+    })
+}
+
+fn porcelain_records(stdout: &[u8]) -> Vec<Vec<u8>> {
+    let mut records = Vec::new();
+    let mut lines = stdout.split(|byte| *byte == 0);
+    while let Some(record) = lines.next() {
+        if record.is_empty() {
+            continue;
+        }
+        records.push(record.to_vec());
+        if record
+            .get(..2)
+            .is_some_and(|status| status.contains(&b'R') || status.contains(&b'C'))
+        {
+            let _ = lines.next();
+        }
+    }
+    records
+}
+
+async fn wrote_files_from_tools(
+    tools: &[ToolRun],
+    project_dir: Option<&str>,
+    git_status_at_start: Option<&GitStatusSnapshot>,
+) -> Vec<String> {
     let mut files = Vec::new();
     for tool in tools.iter().filter(|tool| matches!(tool.name.as_str(), "write_file" | "edit")) {
         let Some(path) = tool
@@ -6600,27 +6646,19 @@ async fn wrote_files_from_tools(tools: &[ToolRun], project_dir: Option<&str>) ->
     }
     if tools.iter().any(|tool| tool.name == "run_command")
         && let Some(project_dir) = project_dir
-        && let Ok(output) = Command::new("git")
-            .args(["status", "--porcelain=v1", "--untracked-files=all", "-z"])
-            .current_dir(project_dir)
-            .output()
-            .await
-        && output.status.success()
+        && let Some(git_status_at_start) = git_status_at_start
+        && let Some(git_status_at_end) = git_status_snapshot(project_dir).await
     {
-        let mut records = output.stdout.split(|byte| *byte == 0);
-        while let Some(record) = records.next() {
+        for record in git_status_at_end.records {
+            if git_status_at_start.records.contains(&record) {
+                continue;
+            }
             let Some(path) = record.get(3..) else {
                 continue;
             };
             let path = String::from_utf8_lossy(path).replace('\\', "/");
             if !path.is_empty() && !files.contains(&path) {
                 files.push(path);
-            }
-            if record
-                .get(..2)
-                .is_some_and(|status| status.contains(&b'R') || status.contains(&b'C'))
-            {
-                let _ = records.next();
             }
         }
     }
@@ -7112,6 +7150,11 @@ mod tests {
             .output()
             .expect("git init");
         assert!(init.status.success());
+        std::fs::write(project.path().join("pre-dirty.ts"), "const before = true;")
+            .expect("pre-dirty file");
+        let project_dir = project.path().to_string_lossy().into_owned();
+        let git_status_at_start =
+            git_status_snapshot(&project_dir).await.expect("initial git status");
         std::fs::write(project.path().join("created by command.ts"), "const x = 1;")
             .expect("write command output");
         std::fs::create_dir(project.path().join("src")).expect("src directory");
@@ -7133,8 +7176,12 @@ mod tests {
                 output: String::new(),
             },
         ];
-        let project_dir = project.path().to_string_lossy().into_owned();
-        let files = wrote_files_from_tools(&tools, Some(&project_dir)).await;
+        let files = wrote_files_from_tools(
+            &tools,
+            Some(&project_dir),
+            Some(&git_status_at_start),
+        )
+        .await;
         assert_eq!(
             files
                 .iter()
@@ -7143,6 +7190,7 @@ mod tests {
             1
         );
         assert!(files.contains(&"created by command.ts".to_owned()));
+        assert!(!files.contains(&"pre-dirty.ts".to_owned()));
     }
 
     #[test]
