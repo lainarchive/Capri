@@ -1755,6 +1755,9 @@ async fn thread_set_auto_approve(state: &AppState, request: &Value) -> Result<Va
         .save(&stored)
         .await
         .map_err(|error| ("internal", error.to_string()))?;
+    if !auto_approve {
+        state.session_auto_approve.lock().await.remove(id);
+    }
     Ok(json!({"auto_approve":auto_approve}))
 }
 
@@ -2944,6 +2947,13 @@ mod tests {
 
         assert!(approved.await.expect("approval decision"));
         assert!(crate::api::thread_auto_approve(&state, "thread").await);
+        thread_set_auto_approve(
+            &state,
+            &json!({"bot":"bot","thread":"thread","auto_approve":false}),
+        )
+        .await
+        .expect("turn off thread access");
+        assert!(!crate::api::thread_auto_approve(&state, "thread").await);
         let stored = state.store.state.lock().await;
         assert!(!stored.threads[0].auto_approve);
         drop(stored);
