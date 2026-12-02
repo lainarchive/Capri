@@ -232,32 +232,73 @@ async fn run(
             }
         };
         let id = request.get("id").cloned().unwrap_or(Value::Null);
-        let op = request.get("op").and_then(Value::as_str).unwrap_or("");
+        let op = request
+            .get("op")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let request_state = state.clone();
+        let request_runtime = runtime.clone();
+        let request_outgoing = outgoing.clone();
+        let handling = tokio::spawn(async move {
+            if op == "chat.send" {
+                match prepare_send(
+                    &request_state,
+                    &request_runtime,
+                    &request_outgoing,
+                    &request,
+                )
+                .await
+                {
+                    Ok((result, pending)) => (Ok(result), pending.into_iter().collect()),
+                    Err(error) => (Err(error), Vec::new()),
+                }
+            } else if op == "chat.compare" {
+                match prepare_compare(
+                    &request_state,
+                    &request_runtime,
+                    &request_outgoing,
+                    &request,
+                )
+                .await
+                {
+                    Ok((result, pending)) => (Ok(result), pending),
+                    Err(error) => (Err(error), Vec::new()),
+                }
+            } else if op == "chat.steer" {
+                (
+                    steer(
+                        &request_state,
+                        &request_runtime,
+                        &request_outgoing,
+                        &request,
+                    )
+                    .await,
+                    Vec::new(),
+                )
+            } else {
+                (
+                    dispatch(
+                        &request_state,
+                        &request_runtime,
+                        &request_outgoing,
+                        &op,
+                        &request,
+                    )
+                    .await,
+                    Vec::new(),
+                )
+            }
+        });
         let (result, pending) = tokio::select! {
             _ = revoked.cancelled() => {
                 revoked_now = true;
                 break;
             }
-            result = async {
-                if op == "chat.send" {
-                    match prepare_send(&state, &runtime, &outgoing, &request).await {
-                        Ok((result, pending)) => (Ok(result), pending.into_iter().collect()),
-                        Err(error) => (Err(error), Vec::new()),
-                    }
-                } else if op == "chat.compare" {
-                    match prepare_compare(&state, &runtime, &outgoing, &request).await {
-                        Ok((result, pending)) => (Ok(result), pending),
-                        Err(error) => (Err(error), Vec::new()),
-                    }
-                } else if op == "chat.steer" {
-                    (steer(&state, &runtime, &outgoing, &request).await, Vec::new())
-                } else {
-                    (
-                        dispatch(&state, &runtime, &outgoing, op, &request).await,
-                        Vec::new(),
-                    )
-                }
-            } => result,
+            result = handling => match result {
+                Ok(result) => result,
+                Err(_) => (Err(("internal", "Request handler failed.".into())), Vec::new()),
+            },
         };
         let frame = match result {
             Ok(result) => json!({"id":id,"ok":true,"result":result}),
@@ -3031,14 +3072,16 @@ mod tests {
         Json, Router,
         body::Body,
         http::header,
-        response::Response,
+        response::{IntoResponse, Response},
         routing::{get, post},
     };
     use tokio::{
+        extract::{Path as AxumPath, State as AxumState},
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
         sync::Notify,
         time::timeout,
+    use sha2::{Digest, Sha256};
     };
 
     use super::*;
@@ -3059,6 +3102,87 @@ mod tests {
         let data = tempfile::tempdir().expect("data directory");
         let store = Store::open(data.path()).await.expect("store");
         let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/plugins/word-count");
+    #[derive(Clone)]
+    struct DelayedStore {
+        index: Value,
+        files: Arc<HashMap<String, Vec<u8>>>,
+        file_requested: Arc<Notify>,
+        release_file: Arc<Notify>,
+    }
+
+    async fn serve_delayed_store(
+        AxumState(store): AxumState<DelayedStore>,
+        AxumPath(file): AxumPath<String>,
+    ) -> Response {
+        if file == "index.json" {
+            return Json(store.index).into_response();
+        }
+        if file == "count.mjs" {
+            store.file_requested.notify_one();
+            store.release_file.notified().await;
+        }
+        store
+            .files
+            .get(&format!("/{file}"))
+            .map(|bytes| (StatusCode::OK, Body::from(bytes.clone())).into_response())
+            .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
+    }
+
+    async fn open_raw_websocket(address: std::net::SocketAddr) -> TcpStream {
+        let mut stream = TcpStream::connect(address).await.expect("connect");
+        stream
+            .write_all(
+                b"GET /bridge HTTP/1.1\r\n\
+                  Host: localhost\r\n\
+                  Connection: Upgrade\r\n\
+                  Upgrade: websocket\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  Sec-WebSocket-Version: 13\r\n\
+                  \r\n",
+            )
+            .await
+            .expect("websocket request");
+        let mut headers = Vec::new();
+        loop {
+            let mut byte = [0; 1];
+            stream.read_exact(&mut byte).await.expect("response headers");
+            headers.push(byte[0]);
+            if headers.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(headers.starts_with(b"HTTP/1.1 101"));
+        stream
+    }
+
+    async fn send_websocket_text(stream: &mut TcpStream, payload: &str) {
+        assert!(payload.len() < 126);
+        let mask = [0x13, 0x37, 0x42, 0x99];
+        let mut frame = Vec::with_capacity(payload.len() + 6);
+        frame.push(0x81);
+        frame.push(0x80 | payload.len() as u8);
+        frame.extend_from_slice(&mask);
+        frame.extend(
+            payload
+                .bytes()
+                .enumerate()
+                .map(|(index, byte)| byte ^ mask[index % mask.len()]),
+        );
+        stream.write_all(&frame).await.expect("websocket text");
+    }
+
+    async fn read_websocket_close(stream: &mut TcpStream) {
+        let mut close_frame = [0; 2];
+        timeout(
+            Duration::from_secs(2),
+            stream.read_exact(&mut close_frame),
+        )
+        .await
+        .expect("websocket close timeout")
+        .expect("close frame");
+        assert_eq!(close_frame[0] & 0x0f, 0x08);
+    }
+
         plugin::install(&store, &example, false)
             .await
             .expect("install example");
@@ -3295,6 +3419,133 @@ mod tests {
         let (reply, approved) = oneshot::channel();
         state
             .approvals
+    #[tokio::test]
+    async fn bridge_revocation_leaves_a_stalled_store_install_to_finish() {
+        let data = tempfile::tempdir().expect("data directory");
+        let store = Store::open(data.path()).await.expect("store");
+        let state = AppState::test(store.clone());
+        let revoked = CancellationToken::new();
+
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/plugins/word-count");
+        let names = ["capri-plugin.json", "count.mjs", "panel.html", "SKILL.md"];
+        let mut files = HashMap::new();
+        for name in names {
+            files.insert(
+                format!("/{name}"),
+                std::fs::read(example.join(name)).expect("example plugin file"),
+            );
+        }
+        let manifest: Value =
+            serde_json::from_slice(files.get("/capri-plugin.json").expect("manifest"))
+                .expect("manifest JSON");
+        let store_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("store listener");
+        let store_address = store_listener.local_addr().expect("store address");
+        let file_entries = names
+            .iter()
+            .map(|name| {
+                let bytes = files.get(&format!("/{name}")).expect("plugin file");
+                json!({
+                    "path":name,
+                    "url":format!("http://{store_address}/{name}"),
+                    "sha256":format!("{:x}", Sha256::digest(bytes)),
+                })
+            })
+            .collect::<Vec<_>>();
+        let delayed_store = DelayedStore {
+            index: json!({
+                "version":1,
+                "plugins":[{
+                    "id":"word-count",
+                    "name":"Word Count",
+                    "version":manifest["version"],
+                    "description":"Count words in a project file.",
+                    "author":"Capri",
+                    "files":file_entries,
+                }]
+            }),
+            files: Arc::new(files),
+            file_requested: Arc::new(Notify::new()),
+            release_file: Arc::new(Notify::new()),
+        };
+        let file_requested = delayed_store.file_requested.clone();
+        let release_file = delayed_store.release_file.clone();
+        let store_app = Router::new()
+            .route("/{file}", get(serve_delayed_store))
+            .with_state(delayed_store);
+        let store_server = tokio::spawn(async move {
+            axum::serve(store_listener, store_app)
+                .await
+                .expect("store server");
+        });
+
+        let runtime = BridgeRuntime {
+            store_index_url: Some(format!("http://{store_address}/index.json")),
+            ..BridgeRuntime::default()
+        };
+        let route_state = state.clone();
+        let route_revoked = revoked.clone();
+        let route_runtime = runtime.clone();
+        let app = Router::new().route(
+            "/bridge",
+            get(move |upgrade: WebSocketUpgrade| {
+                let state = route_state.clone();
+                let revoked = route_revoked.clone();
+                let runtime = route_runtime.clone();
+                async move {
+                    upgrade.on_upgrade(move |socket| run(state, socket, revoked, runtime))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bridge listener");
+        let address = listener.local_addr().expect("bridge address");
+        let bridge_server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("bridge server");
+        });
+        let mut stream = open_raw_websocket(address).await;
+        send_websocket_text(
+            &mut stream,
+            &json!({
+                "id":"install",
+                "op":"plugins.store_install",
+                "plugin_id":"word-count"
+            })
+            .to_string(),
+        )
+        .await;
+
+        timeout(Duration::from_secs(2), file_requested.notified())
+            .await
+            .expect("plugin file request timeout");
+        revoked.cancel();
+        read_websocket_close(&mut stream).await;
+        release_file.notify_one();
+
+        let installed = timeout(Duration::from_secs(5), async {
+            loop {
+                let plugins = plugin::list(&store).await.expect("list installed plugins");
+                if plugins.iter().any(|plugin| plugin.id == "word-count") {
+                    break plugins;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("store install did not finish");
+        assert!(
+            !installed
+                .iter()
+                .find(|plugin| plugin.id == "word-count")
+                .expect("installed plugin")
+                .enabled
+        );
+        bridge_server.abort();
+        store_server.abort();
+    }
+
             .lock()
             .await
             .insert(("thread".into(), "call".into()), reply);
