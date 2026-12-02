@@ -2967,6 +2967,14 @@ fn translate_core_event(
                 .unwrap_or(Value::String(String::new()));
             vec![value]
         }
+        "status" => {
+            let mut value = event("status");
+            value["text"] = source
+                .get("text")
+                .cloned()
+                .unwrap_or(Value::String(String::new()));
+            vec![value]
+        }
         "attempt" => {
             let mut value = event("status");
             value["text"] = json!(format!(

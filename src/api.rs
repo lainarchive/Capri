@@ -5789,6 +5789,25 @@ async fn save_done_message(
     assistant: StoredMessage,
     sender: &UnboundedSender<String>,
 ) -> bool {
+    save_done_message_with_event(state, thread_id, assistant, sender, true).await
+}
+
+async fn save_done_message_deferred(
+    state: &AppState,
+    thread_id: &str,
+    assistant: StoredMessage,
+    sender: &UnboundedSender<String>,
+) -> bool {
+    save_done_message_with_event(state, thread_id, assistant, sender, false).await
+}
+
+async fn save_done_message_with_event(
+    state: &AppState,
+    thread_id: &str,
+    assistant: StoredMessage,
+    sender: &UnboundedSender<String>,
+    emit_done: bool,
+) -> bool {
     let mut stored = state.store.state.lock().await;
     let Some(current) = stored
         .threads
@@ -5816,15 +5835,16 @@ async fn save_done_message(
     if shared_thread {
         schedule_team_thread_push(state, thread_id.to_owned());
     }
-    let usage = assistant.usage;
-    emit(
-        sender,
-        json!({
-            "type": "done",
-            "message": assistant,
-            "usage": usage,
-        }),
-    );
+    if emit_done {
+        emit(
+            sender,
+            json!({
+                "type": "done",
+                "message": assistant,
+                "usage": assistant.usage,
+            }),
+        );
+    }
     true
 }
 
@@ -6352,10 +6372,27 @@ async fn run_route(
                     kind: None,
                     created_at: now,
                 };
-                if save_done_message(&state, &thread.id, assistant, &sender).await
-                    && !cancellation.is_cancelled()
+                let done_event = json!({
+                    "type":"done",
+                    "message":assistant.clone(),
+                    "usage":assistant.usage,
+                });
+                if save_done_message_deferred(
+                    &state,
+                    &thread.id,
+                    assistant,
+                    &sender,
+                )
+                .await
                 {
-                    match post_turn(&state, &thread.id, wrote_files, &sender, &cancellation).await {
+                    let post_turn_result = if cancellation.is_cancelled() {
+                        PostTurnResult::None
+                    } else {
+                        post_turn(&state, &thread.id, wrote_files, &sender, &cancellation).await
+                    };
+                    emit(&sender, done_event);
+                    if !cancellation.is_cancelled() {
+                        match post_turn_result {
                         PostTurnResult::Continue(prompt) => {
                             if let Some(next) = append_auto_message(
                                 &state,
@@ -6380,6 +6417,7 @@ async fn run_route(
                             append_auto_notice(&state, &thread.id, note, &sender).await;
                         }
                         PostTurnResult::None => {}
+                        }
                     }
                 }
                 return;
@@ -6722,6 +6760,7 @@ async fn post_turn(
                 record_check_skipped(state, thread_id, &command, sender).await;
                 return PostTurnResult::None;
             }
+            emit(sender, json!({"type":"status","text":"Running check…"}));
             let output = run_project_command_for_thread_with_timeout(
                 state,
                 &thread,
@@ -6807,6 +6846,7 @@ async fn post_turn(
             record_check_skipped(state, thread_id, check, sender).await;
             return PostTurnResult::None;
         }
+        emit(sender, json!({"type":"status","text":"Running check…"}));
         let output = if let Some(project_dir) = thread.project_dir.as_deref() {
             run_project_command_for_thread_with_timeout(
                 state,
@@ -7472,6 +7512,90 @@ mod tests {
                 .iter()
                 .any(|note| note.contains("Check failed (not in files you changed)"))
         );
+    }
+
+    #[tokio::test]
+    async fn run_route_emits_done_after_the_post_turn_check() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let project = directory.path().join("project");
+        tokio::fs::create_dir(&project).await.expect("project");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let fake = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let has_tool_result = body["messages"]
+                    .as_array()
+                    .is_some_and(|messages| messages.iter().any(|message| message["role"] == "tool"));
+                let stream = if has_tool_result {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Created the file.\"}}]}\n\ndata: [DONE]\n\n"
+                } else {
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"write-1\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"generated.ts\\\",\\\"content\\\":\\\"const x = 1;\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n"
+                };
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(stream))
+                    .expect("fake response")
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, fake).await.expect("fake server");
+        });
+        let route = vec![RouteEntry {
+            provider_id: "mock".into(),
+            model: "m".into(),
+        }];
+        let mut thread = Thread::new(
+            String::new(),
+            Some(project.to_string_lossy().into_owned()),
+            route.clone(),
+        );
+        thread.id = "thread".into();
+        thread.autonomy = Autonomy::High;
+        thread.auto_approve = true;
+        thread.check_loop = true;
+        thread
+            .messages
+            .push(stored_message("user", "user", "Create a file."));
+        let store = store_with_thread(&directory.path().join("store"), address, thread.clone()).await;
+        let project_dir = project.to_string_lossy().into_owned();
+        store.state.lock().await.project_scripts.insert(
+            project_dir,
+            crate::store::ProjectScripts {
+                setup: String::new(),
+                run: String::new(),
+                check: Some("echo check passed".into()),
+            },
+        );
+        let state = AppState::test(store);
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        run_route(state, thread, route, sender, CancellationToken::new()).await;
+        let mut events = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            if let Some(payload) = event.strip_prefix("data: ")
+                && let Ok(value) = serde_json::from_str::<Value>(payload)
+            {
+                events.push(value);
+            }
+        }
+        let running_check = events
+            .iter()
+            .position(|event| event["type"] == "status" && event["text"] == "Running check…")
+            .expect("running check status");
+        let diagnostics = events
+            .iter()
+            .position(|event| event["type"] == "diagnostics")
+            .expect("diagnostics");
+        let done = events
+            .iter()
+            .position(|event| event["type"] == "done")
+            .expect("done");
+        assert!(running_check < diagnostics);
+        assert!(diagnostics < done);
+        server.abort();
     }
 
     #[tokio::test]
