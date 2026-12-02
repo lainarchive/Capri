@@ -139,6 +139,7 @@ describe("Plugins page", () => {
     const onInstall = vi.fn((id: string) => void actions.storeInstall(id));
     const panel = PluginStorePanel({
       entries: [storeEntry],
+      plugins: [],
       loading: false,
       error: "",
       busy: false,
@@ -156,10 +157,41 @@ describe("Plugins page", () => {
     expect(pluginManagerStoreInstall).toHaveBeenCalledWith("word-count");
   });
 
+  it("shows Install after removing a plugin and reopening Store despite cached catalog state", async () => {
+    const cachedEntry = { ...storeEntry, installed_version: "1.0.0" };
+    const store = {
+      pluginManagerList: vi.fn().mockResolvedValue([]),
+      pluginManagerInspect: vi.fn().mockResolvedValue(plugin),
+      pluginManagerInstall: vi.fn().mockResolvedValue(plugin),
+      pluginManagerStoreCatalog: vi.fn().mockResolvedValue({ entries: [cachedEntry], error: null }),
+      pluginManagerStoreInstall: vi.fn().mockResolvedValue(plugin),
+      pluginManagerToggle: vi.fn().mockResolvedValue(undefined),
+      pluginManagerRemove: vi.fn().mockResolvedValue(undefined),
+      pluginManagerReload: vi.fn().mockResolvedValue([]),
+    };
+    const actions = createPluginPageActions(store);
+    const plugins = await actions.remove("word-count");
+    const panel = PluginStorePanel({
+      entries: [cachedEntry],
+      plugins,
+      loading: false,
+      error: "",
+      busy: false,
+      installingId: null,
+      onInstall: vi.fn(),
+      onRetry: vi.fn(),
+    });
+    const markup = renderToStaticMarkup(panel);
+
+    expect(store.pluginManagerRemove).toHaveBeenCalledWith("word-count");
+    expect(markup).toContain(">Install</button>");
+  });
+
   it("shows an inline store error and calls Retry", () => {
     const onRetry = vi.fn();
     const panel = PluginStorePanel({
       entries: [],
+      plugins: [],
       loading: false,
       error: "Store unavailable",
       busy: false,

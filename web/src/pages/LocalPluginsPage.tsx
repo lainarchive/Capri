@@ -54,6 +54,7 @@ export function createPluginPageActions(store: PluginPageStore) {
 
 export function PluginStorePanel({
   entries,
+  plugins,
   loading,
   error,
   busy,
@@ -62,6 +63,7 @@ export function PluginStorePanel({
   onRetry,
 }: {
   entries: PluginStoreEntry[];
+  plugins: PluginManagerEntry[];
   loading: boolean;
   error: string;
   busy: boolean;
@@ -91,10 +93,11 @@ export function PluginStorePanel({
       ) : (
         <div className="pl-store-list" data-testid="plugin-store-list">
           {entries.map((entry) => {
-            const installed = entry.installed_version !== null;
+            const installed = plugins.find((plugin) => plugin.id === entry.id);
+            const updateAvailable = installed !== undefined && installed.version !== entry.version;
             const label = !installed
               ? t("plug.install")
-              : entry.update_available
+              : updateAvailable
                 ? t("plug.manager.updateTo", { version: entry.version })
                 : t("plug.installed");
             return (
@@ -108,9 +111,9 @@ export function PluginStorePanel({
                   <p>{entry.description}</p>
                 </div>
                 <button
-                  className={`pg-btn${installed && entry.update_available ? " pri" : ""}`}
+                  className={`pg-btn${updateAvailable ? " pri" : ""}`}
                   type="button"
-                  disabled={busy || (installed && !entry.update_available)}
+                  disabled={busy || (installed !== undefined && !updateAvailable)}
                   data-testid={`store-install-${entry.id}`}
                   onClick={() => onInstall(entry.id)}
                 >
@@ -189,8 +192,8 @@ export function LocalPluginsPage() {
   }, [store.conn, reload]);
 
   useEffect(() => {
-    if (store.conn === "open" && section === "store" && !storeLoaded) void loadStore();
-  }, [store.conn, section, storeLoaded, loadStore]);
+    if (store.conn === "open" && section === "store") void loadStore();
+  }, [store.conn, section, loadStore]);
 
   const install = async (event: FormEvent) => {
     event.preventDefault();
@@ -221,7 +224,6 @@ export function LocalPluginsPage() {
       const result = await actions.storeInstall(id);
       setPlugins(result.plugins);
       setSection("installed");
-      setStoreLoaded(false);
       setError("");
       window.dispatchEvent(new Event("capri-plugins-change"));
     } catch (reason) {
@@ -292,7 +294,11 @@ export function LocalPluginsPage() {
             { value: "installed", label: t("plug.manager.installedTab") },
             { value: "store", label: t("plug.manager.storeTab") },
           ]}
-          onChange={(value) => setSection(value as "installed" | "store")}
+          onChange={(value) => {
+            const next = value as "installed" | "store";
+            if (next === "store") setStoreLoaded(false);
+            setSection(next);
+          }}
           label={t("plug.manager.tabs")}
           small
           testId="plugin-section-tabs"
@@ -300,6 +306,7 @@ export function LocalPluginsPage() {
         {section === "store" ? (
           <PluginStorePanel
             entries={storeEntries}
+            plugins={plugins}
             loading={storeLoading || !storeLoaded}
             error={storeError}
             busy={busy}
