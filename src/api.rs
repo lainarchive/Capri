@@ -3540,16 +3540,22 @@ async fn rewind_thread(
         .iter()
         .rposition(|message| message.role == "user" && !message.auto)
         .ok_or_else(|| Error::Invalid("There is no user turn to rewind.".into()))?;
-    let turn_id = snapshot.messages[index].id.clone();
+    let turns = snapshot.messages[index..]
+        .iter()
+        .filter(|message| message.role == "user")
+        .map(|message| message.id.clone())
+        .collect::<Vec<_>>();
     if let Some(project_dir) = snapshot.project_dir.as_deref() {
-        crate::checkpoint::undo_turn(
-            state.store.data_dir(),
-            &snapshot.id,
-            &turn_id,
-            project_dir,
-            false,
-        )
-        .await?;
+        for turn in turns.iter().rev() {
+            crate::checkpoint::undo_turn(
+                state.store.data_dir(),
+                &snapshot.id,
+                turn,
+                project_dir,
+                false,
+            )
+            .await?;
+        }
     }
     let mut stored = state.store.state.lock().await;
     let thread = stored
@@ -11025,6 +11031,21 @@ data: [DONE]
         crate::checkpoint::finish(snapshot)
             .await
             .expect("checkpoint finishes");
+        let snapshot = crate::checkpoint::begin(
+            &store,
+            "thread",
+            "auto-user",
+            Some(&project.to_string_lossy()),
+        )
+        .await
+        .expect("auto continuation checkpoint begins")
+        .expect("auto continuation project checkpoint");
+        tokio::fs::write(project.join("README.md"), "after continuation")
+            .await
+            .expect("changed by auto continuation");
+        crate::checkpoint::finish(snapshot)
+            .await
+            .expect("auto continuation checkpoint finishes");
         let state = AppState {
             store: store.clone(),
             client: reqwest::Client::new(),
