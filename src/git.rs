@@ -299,7 +299,7 @@ pub async fn diff(project: &Path, path: Option<&str>) -> Result<String> {
 }
 
 pub async fn revert(project: &Path, path: &str) -> Result<()> {
-    let (root, target) = project_path(project, path).await?;
+    let (_, target) = project_path(project, path).await?;
     let (root, project) = repo_paths(project).await?;
     let scope = project_scope(&root, &project)?;
     let (_, entries) = status_entries(&root, &scope).await?;

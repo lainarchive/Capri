@@ -82,7 +82,8 @@ describe("DiffTab worktree loading", () => {
   it("uses stored checkpoint files when the selected transcript turn is not restored", () => {
     const stored = [{ path: "styles.css", kind: "update" as const, lines: ["+new"], added: 1, removed: 0 }];
     expect(preferStoredTurnFiles([], stored)).toEqual(stored);
-    expect(preferStoredTurnFiles([{ path: "menu.js" }], stored)).toEqual([{ path: "menu.js" }]);
+    const live = [{ path: "menu.js", kind: "update" as const, lines: ["+live"], added: 1, removed: 0 }];
+    expect(preferStoredTurnFiles(live, stored)).toEqual(live);
   });
 
   it("changes the Git status load key when a turn emits a diff", () => {

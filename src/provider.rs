@@ -645,6 +645,7 @@ impl UsageAccumulator {
             input: self.input.unwrap_or_default(),
             output: self.output.unwrap_or_default(),
             cost: None,
+            billed_input: None,
         })
     }
 }
