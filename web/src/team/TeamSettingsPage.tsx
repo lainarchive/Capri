@@ -1,0 +1,114 @@
+import { useEffect, useState, type FormEvent } from "react";
+import { capriApi } from "../lib/capriApi";
+import { TEAM_SETTINGS_EVENT, type TeamSettingsView } from "./types";
+import "./team.css";
+
+const EMPTY: TeamSettingsView = { server_url: "", display_name: "", has_token: false };
+
+export async function saveTeamSettings(server_url: string, token: string, display_name: string) {
+  const saved = await capriApi<TeamSettingsView>("PUT", "/api/team/settings", {
+    server_url,
+    token,
+    display_name,
+  });
+  if (typeof window !== "undefined") window.dispatchEvent(new Event(TEAM_SETTINGS_EVENT));
+  return saved;
+}
+
+export function TeamSettingsPage() {
+  const [settings, setSettings] = useState(EMPTY);
+  const [token, setToken] = useState("");
+  const [status, setStatus] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void capriApi<TeamSettingsView>("GET", "/api/team/settings")
+      .then((value) => active && setSettings(value))
+      .catch((reason) => active && setError(String(reason)));
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const save = async (event?: FormEvent) => {
+    event?.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setStatus("");
+    setError("");
+    try {
+      const saved = await saveTeamSettings(settings.server_url, token, settings.display_name);
+      setSettings(saved);
+      setToken("");
+      setStatus("Team settings saved.");
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const test = async () => {
+    if (busy) return;
+    setBusy(true);
+    setStatus("");
+    setError("");
+    try {
+      await capriApi("POST", "/api/team/test");
+      setStatus("Connection successful.");
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="st-page team-settings" data-testid="team-settings-page">
+      <div className="st-title"><div><b>Team</b><span>Share threads with teammates.</span></div></div>
+      <form onSubmit={(event) => void save(event)}>
+        <div className="st-gh st-gh0">Connection</div>
+        <div className="st-grp team-settings-fields">
+          <label>
+            <span>Server URL</span>
+            <input
+              type="url"
+              value={settings.server_url}
+              onChange={(event) => setSettings((current) => ({ ...current, server_url: event.target.value }))}
+              placeholder="https://team.example"
+              autoComplete="url"
+            />
+          </label>
+          <label>
+            <span>Token</span>
+            <input
+              type="password"
+              value={token}
+              onChange={(event) => setToken(event.target.value)}
+              placeholder={settings.has_token ? "Saved; leave blank to keep" : "Team token"}
+              autoComplete="new-password"
+            />
+          </label>
+          <label>
+            <span>Display name</span>
+            <input
+              type="text"
+              value={settings.display_name}
+              onChange={(event) => setSettings((current) => ({ ...current, display_name: event.target.value }))}
+              autoComplete="name"
+            />
+          </label>
+        </div>
+        <div className="team-settings-actions">
+          <button className="st-btn" type="submit" disabled={busy}>Save</button>
+          <button className="st-btn" type="button" disabled={busy || !settings.has_token} onClick={() => void test()}>Test</button>
+          {busy && <span role="status">Working…</span>}
+          {status && <span role="status">{status}</span>}
+          {error && <span role="alert">{error}</span>}
+        </div>
+      </form>
+    </section>
+  );
+}

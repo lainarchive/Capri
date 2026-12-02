@@ -48,7 +48,7 @@ function snapshot(): ResumeSnap {
     {
       bot: st.selectedBot,
       bots: st.bots.map((b) => b.name),
-      view: st.ui.view === "mission" || st.ui.view === "devin" ? "chat" : st.ui.view,
+      view: st.ui.view === "mission" || st.ui.view === "devin" || st.ui.view === "team-thread" ? "chat" : st.ui.view,
       session: st.ui.session,
       panelOpen: st.ui.panelOpen,
       panelTab: st.ui.panelTab,

@@ -30,6 +30,7 @@ import { ComputerPage } from "./computer/ComputerPage";
 import { VoicePage } from "./voice/VoicePage";
 import { PhonePage } from "./phone/PhonePage";
 import { DevinPage } from "./devin/DevinPage";
+import { TeamSettingsPage } from "../team/TeamSettingsPage";
 import { AvatarEditor, BotFacts, NameEditor, PictureActions, placeName, useBotInfo, usePictureEditor } from "./BotIdentity";
 import { BotSections } from "./BotSections";
 import { BackupModel } from "./BackupModel";
@@ -55,6 +56,7 @@ const APP_PAGES: { id: string; label: Key }[] = [
   { id: "mcp", label: "set.mcp" },
   { id: "phone", label: "set.phone" },
   { id: "devin", label: "set.devin" },
+  { id: "team", label: "Team" as Key },
 ];
 
 const STATUS: Record<string, Key> = { online: "bot.online", offline: "bot.offline", starting: "bot.starting" };
@@ -250,6 +252,8 @@ export default function Settings({ page }: SlotProps["settings"]) {
           <PhonePage />
         ) : current === "devin" ? (
           <DevinPage />
+        ) : current === "team" ? (
+          <TeamSettingsPage />
         ) : current === "computer" ? (
           <ComputerPage />
         ) : (

@@ -16,6 +16,7 @@ export interface ThreadRow {
   /** An approval or question of it waits (as the bridge saw it). */
   needs: boolean;
   auto_approve?: boolean;
+  shared?: boolean;
   provider?: string;
   model?: string;
   message_count: number;
