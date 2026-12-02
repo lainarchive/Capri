@@ -462,7 +462,7 @@ mod tests {
             repository.path().canonicalize().expect("canonical repository")
         );
         assert_eq!(worktree.base, base);
-        assert!(worktree.path.ends_with("worktrees/thread-id"));
+        assert!(Path::new(&worktree.path).ends_with(Path::new("worktrees").join("thread-id")));
         assert!(worktree.branch.starts_with("capri/fix-the-parser-"));
         assert_eq!(git(Path::new(&worktree.path), &["rev-parse", "HEAD"]).await, base);
     }
