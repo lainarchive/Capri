@@ -195,6 +195,8 @@ pub fn cli_providers() -> Vec<(Provider, bool)> {
                     models: vec!["default".into()],
                     prices: Default::default(),
                     cli: Some(preset.id.into()),
+                    pool: None,
+                    limits: None,
                 },
                 available,
             )
@@ -1760,6 +1762,8 @@ mod tests {
             models: Vec::new(),
             prices: BTreeMap::from([("model".into(), ModelPrice { input_per_mtok: 4.0, output_per_mtok: 8.0 })]),
             cli: None,
+            pool: None,
+            limits: None,
         };
         let fetched = BTreeMap::from([("model".into(), ModelPrice { input_per_mtok: 1.0, output_per_mtok: 2.0 })]);
         assert_eq!(model_price(&provider, "model", Some(&fetched)), provider.prices.get("model").copied());

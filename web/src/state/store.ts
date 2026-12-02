@@ -543,6 +543,7 @@ export interface Chat {
   provider: string;
   reasoning: string;
   auto_approve?: boolean;
+  autonomy?: "off" | "low" | "medium" | "high";
   /** What the route sends for `reasoning` when Hermes says so (`reasoning_wire`); "" when it does not. */
   reasoningWire: string;
   mode?: ChatMode;
@@ -1398,6 +1399,7 @@ function applyOpened(chat: Chat, opened: ChatOpenResult, now: number, bot: strin
     provider: res.provider,
     reasoning: res.reasoning,
     auto_approve: res.auto_approve ?? chat.auto_approve ?? false,
+    autonomy: res.autonomy ?? chat.autonomy ?? (res.auto_approve ? "high" : "low"),
     reasoningWire: res.reasoning_wire ?? "",
     mode: res.mode ?? chat.mode ?? "build",
     todos: res.todos ?? chat.todos ?? [],
@@ -1522,6 +1524,8 @@ export type Action =
   /** A bot's threads as `thread.list` read them (rows the app already holds keep their live title and time). */
   | { type: "threads"; bot: string; threads: ThreadRow[] }
   | { type: "thread.autoApprove"; bot: string; thread: string; autoApprove: boolean }
+  | { type: "thread.autonomy"; bot: string; thread: string; autonomy: "off" | "low" | "medium" | "high" }
+  | { type: "thread.run"; bot: string; thread: string; run: ThreadRow["run"] }
   /** One thread joined (made here, or the bot opened one) or changed (named, active). */
   | { type: "thread.upsert"; bot: string; row: ThreadRow }
   /** A thread was archived: its row, its chat and the asks in it go. */
@@ -2140,6 +2144,31 @@ export function reduce(state: AppState, a: Action): AppState {
           ...state.threads,
           [a.bot]: (state.threads[a.bot] ?? []).map((row) =>
             row.thread === a.thread ? { ...row, auto_approve: a.autoApprove } : row,
+          ),
+        },
+      };
+    case "thread.autonomy":
+      return {
+        ...state,
+        chats: state.chats[a.bot]?.sessionId === a.thread
+          ? { ...state.chats, [a.bot]: { ...state.chats[a.bot]!, autonomy: a.autonomy, auto_approve: a.autonomy === "high" } }
+          : state.chats,
+        threads: {
+          ...state.threads,
+          [a.bot]: state.threads[a.bot]?.map((row) =>
+            row.thread === a.thread
+              ? { ...row, autonomy: a.autonomy, auto_approve: a.autonomy === "high" }
+              : row,
+          ),
+        },
+      };
+    case "thread.run":
+      return {
+        ...state,
+        threads: {
+          ...state.threads,
+          [a.bot]: (state.threads[a.bot] ?? []).map((row) =>
+            row.thread === a.thread ? { ...row, run: a.run } : row,
           ),
         },
       };
@@ -2998,6 +3027,7 @@ export interface Actions {
   /** Re-read a bot's threads (`thread.list`). */
   loadThreads(bot: string): Promise<void>;
   setThreadAutoApprove(bot: string, thread: string, autoApprove: boolean): Promise<void>;
+  setThreadAutonomy(bot: string, thread: string, autonomy: "off" | "low" | "medium" | "high"): Promise<void>;
   /** A new, empty thread under `bot`, opened in the main column (the composer takes focus). */
   newThread(bot: string, cwd?: string): Promise<string | null>;
   /** `./thread <text>`: a new thread under `bot`, opened, with `first` sent as its first message (it names the
@@ -4355,6 +4385,10 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
     async setThreadAutoApprove(bot, thread, auto_approve) {
       const result = await threadReq("thread.set_auto_approve", { bot, thread, auto_approve });
       dispatch({ type: "thread.autoApprove", bot, thread, autoApprove: result.auto_approve });
+    },
+    async setThreadAutonomy(bot, thread, autonomy) {
+      const result = await threadReq("thread.set_autonomy", { bot, thread, autonomy });
+      dispatch({ type: "thread.autonomy", bot, thread, autonomy: result.autonomy });
     },
     newThread(bot, cwd) {
       // one press = one thread: a second press while the create is out reuses it (a fresh key would make a second thread)

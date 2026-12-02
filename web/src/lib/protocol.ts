@@ -729,6 +729,7 @@ export interface ChatOpenResult {
   messages: Msg[];
   running: boolean;
   auto_approve?: boolean;
+  autonomy?: "off" | "low" | "medium" | "high";
   /** Turns of this chat Hermes lost in a restart: the chat is paused until they are discarded. */
   lost?: LostTurn[];
   model: string;

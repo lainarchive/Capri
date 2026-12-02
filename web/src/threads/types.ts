@@ -16,6 +16,8 @@ export interface ThreadRow {
   /** An approval or question of it waits (as the bridge saw it). */
   needs: boolean;
   auto_approve?: boolean;
+  autonomy?: "off" | "low" | "medium" | "high";
+  run?: { started_at: number; status: "running" | "interrupted" | "paused"; reason?: string | null; resumes: number } | null;
   shared?: boolean;
   port?: number | null;
   provider?: string;
@@ -53,6 +55,8 @@ export interface ThreadOpenResult {
   todos?: import("../lib/protocol").PlanItem[];
   mode?: import("../lib/protocol").ChatMode;
   auto_approve?: boolean;
+  autonomy?: "off" | "low" | "medium" | "high";
+  run?: { started_at: number; status: "running" | "interrupted" | "paused"; reason?: string | null; resumes: number } | null;
   compare_group?: string | null;
   worktree?: { repo: string; branch: string; path: string; base: string } | null;
 }
@@ -68,6 +72,7 @@ export interface ThreadOps {
   "thread.list": { params: { bot: string }; result: { threads: ThreadRow[] } };
   "thread.open": { params: { bot: string; thread: string }; result: ThreadOpenResult };
   "thread.set_auto_approve": { params: { bot: string; thread: string; auto_approve: boolean }; result: { auto_approve: boolean } };
+  "thread.set_autonomy": { params: { bot: string; thread: string; autonomy: "off" | "low" | "medium" | "high" }; result: { auto_approve: boolean; autonomy: "off" | "low" | "medium" | "high" } };
   "thread.remove": { params: { bot: string; thread: string }; result: { thread: string; archived: boolean; kept_worktree?: string } };
   "git.status": { params: { bot: string; thread: string }; result: GitStatus };
   "git.diff": { params: { bot: string; thread: string; path?: string }; result: { diff: string } };

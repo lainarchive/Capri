@@ -13,11 +13,13 @@ use uuid::Uuid;
 use crate::{Result, automation::Automation};
 use crate::provider::ProviderKind;
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct State {
     pub providers: Vec<Provider>,
     pub threads: Vec<Thread>,
+    #[serde(default)]
+    pub usage_ledger: Vec<UsageMark>,
     #[serde(default)]
     pub mcp_servers: Vec<McpServer>,
     #[serde(default)]
@@ -38,6 +40,97 @@ pub struct State {
     pub devin: Option<DevinSettings>,
     #[serde(default)]
     pub team: Option<TeamSettings>,
+    #[serde(default)]
+    pub sandbox: SandboxSettings,
+    #[serde(default = "default_auto_resume")]
+    pub auto_resume: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            providers: Vec::new(),
+            threads: Vec::new(),
+            usage_ledger: Vec::new(),
+            mcp_servers: Vec::new(),
+            agents: Vec::new(),
+            plugins: Vec::new(),
+            automations: Vec::new(),
+            model_context_lengths: BTreeMap::new(),
+            model_prices: BTreeMap::new(),
+            project_scripts: BTreeMap::new(),
+            voice: VoiceSettings::default(),
+            devin: None,
+            team: None,
+            sandbox: SandboxSettings::default(),
+            auto_resume: true,
+        }
+    }
+}
+
+fn default_auto_resume() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Autonomy {
+    Off,
+    #[default]
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SandboxSettings {
+    pub enabled: bool,
+    pub runtime: String,
+    pub image: String,
+    pub network: bool,
+}
+
+impl Default for SandboxSettings {
+    fn default() -> Self {
+        let path = std::env::var_os("PATH");
+        let runtime = ["docker", "podman"]
+            .into_iter()
+            .find(|name| {
+                path.as_ref().is_some_and(|path| {
+                    std::env::split_paths(path).any(|directory| directory.join(name).is_file())
+                })
+            })
+            .unwrap_or("docker");
+        Self {
+            enabled: false,
+            runtime: runtime.into(),
+            image: "node:22-bookworm".into(),
+            network: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ProviderLimits {
+    pub five_hour_tokens: Option<u64>,
+    pub weekly_tokens: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct UsageMark {
+    pub provider_id: String,
+    pub at_ms: u64,
+    pub tokens: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RunMark {
+    pub started_at: u64,
+    pub status: String,
+    pub reason: Option<String>,
+    pub resumes: u32,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -185,6 +278,10 @@ pub struct Provider {
     #[serde(default)]
     pub prices: BTreeMap<String, ModelPrice>,
     pub cli: Option<String>,
+    #[serde(default)]
+    pub pool: Option<String>,
+    #[serde(default)]
+    pub limits: Option<ProviderLimits>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -264,6 +361,8 @@ pub struct Thread {
     #[serde(default)]
     pub auto_approve: bool,
     #[serde(default)]
+    pub autonomy: Autonomy,
+    #[serde(default)]
     pub shared: bool,
     #[serde(default)]
     pub mode: Mode,
@@ -282,6 +381,8 @@ pub struct Thread {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_notice: Option<SetupNotice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunMark>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compare_group: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub todos: Vec<TodoItem>,
@@ -299,6 +400,7 @@ impl Thread {
             title,
             project_dir,
             auto_approve: false,
+            autonomy: Autonomy::Low,
             shared: false,
             mode: Mode::Build,
             effort: None,
@@ -308,6 +410,7 @@ impl Thread {
             worktree: None,
             port: None,
             setup_notice: None,
+            run: None,
             compare_group: None,
             todos: Vec::new(),
             route,
@@ -330,11 +433,12 @@ impl Store {
     pub async fn open(data_dir: &Path) -> Result<Self> {
         fs::create_dir_all(data_dir).await?;
         let state_path = data_dir.join("state.json");
-        let state = match fs::read(&state_path).await {
+        let mut state: State = match fs::read(&state_path).await {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => State::default(),
             Err(error) => return Err(error.into()),
         };
+        normalize_legacy_thread_access(&mut state);
         let (events, _) = broadcast::channel(256);
         Ok(Self {
             state: Arc::new(Mutex::new(state)),
@@ -380,6 +484,15 @@ impl Store {
     }
 }
 
+fn normalize_legacy_thread_access(state: &mut State) {
+    for thread in &mut state.threads {
+        if thread.auto_approve {
+            thread.autonomy = Autonomy::High;
+        }
+        thread.auto_approve = thread.autonomy == Autonomy::High;
+    }
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -415,6 +528,26 @@ mod tests {
         assert!(provider.enabled);
     }
 
+    #[test]
+    fn old_auto_approve_threads_migrate_to_high_autonomy() {
+        let mut state: State = serde_json::from_value(serde_json::json!({
+            "threads": [{
+                "id": "old-thread",
+                "title": "Old",
+                "project_dir": null,
+                "auto_approve": true,
+                "route": [],
+                "messages": [],
+                "created_at": 1,
+                "updated_at": 1
+            }]
+        }))
+        .expect("old state");
+        normalize_legacy_thread_access(&mut state);
+        assert_eq!(state.threads[0].autonomy, Autonomy::High);
+        assert!(state.threads[0].auto_approve);
+    }
+
     #[tokio::test]
     async fn provider_state_round_trips_without_exposing_api_key() {
         let directory = tempfile::tempdir().expect("temporary directory");
@@ -429,6 +562,8 @@ mod tests {
             models: vec!["model-a".into()],
             prices: Default::default(),
             cli: None,
+            pool: None,
+            limits: None,
         };
         {
             let mut state = store.state.lock().await;

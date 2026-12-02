@@ -137,6 +137,7 @@ export const REMOTE_OPS: Record<PageOp, OpRule> = {
   "thread.list": ok("bot name only"),
   "thread.open": ok("a thread id the server listed"),
   "thread.set_auto_approve": ok("a thread id the server listed and an explicit access choice"),
+  "thread.set_autonomy": ok("a thread id the server listed and an explicit autonomy level"),
   "thread.remove": ok("a thread id the server listed"),
   "thread.prs": ok("a thread id the server listed"),
   "runs.node_session": ok("run, node or ref ids the server's own reads named"),

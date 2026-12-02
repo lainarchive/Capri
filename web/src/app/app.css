@@ -637,6 +637,7 @@ html[data-layout="rail"][data-theme="dark"][data-palette="tahoe"] .codex-sidebar
 }
 [data-layout="codex"] .codex-access {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 2px;
   padding: 2px;
@@ -666,6 +667,22 @@ html[data-layout="rail"][data-theme="dark"][data-palette="tahoe"] .codex-sidebar
 [data-layout="codex"] .codex-access button:disabled {
   opacity: 0.55;
   cursor: default;
+}
+[data-layout="codex"] .codex-sandboxed {
+  margin: 0 6px;
+  padding: 2px 6px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line));
+  border-radius: 999px;
+  color: var(--accent);
+  font-size: 10px;
+  white-space: nowrap;
+}
+[data-layout="codex"] .codex-cli-disclaimer {
+  max-width: 330px;
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 10px;
+  text-align: right;
 }
 [data-layout="codex"] .codex-access-error {
   max-width: 250px;

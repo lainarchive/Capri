@@ -84,6 +84,24 @@
   border-radius: var(--r);
   background: var(--grp-bg);
 }
+.sb-image {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.sb-image input {
+  width: min(220px, 34vw);
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  color: var(--body);
+  background: var(--glass, var(--raise));
+  font: inherit;
+}
+.sb-error {
+  color: var(--danger);
+}
 .st-row {
   display: flex;
   align-items: center;

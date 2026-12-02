@@ -30,9 +30,9 @@ use crate::{
     Error, Result, mcp,
     provider::{self, ChatMessage, ProviderKind, ProviderView},
     store::{
-        Agent, ChatMessage as StoredMessage, Effort, Image, McpServer, McpTransport, Mode,
-        DevinSettings, Provider, RouteEntry, Store, TeamSettings, Thread, ToolRun, Usage,
-        VoiceSettings, now_ms,
+        Agent, Autonomy, ChatMessage as StoredMessage, Effort, Image, McpServer, McpTransport,
+        Mode, DevinSettings, Provider, ProviderLimits, RouteEntry, SandboxSettings, Store,
+        TeamSettings, Thread, ToolRun, Usage, VoiceSettings, now_ms,
     },
 };
 
@@ -43,6 +43,7 @@ const TEAM_MESSAGE_MAX_BYTES: usize = 64 * 1024 - 1;
 const TEAM_MESSAGE_TRUNCATION: &str = "\n…[truncated]";
 const TEAM_PAYLOAD_MAX_BYTES: usize = 1536 * 1024;
 const TEAM_MESSAGE_LIMIT: usize = 2_000;
+static SANDBOX_RUN_ID: AtomicU64 = AtomicU64::new(0);
 type ApprovalKey = (String, String);
 pub(crate) type ApprovalMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sender<bool>>>>;
 type ClarificationMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sender<String>>>>;
@@ -320,6 +321,15 @@ pub(crate) fn router_with_state(state: AppState, allowed_hosts: Vec<String>) -> 
             get(get_devin_messages).post(post_devin_message),
         )
         .route("/api/providers/test", post(test_provider))
+        .route(
+            "/api/sandbox",
+            get(get_sandbox).put(update_sandbox),
+        )
+        .route("/api/sandbox/test", post(test_sandbox))
+        .route(
+            "/api/settings/general",
+            get(get_general_settings).put(update_general_settings),
+        )
         .route("/api/mcp", get(list_mcp_servers).post(create_mcp_server))
         .route(
             "/api/mcp/{id}",
@@ -752,6 +762,97 @@ impl TeamSettingsView {
             unshared,
         }
     }
+}
+
+async fn get_sandbox(State(state): State<AppState>) -> Json<SandboxSettings> {
+    Json(state.store.state.lock().await.sandbox.clone())
+}
+
+#[derive(Serialize, Deserialize)]
+struct GeneralSettings {
+    auto_resume: bool,
+}
+
+async fn get_general_settings(State(state): State<AppState>) -> Json<GeneralSettings> {
+    Json(GeneralSettings {
+        auto_resume: state.store.state.lock().await.auto_resume,
+    })
+}
+
+async fn update_general_settings(
+    State(state): State<AppState>,
+    Json(input): Json<GeneralSettings>,
+) -> std::result::Result<Json<GeneralSettings>, ApiError> {
+    let mut stored = state.store.state.lock().await;
+    stored.auto_resume = input.auto_resume;
+    state.store.save(&stored).await?;
+    Ok(Json(input))
+}
+
+#[derive(Deserialize)]
+struct SandboxUpdate {
+    enabled: bool,
+    image: String,
+    network: bool,
+}
+
+async fn update_sandbox(
+    State(state): State<AppState>,
+    Json(input): Json<SandboxUpdate>,
+) -> std::result::Result<Json<SandboxSettings>, ApiError> {
+    if input.image.trim().is_empty() || input.image.len() > 256 {
+        return Err(Error::Invalid("A valid sandbox image is required.".into()).into());
+    }
+    let mut stored = state.store.state.lock().await;
+    stored.sandbox.enabled = input.enabled;
+    stored.sandbox.image = input.image.trim().to_owned();
+    stored.sandbox.network = input.network;
+    stored.sandbox.runtime = detected_sandbox_runtime();
+    let updated = stored.sandbox.clone();
+    state.store.save(&stored).await?;
+    Ok(Json(updated))
+}
+
+async fn test_sandbox(
+    State(state): State<AppState>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let settings = state.store.state.lock().await.sandbox.clone();
+    if !sandbox_runtime_available(&settings.runtime) {
+        return Err(Error::Upstream(
+            "Sandbox is on but Docker/Podman wasn't found.".into(),
+        )
+        .into());
+    }
+    let command = Command::new(&settings.runtime)
+        .args(["run", "--rm", settings.image.as_str(), "true"])
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(Duration::from_secs(90), command)
+        .await
+        .map_err(|_| Error::Upstream("Sandbox test timed out.".into()))?
+        .map_err(|_| Error::Upstream("Sandbox is on but Docker/Podman wasn't found.".into()))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::Upstream(truncate_output(&detail, 4 * 1024)).into());
+    }
+    Ok(Json(json!({"ok": true})))
+}
+
+fn detected_sandbox_runtime() -> String {
+    ["docker", "podman"]
+        .into_iter()
+        .find(|runtime| sandbox_runtime_available(runtime))
+        .unwrap_or("docker")
+        .to_owned()
+}
+
+fn sandbox_runtime_available(runtime: &str) -> bool {
+    if !matches!(runtime, "docker" | "podman") {
+        return false;
+    }
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|directory| directory.join(runtime).is_file())
+    })
 }
 
 async fn get_team_settings(State(state): State<AppState>) -> Json<TeamSettingsView> {
@@ -1597,6 +1698,8 @@ async fn test_provider(
         models: Vec::new(),
         prices: Default::default(),
         cli: None,
+        pool: None,
+        limits: None,
     };
     let models = provider::fetch_models(&state.client, &candidate).await?;
     Ok(Json(json!({ "ok": true, "models": models })))
@@ -2034,6 +2137,7 @@ struct PatchThread {
     title: Option<String>,
     project_dir: Option<String>,
     auto_approve: Option<bool>,
+    autonomy: Option<Autonomy>,
     route: Option<Vec<RouteEntry>>,
     mode: Option<Mode>,
     #[serde(default, deserialize_with = "deserialize_nullable_field")]
@@ -2074,7 +2178,15 @@ async fn patch_thread(
     if let Some(project_dir) = input.project_dir {
         thread.project_dir = normalize_project_dir(project_dir);
     }
-    if let Some(auto_approve) = input.auto_approve {
+    if let Some(autonomy) = input.autonomy {
+        thread.autonomy = autonomy;
+        thread.auto_approve = autonomy == Autonomy::High;
+    } else if let Some(auto_approve) = input.auto_approve {
+        thread.autonomy = if auto_approve {
+            Autonomy::High
+        } else {
+            Autonomy::Low
+        };
         thread.auto_approve = auto_approve;
     }
     if let Some(route) = input.route {
@@ -3240,14 +3352,14 @@ async fn request_user_answer(
     answer
 }
 
-pub(crate) async fn thread_auto_approve(state: &AppState, thread_id: &str) -> bool {
+pub(crate) async fn thread_autonomy(state: &AppState, thread_id: &str) -> Autonomy {
     if state
         .session_auto_approve
         .lock()
         .await
         .contains(thread_id)
     {
-        return true;
+        return Autonomy::High;
     }
     state
         .store
@@ -3257,7 +3369,70 @@ pub(crate) async fn thread_auto_approve(state: &AppState, thread_id: &str) -> bo
         .threads
         .iter()
         .find(|thread| thread.id == thread_id)
-        .is_some_and(|thread| thread.auto_approve)
+        .map_or(Autonomy::Low, |thread| thread.autonomy)
+}
+
+fn risky_command(command: &str) -> bool {
+    let command = command.to_ascii_lowercase();
+    [
+        "rm -r",
+        "rm -rf",
+        "git push",
+        "git reset --hard",
+        "git clean",
+        "sudo",
+        "| sh",
+        "|sh",
+        "| bash",
+        "|bash",
+        "chmod -r",
+        "npm publish",
+        "cargo publish",
+        "docker",
+        "mkfs",
+        "dd ",
+    ]
+    .iter()
+    .any(|needle| command.contains(needle))
+        || command.contains("curl") && command.contains("|") && command.contains("sh")
+        || command.contains("wget") && command.contains("|") && command.contains("sh")
+}
+
+fn needs_approval(
+    autonomy: Autonomy,
+    target: &ToolTarget,
+    command: Option<&str>,
+) -> bool {
+    match autonomy {
+        Autonomy::High => false,
+        Autonomy::Off => !matches!(
+            target,
+            ToolTarget::Builtin(
+                BuiltinTool::ReadFile
+                    | BuiltinTool::ListDir
+                    | BuiltinTool::AskUser
+                    | BuiltinTool::LoadSkill
+                    | BuiltinTool::Delegate
+                    | BuiltinTool::UpdateTodos
+            )
+        ),
+        Autonomy::Low => matches!(
+            target,
+            ToolTarget::Builtin(BuiltinTool::RunCommand)
+                | ToolTarget::Plugin { .. }
+                | ToolTarget::Mcp { .. }
+                | ToolTarget::Builtin(BuiltinTool::PluginManager)
+        ),
+        Autonomy::Medium => match target {
+            ToolTarget::Builtin(BuiltinTool::RunCommand) => {
+                command.is_some_and(risky_command)
+            }
+            ToolTarget::Plugin { .. }
+            | ToolTarget::Mcp { .. }
+            | ToolTarget::Builtin(BuiltinTool::PluginManager) => true,
+            _ => false,
+        },
+    }
 }
 
 fn redact_tool_args(args: &Value, api_key: Option<&str>) -> Value {
@@ -3836,7 +4011,9 @@ async fn run_builtin(
     tool: BuiltinTool,
     args: &Value,
     project_dir: &str,
-    port: Option<u16>,
+    state: &AppState,
+    thread: &Thread,
+    cancellation: &CancellationToken,
 ) -> mcp::ToolResult {
     let result = async {
         match tool {
@@ -3924,7 +4101,8 @@ async fn run_builtin(
                     .get("command")
                     .and_then(Value::as_str)
                     .ok_or_else(|| Error::Invalid("A command is required.".into()))?;
-                run_project_command(project_dir, command, port).await
+                run_project_command_for_thread(state, thread, project_dir, command, cancellation)
+                    .await
             }
             BuiltinTool::AskUser => Err(Error::Invalid(
                 "The ask_user tool requires an active chat turn.".into(),
@@ -3949,6 +4127,124 @@ async fn run_builtin(
 
 async fn run_project_command(project_dir: &str, command: &str, port: Option<u16>) -> Result<String> {
     run_project_command_with_timeout(project_dir, command, port, Duration::from_secs(120)).await
+}
+
+fn docker_argv_builder(
+    project_dir: &str,
+    command: &str,
+    image: &str,
+    network: bool,
+    container_name: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "run".into(),
+        "--rm".into(),
+        "-i".into(),
+        "--name".into(),
+        container_name.into(),
+        "-v".into(),
+        format!("{project_dir}:/work"),
+        "-w".into(),
+        "/work".into(),
+        "-e".into(),
+        "CAPRI_PORT".into(),
+        "-e".into(),
+        "PORT".into(),
+    ];
+    if !network {
+        args.extend(["--network".into(), "none".into()]);
+    }
+    args.extend([
+        image.into(),
+        "sh".into(),
+        "-lc".into(),
+        command.into(),
+    ]);
+    args
+}
+
+async fn run_project_command_for_thread(
+    state: &AppState,
+    thread: &Thread,
+    project_dir: &str,
+    command: &str,
+    cancellation: &CancellationToken,
+) -> Result<String> {
+    let settings = state.store.state.lock().await.sandbox.clone();
+    if !settings.enabled || thread_autonomy(state, &thread.id).await != Autonomy::High {
+        return run_project_command(project_dir, command, thread.port).await;
+    }
+    if !sandbox_runtime_available(&settings.runtime) {
+        return Err(Error::Upstream(
+            "Sandbox is on but Docker/Podman wasn't found.".into(),
+        ));
+    }
+    let short_id: String = thread.id.chars().take(8).collect();
+    let name = format!(
+        "capri-{short_id}-{}",
+        SANDBOX_RUN_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let args = docker_argv_builder(
+        project_dir,
+        command,
+        &settings.image,
+        settings.network,
+        &name,
+    );
+    let mut child = Command::new(&settings.runtime)
+        .args(args)
+        .envs(thread.port.map(|port| {
+            [
+                ("CAPRI_PORT", port.to_string()),
+                ("PORT", port.to_string()),
+            ]
+        }).into_iter().flatten())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| Error::Upstream("Could not start sandbox command.".into()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::Upstream("Could not capture command output.".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| Error::Upstream("Could not capture command output.".into()))?;
+    let execution = async {
+        let (stdout, stderr, status) = tokio::join!(
+            read_capped(stdout, 32 * 1024),
+            read_capped(stderr, 32 * 1024),
+            child.wait()
+        );
+        let status = status.map_err(|_| Error::Upstream("Project command failed.".into()))?;
+        let output = truncate_output(&format!("{}{}", stdout?, stderr?), 32 * 1024);
+        if status.success() {
+            Ok(output)
+        } else {
+            Err(Error::Upstream(if output.is_empty() {
+                "Project command failed.".into()
+            } else {
+                output
+            }))
+        }
+    };
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(120), execution) => match result {
+            Ok(result) => result,
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = Command::new(&settings.runtime).args(["rm", "-f", &name]).output().await;
+                Err(Error::Upstream("Project command timed out.".into()))
+            }
+        },
+        _ = cancellation.cancelled() => {
+            let _ = child.kill().await;
+            let _ = Command::new(&settings.runtime).args(["rm", "-f", &name]).output().await;
+            Err(Error::Upstream("Stopped.".into()))
+        }
+    }
 }
 
 pub(crate) async fn run_project_command_with_timeout(
@@ -4080,25 +4376,16 @@ async fn execute_agent_tool(
         sender,
         cancellation,
     } = context;
-    let auto_approve = thread_auto_approve(state, &thread.id).await;
+    let autonomy = thread_autonomy(state, &thread.id).await;
     let target = toolset.targets.get(&call.name);
     let mut safe_args = redact_tool_args(&call.arguments, provider.api_key.as_deref());
-    let mut requires_approval = match target {
-        Some(ToolTarget::Builtin(
-            BuiltinTool::ReadFile
-            | BuiltinTool::ListDir
-            | BuiltinTool::AskUser
-            | BuiltinTool::LoadSkill
-            | BuiltinTool::Delegate
-            | BuiltinTool::UpdateTodos,
-        )) => false,
-        Some(ToolTarget::Builtin(BuiltinTool::PluginManager)) => matches!(
-            call.arguments.get("action").and_then(Value::as_str),
-            Some("install" | "enable" | "remove")
-        ),
-        Some(_) => true,
-        None => false,
-    };
+    let mut requires_approval = target.is_some_and(|target| {
+        needs_approval(
+            autonomy,
+            target,
+            call.arguments.get("command").and_then(Value::as_str),
+        )
+    });
     if requires_approval
         && matches!(
             target,
@@ -4115,7 +4402,6 @@ async fn execute_agent_tool(
         }
     }
     if requires_approval
-        && !auto_approve
         && !request_tool_approval(
             state,
             &thread.id,
@@ -4263,7 +4549,15 @@ async fn execute_agent_tool(
                         }
                     } else if let Some(project_dir) = thread.project_dir.as_deref() {
                         execution.tools_ran = true;
-                        run_builtin(*tool, &call.arguments, project_dir, thread.port).await
+                        run_builtin(
+                            *tool,
+                            &call.arguments,
+                            project_dir,
+                            state,
+                            thread,
+                            cancellation,
+                        )
+                        .await
                     } else {
                         mcp::ToolResult {
                             ok: false,
@@ -5085,7 +5379,7 @@ mod tests {
     use super::*;
     use crate::{
         provider::ProviderKind,
-        store::{ModelPrice, Provider, Thread},
+        store::{Autonomy, ModelPrice, Provider, Thread},
     };
 
     #[test]
@@ -5482,6 +5776,8 @@ mod tests {
             models: vec!["model".into()],
             prices: BTreeMap::new(),
             cli: None,
+            pool: None,
+            limits: None,
         };
         let usage = priced_usage(
             &AppState::test(store),
@@ -5517,6 +5813,8 @@ mod tests {
             models: vec!["model".into()],
             prices: BTreeMap::new(),
             cli: None,
+            pool: None,
+            limits: None,
         };
         let mut usage = None;
         record_step_usage(&mut usage, 100, 0);
@@ -5557,7 +5855,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auto_approve_is_read_from_the_store_for_each_tool_call() {
+    async fn thread_autonomy_is_read_from_the_store_for_each_tool_call() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let store = Store::open(directory.path()).await.expect("store");
         let mut thread = Thread::new("Thread".into(), None, Vec::new());
@@ -5891,11 +6189,20 @@ mod tests {
         tokio::fs::write(directory.path().join("secret.txt"), "secret")
             .await
             .expect("outside file");
+        let state = AppState::test(Store::open(directory.path()).await.expect("store"));
+        let thread = crate::store::Thread::new(
+            String::new(),
+            Some(project.to_string_lossy().into_owned()),
+            Vec::new(),
+        );
+        let cancellation = CancellationToken::new();
         let result = run_builtin(
             BuiltinTool::ReadFile,
             &serde_json::json!({"path":"../secret.txt"}),
             project.to_str().expect("project path"),
-            None,
+            &state,
+            &thread,
+            &cancellation,
         )
         .await;
         assert!(!result.ok);
@@ -6087,6 +6394,8 @@ mod tests {
                 models: vec!["m".into()],
                 prices: Default::default(),
                 cli: None,
+                pool: None,
+                limits: None,
             });
             stored.threads.push(thread.clone());
             store.save(&stored).await.expect("save fixture");
@@ -6221,6 +6530,8 @@ data: [DONE]
                 models: vec!["m".into()],
                 prices: Default::default(),
                 cli: None,
+                pool: None,
+                limits: None,
             });
             stored.threads.push(thread.clone());
             store.save(&stored).await.expect("save fixture");
@@ -6365,6 +6676,8 @@ data: [DONE]
                 models: vec!["m".into()],
                 prices: Default::default(),
                 cli: None,
+                pool: None,
+                limits: None,
             });
             stored.threads.push(thread.clone());
             store.save(&stored).await.expect("save fixture");
@@ -6459,6 +6772,8 @@ data: [DONE]
             models: vec!["m".into()],
             prices: Default::default(),
             cli: None,
+            pool: None,
+            limits: None,
         });
         state.providers.push(Provider {
             id: "working".into(),
@@ -6470,6 +6785,8 @@ data: [DONE]
             models: vec!["m".into()],
             prices: Default::default(),
             cli: None,
+            pool: None,
+            limits: None,
         });
         state.threads.push(thread.clone());
         store.save(&state).await.expect("save fixture");
@@ -6584,6 +6901,8 @@ data: [DONE]
             models: vec!["m".into()],
             prices: Default::default(),
             cli: None,
+            pool: None,
+            limits: None,
         });
         stored.threads.push(thread);
         store.save(&stored).await.expect("save fixture");
@@ -7707,6 +8026,8 @@ data: [DONE]
                 models: vec!["test-model".into()],
                 prices: Default::default(),
                 cli: None,
+                pool: None,
+                limits: None,
             });
             stored.threads.push(parent.clone());
         }
@@ -7839,6 +8160,8 @@ data: [DONE]
             models: vec!["model".into()],
             prices: Default::default(),
             cli: None,
+            pool: None,
+            limits: None,
         };
         let (sender, _receiver) = mpsc::unbounded_channel();
         let call = provider::ToolCall {
@@ -7983,6 +8306,8 @@ data: [DONE]
             models: vec!["model".into()],
             prices: Default::default(),
             cli: None,
+            pool: None,
+            limits: None,
         };
         let mut notes = Vec::new();
         let toolset = agent_toolset(
@@ -8142,6 +8467,8 @@ data: [DONE]
             models: vec!["model".into()],
             prices: Default::default(),
             cli: None,
+            pool: None,
+            limits: None,
         };
         let (sender, _receiver) = mpsc::unbounded_channel();
         let context = AgentToolContext {
@@ -8291,6 +8618,8 @@ data: [DONE]
                 models: vec!["m".into()],
                 prices: Default::default(),
                 cli: None,
+                pool: None,
+                limits: None,
             });
             stored.threads.push(thread.clone());
             store.save(&stored).await.expect("save fixture");
@@ -8386,6 +8715,8 @@ data: [DONE]
             models: vec!["model".into()],
             prices: Default::default(),
             cli: None,
+            pool: None,
+            limits: None,
         };
         let cancellation = CancellationToken::new();
         let (sender, mut receiver) = mpsc::unbounded_channel();
