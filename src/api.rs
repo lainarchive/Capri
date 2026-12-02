@@ -2553,7 +2553,7 @@ async fn run_browser_tool(
     )
     .await
     .ok()
-    .and_then(Result::ok)
+    .and_then(|result| result.ok())
     .filter(|output| output.status.success())
     .map(|output| {
         browser_origin_after_command(
