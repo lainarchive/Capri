@@ -68,7 +68,7 @@ pub struct AppState {
     clarifications: ClarificationMap,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct ModelMetadata {
     context_length: Option<u64>,
     price: Option<crate::store::ModelPrice>,
@@ -175,6 +175,7 @@ fn models_dev_catalog(
     providers: BTreeMap<String, ModelsDevProvider>,
 ) -> BTreeMap<String, ModelMetadata> {
     let mut catalog = BTreeMap::new();
+    let mut ambiguous = HashSet::new();
     for provider in providers.into_values() {
         for (key, model) in provider.models {
             let metadata = ModelMetadata {
@@ -186,12 +187,28 @@ fn models_dev_catalog(
                     })
                 }),
             };
-            catalog.insert(key.clone(), metadata);
-            if let Some(id) = model.id {
-                catalog.insert(id, metadata);
-            }
-            if let Some(canonical_id) = model.canonical_model_id {
-                catalog.insert(canonical_id, metadata);
+            for alias in [
+                Some(key.as_str()),
+                model.id.as_deref(),
+                model.canonical_model_id.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let alias = alias.to_owned();
+                if ambiguous.contains(&alias) {
+                    continue;
+                }
+                match catalog.get(&alias).copied() {
+                    Some(existing) if existing != metadata => {
+                        catalog.remove(&alias);
+                        ambiguous.insert(alias);
+                    }
+                    Some(_) => {}
+                    None => {
+                        catalog.insert(alias, metadata);
+                    }
+                }
             }
         }
     }
@@ -5092,6 +5109,14 @@ mod tests {
             }},
             "two": {"models": {
                 "model": {"limit": {"context": 4096}, "cost": {"input": 3.0, "output": 4.0}}
+            }},
+            "three": {"models": {
+                "ambiguous": {"id": "ambiguous", "limit": {"context": 8192}, "cost": {"input": 5.0, "output": 6.0}},
+                "identical": {"canonical_model_id": "identical", "limit": {"context": 16384}, "cost": {"input": 7.0, "output": 8.0}}
+            }},
+            "four": {"models": {
+                "ambiguous": {"id": "ambiguous", "limit": {"context": 4096}, "cost": {"input": 9.0, "output": 10.0}},
+                "identical": {"canonical_model_id": "identical", "limit": {"context": 16384}, "cost": {"input": 7.0, "output": 8.0}}
             }}
         }))
         .expect("models.dev fixture");
@@ -5103,6 +5128,11 @@ mod tests {
         assert_eq!(
             models_dev_match(&catalog, "provider/model").and_then(|metadata| metadata.context_length),
             Some(4096)
+        );
+        assert!(models_dev_match(&catalog, "ambiguous").is_none());
+        assert_eq!(
+            models_dev_match(&catalog, "identical").and_then(|metadata| metadata.context_length),
+            Some(16384)
         );
     }
 
