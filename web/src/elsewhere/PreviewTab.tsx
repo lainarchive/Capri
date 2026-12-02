@@ -27,6 +27,14 @@ function externalUrl(value: string): boolean {
   }
 }
 
+export function previewSandbox(projectPath: boolean, contentType: string) {
+  return projectPath && contentType.startsWith("text/html") ? "allow-scripts" : undefined;
+}
+
+export function isPreviewImage(contentType: string) {
+  return contentType.startsWith("image/");
+}
+
 function PreviewIcon({ kind }: { kind: "reload" | "external" | "edit" | "preview" }) {
   const paths = {
     reload: <><path d="M20 7v5h-5" /><path d="M20 12a8 8 0 1 1-2.34-5.66L20 9" /></>,
@@ -112,6 +120,12 @@ export function PreviewTab({ bot }: { bot: Bot }) {
     };
   }, [url, thread, desktop, reload]);
 
+  useEffect(() => {
+    if (!loading || !source) return;
+    const timer = window.setTimeout(() => setLoading(false), 2500);
+    return () => window.clearTimeout(timer);
+  }, [loading, source]);
+
   const submit = (event: FormEvent) => {
     event.preventDefault();
     const value = url.trim();
@@ -137,6 +151,7 @@ export function PreviewTab({ bot }: { bot: Bot }) {
     else openCapriExternal(url);
   };
   const editable = projectPath && /^(text\/|application\/json)/.test(contentType);
+  const sandbox = previewSandbox(projectPath, contentType);
   return (
     <section className="preview-tab" data-testid="preview-tab">
       <form className="preview-bar" onSubmit={submit}>
@@ -163,10 +178,11 @@ export function PreviewTab({ bot }: { bot: Bot }) {
         </div>
       ) : (
         <div className="preview-frame" data-testid="preview-frame">
-          {source ? <iframe title="Project preview" src={source} sandbox={contentType.startsWith("text/html") ? "allow-scripts" : undefined} onLoad={() => { setLoading(false); setFrameError(false); }} onError={() => { setLoading(false); setFrameError(true); }} /> : null}
+          {source && isPreviewImage(contentType) ? <img alt="Project preview" src={source} onLoad={() => { setLoading(false); setFrameError(false); }} onError={() => { setLoading(false); setFrameError(true); }} /> : null}
+          {source && !isPreviewImage(contentType) ? <iframe title="Project preview" src={source} sandbox={sandbox} onLoad={() => { setLoading(false); setFrameError(false); }} onError={() => { setLoading(false); setFrameError(true); }} /> : null}
           {loading && <div className="preview-loading"><Spinner size={16} /><span>Loading…</span></div>}
           {error && <p role="alert" className="preview-error">{error}</p>}
-          {frameError && <p role="alert" className="preview-error">This preview could not be rendered. Open it externally instead.</p>}
+          {frameError && <div role="alert" className="preview-error">This preview could not be rendered. {contentType === "application/pdf" && <button type="button" className="st-btn" onClick={openExternally}>Open externally</button>}</div>}
           {!source && !loading && !error && !frameError && <div className="preview-empty">{url ? "Use Open externally for non-local URLs." : "Enter a URL or project file path."}</div>}
         </div>
       )}
