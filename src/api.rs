@@ -5138,6 +5138,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_provider_detection_reads_lmstudio_and_vllm_node_fakes() {
+        use std::io::BufRead;
         use std::net::TcpListener;
 
         for port in [1234, 8000] {
@@ -5146,25 +5147,37 @@ mod tests {
                 return;
             }
         }
-        let script = r#"const http=require('node:http');const port=Number(process.argv[1]);http.createServer((_,res)=>{res.setHeader('content-type','application/json');res.end(JSON.stringify({data:[{id:`fake-${port}`}]}))}).listen(port)"#;
+        let script = r#"const http=require('node:http');const port=Number(process.argv[1]);http.createServer((_,res)=>{res.setHeader('content-type','application/json');res.end(JSON.stringify({data:[{id:`fake-${port}`}]}))}).listen(port,()=>process.stdout.write('ready\n'))"#;
         let mut servers = NodeFakeServers(Vec::new());
         for port in [1234, 8000] {
-            servers.0.push(
-                Command::new("node")
-                    .arg("-e")
-                    .arg(script)
-                    .arg(port.to_string())
-                    .spawn()
-                    .expect("start Node fake server"),
-            );
+            let mut child = Command::new("node")
+                .arg("-e")
+                .arg(script)
+                .arg(port.to_string())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("start Node fake server");
+            let stdout = child.stdout.take().expect("Node fake server stdout");
+            servers.0.push(child);
+            let readiness = tokio::task::spawn_blocking(move || {
+                let mut ready = String::new();
+                std::io::BufReader::new(stdout)
+                    .read_line(&mut ready)
+                    .map(|_| ready)
+            });
+            let ready = tokio::time::timeout(Duration::from_secs(5), readiness)
+                .await
+                .expect("Node fake server did not become ready")
+                .expect("Node fake server readiness task failed")
+                .expect("read Node fake server readiness");
+            assert_eq!(ready.trim_end(), "ready");
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let directory = tempfile::tempdir().expect("data directory");
         let store = Store::open(directory.path()).await.expect("store");
         let detected = local_providers(State(AppState::test(store))).await.0;
         for (id, expected) in [("lmstudio", "fake-1234"), ("vllm", "fake-8000")] {
             let provider = detected.iter().find(|provider| provider.id == id).expect("provider");
-            assert!(provider.running);
+            assert!(provider.running, "{id} was not detected");
             assert_eq!(provider.models, vec![expected.to_owned()]);
         }
     }
