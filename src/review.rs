@@ -534,7 +534,11 @@ fn review_messages(pull_request: &PullRequest, diff: &ReviewDiff) -> Vec<ChatMes
 
 fn parse_model_review(reply: &str) -> Result<ModelReview> {
     let preview = reply.chars().take(300).collect::<String>();
-    let json_text = extract_json(reply).ok_or_else(|| {
+    let trimmed = reply.trim();
+    if let Ok(review) = serde_json::from_str(trimmed) {
+        return Ok(review);
+    }
+    let json_text = extract_json(trimmed).ok_or_else(|| {
         Error::Upstream(format!(
             "Could not parse review JSON. Model reply began: {preview}"
         ))
@@ -548,25 +552,18 @@ fn parse_model_review(reply: &str) -> Result<ModelReview> {
 
 fn extract_json(reply: &str) -> Option<String> {
     let trimmed = reply.trim();
-    if let Some(open) = trimmed.find("```") {
-        let after_open = &trimmed[open + 3..];
-        if let Some(close) = after_open.find("```") {
-            let fenced = after_open[..close].trim();
-            let content = if let Some((first, rest)) = fenced.split_once('\n') {
-                if first.trim().eq_ignore_ascii_case("json") {
-                    rest.trim()
-                } else {
-                    fenced
-                }
-            } else {
-                fenced
-            };
-            return Some(content.to_owned());
+    if trimmed.starts_with("```")
+        && let Some((_, after_open)) = trimmed.split_once('\n')
+        && let Some(close) = after_open.rfind("```")
+    {
+        let fenced = after_open[..close].trim();
+        if serde_json::from_str::<ModelReview>(fenced).is_ok() {
+            return Some(fenced.to_owned());
         }
     }
-    let start = reply.find('{')?;
-    let end = reply.rfind('}')?;
-    (end >= start).then(|| reply[start..=end].to_owned())
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    (end >= start).then(|| trimmed[start..=end].to_owned())
 }
 
 fn validate_comments(
@@ -922,6 +919,20 @@ mod tests {
                     .len()
                     > 0
             );
+        }
+    }
+
+    #[test]
+    fn extracts_json_when_comment_bodies_contain_code_fences() {
+        let body = "Check this example:\n```rust\nfn main() {}\n```";
+        let raw = json!({
+            "summary":"review",
+            "comments":[{"path":"src/lib.rs","line":1,"body":body}]
+        })
+        .to_string();
+        for reply in [raw.clone(), format!("```json\n{raw}\n```")] {
+            let review = parse_model_review(&reply).expect("review with fenced comment");
+            assert_eq!(review.comments[0].body, body);
         }
     }
 
