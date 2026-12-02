@@ -69,7 +69,7 @@ export function ThreadReview({ bot, thread }: { bot: string; thread: string }) {
   return <div className="thread-review">
     <GitWorkspace status={status} compareUrl={compareUrl} reviewLayout
       selectedPath={selected} fileDiff={diff} onSelectFile={setSelected}
-      headerExtra={scriptsProject ? <ScriptsPopover project={scriptsProject} cwd={threadRow?.cwd ?? null} port={threadRow?.port ?? null} /> : undefined}
+      headerExtra={scriptsProject ? <ScriptsPopover key={scriptsProject} project={scriptsProject} cwd={threadRow?.cwd ?? null} port={threadRow?.port ?? null} /> : undefined}
       onPreviewFile={(path) => { savePreviewUrl(bot, thread, path); s.setPanelTab("preview"); }}
       onComment={onComment}
       onRevert={async (path) => {
