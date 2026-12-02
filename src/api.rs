@@ -30,7 +30,7 @@ use crate::{
     provider::{self, ChatMessage, ProviderKind, ProviderView},
     store::{
         Agent, ChatMessage as StoredMessage, Effort, Image, McpServer, McpTransport, Mode,
-        Provider, RouteEntry, Store, Thread, ToolRun, Usage, VoiceSettings, now_ms,
+        DevinSettings, Provider, RouteEntry, Store, Thread, ToolRun, Usage, VoiceSettings, now_ms,
     },
 };
 
@@ -145,6 +145,14 @@ pub(crate) fn router_with_state(state: AppState, allowed_hosts: Vec<String>) -> 
                 .put(update_voice_settings)
                 .patch(update_voice_settings),
         )
+        .route(
+            "/api/settings/devin",
+            get(get_devin_settings).put(update_devin_settings),
+        )
+        .route(
+            "/api/devin/messages",
+            get(get_devin_messages).post(post_devin_message),
+        )
         .route("/api/providers/test", post(test_provider))
         .route("/api/mcp", get(list_mcp_servers).post(create_mcp_server))
         .route(
@@ -218,18 +226,27 @@ impl From<Error> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, message) = match self.0 {
-            Error::Invalid(message) => (StatusCode::BAD_REQUEST, message),
-            Error::NotFound(message) => (StatusCode::NOT_FOUND, message),
-            Error::Busy(message) => (StatusCode::CONFLICT, message),
-            Error::Upstream(message) => (StatusCode::BAD_GATEWAY, message),
-            Error::ProviderStatus { message, .. } => (StatusCode::BAD_GATEWAY, message),
-            Error::Http(_) => (StatusCode::BAD_GATEWAY, "Provider request failed.".into()),
+        let (status, message, code) = match self.0 {
+            Error::Invalid(message) => (StatusCode::BAD_REQUEST, message, None),
+            Error::NotFound(message) => (StatusCode::NOT_FOUND, message, None),
+            Error::Busy(message) => (StatusCode::CONFLICT, message, None),
+            Error::ConversationChanged => (
+                StatusCode::CONFLICT,
+                "Capri's conversation changed — paste the new session ID in Settings > Devin.".into(),
+                Some("conversation_changed"),
+            ),
+            Error::Upstream(message) => (StatusCode::BAD_GATEWAY, message, None),
+            Error::ProviderStatus { message, .. } => (StatusCode::BAD_GATEWAY, message, None),
+            Error::Http(_) => (StatusCode::BAD_GATEWAY, "Provider request failed.".into(), None),
             Error::Io(_) | Error::Json(_) => {
-                (StatusCode::BAD_GATEWAY, "Storage operation failed.".into())
+                (StatusCode::BAD_GATEWAY, "Storage operation failed.".into(), None)
             }
         };
-        (status, Json(json!({ "error": message }))).into_response()
+        let body = match code {
+            Some(code) => json!({ "error": message, "code": code }),
+            None => json!({ "error": message }),
+        };
+        (status, Json(body)).into_response()
     }
 }
 
@@ -319,6 +336,123 @@ async fn update_voice_settings(
     stored.voice = settings.clone();
     state.store.save(&stored).await?;
     Ok(Json(settings))
+}
+
+#[derive(Serialize)]
+struct DevinSettingsView {
+    org_id: String,
+    bot_id: String,
+    session_id: String,
+    has_key: bool,
+}
+
+impl From<&DevinSettings> for DevinSettingsView {
+    fn from(settings: &DevinSettings) -> Self {
+        Self {
+            org_id: settings.org_id.clone(),
+            bot_id: settings.bot_id.clone(),
+            session_id: settings.session_id.clone(),
+            has_key: !settings.api_key.is_empty(),
+        }
+    }
+}
+
+async fn get_devin_settings(State(state): State<AppState>) -> Json<DevinSettingsView> {
+    let stored = state.store.state.lock().await;
+    Json(
+        stored
+            .devin
+            .as_ref()
+            .map(DevinSettingsView::from)
+            .unwrap_or(DevinSettingsView {
+                org_id: String::new(),
+                bot_id: String::new(),
+                session_id: String::new(),
+                has_key: false,
+            }),
+    )
+}
+
+#[derive(Deserialize)]
+struct UpdateDevinSettings {
+    org_id: String,
+    bot_id: String,
+    #[serde(default)]
+    session_id: Option<String>,
+    api_key: Option<String>,
+}
+
+async fn update_devin_settings(
+    State(state): State<AppState>,
+    Json(input): Json<UpdateDevinSettings>,
+) -> std::result::Result<Json<DevinSettingsView>, ApiError> {
+    let org_id = input.org_id.trim().to_owned();
+    let bot_id = input.bot_id.trim().to_owned();
+    let session_id = input.session_id.unwrap_or_default().trim().to_owned();
+    crate::devin::validate_ids(&org_id, &bot_id, &session_id)?;
+    let mut stored = state.store.state.lock().await;
+    let api_key = input.api_key.unwrap_or_else(|| {
+        stored
+            .devin
+            .as_ref()
+            .map(|settings| settings.api_key.clone())
+            .unwrap_or_default()
+    });
+    let settings = DevinSettings {
+        api_key,
+        org_id,
+        bot_id,
+        session_id,
+    };
+    stored.devin = Some(settings.clone());
+    state.store.save(&stored).await?;
+    Ok(Json(DevinSettingsView::from(&settings)))
+}
+
+async fn configured_devin_settings(store: &Store) -> Result<DevinSettings> {
+    let settings = store
+        .state
+        .lock()
+        .await
+        .devin
+        .clone()
+        .ok_or_else(|| Error::Invalid("Configure Devin in Settings > Devin.".into()))?;
+    if settings.api_key.is_empty() {
+        return Err(Error::Invalid(
+            "Add a Devin API key in Settings > Devin.".into(),
+        ));
+    }
+    crate::devin::validate_ids(&settings.org_id, &settings.bot_id, &settings.session_id)?;
+    Ok(settings)
+}
+
+#[derive(Deserialize)]
+struct DevinMessagesQuery {
+    after: Option<String>,
+}
+
+async fn get_devin_messages(
+    State(state): State<AppState>,
+    Query(query): Query<DevinMessagesQuery>,
+) -> std::result::Result<Json<crate::devin::Messages>, ApiError> {
+    let settings = configured_devin_settings(&state.store).await?;
+    Ok(Json(
+        crate::devin::list_messages(&settings, query.after.as_deref()).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct DevinMessageInput {
+    message: String,
+}
+
+async fn post_devin_message(
+    State(state): State<AppState>,
+    Json(input): Json<DevinMessageInput>,
+) -> std::result::Result<StatusCode, ApiError> {
+    let settings = configured_devin_settings(&state.store).await?;
+    crate::devin::send_message(&settings, &input.message).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -4002,6 +4136,107 @@ mod tests {
         let voice = store.state.lock().await.voice.clone();
         assert_eq!(voice.provider_id, None);
         assert_eq!(voice.model, "whisper-1");
+    }
+
+    #[tokio::test]
+    async fn devin_settings_mask_and_preserve_or_clear_the_key() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        store.state.lock().await.devin = Some(DevinSettings {
+            api_key: "private-devin-key".into(),
+            org_id: "org-abc".into(),
+            bot_id: "bot-abc".into(),
+            session_id: "devin-xyz".into(),
+        });
+        let app = router(store.clone(), Vec::new()).expect("router");
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/settings/devin")
+                    .header("host", "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let text = String::from_utf8(body.to_vec()).expect("UTF-8");
+        assert!(!text.contains("private-devin-key"));
+        let view: Value = serde_json::from_str(&text).expect("settings response");
+        assert_eq!(view["org_id"], "org-abc");
+        assert_eq!(view["bot_id"], "bot-abc");
+        assert_eq!(view["session_id"], "devin-xyz");
+        assert_eq!(view["has_key"], true);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/settings/devin")
+                    .header("host", "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"org_id":"org-abc","bot_id":"bot-abc","session_id":""}"#,
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            store
+                .state
+                .lock()
+                .await
+                .devin
+                .as_ref()
+                .map(|settings| settings.api_key.as_str()),
+            Some("private-devin-key")
+        );
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/settings/devin")
+                    .header("host", "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"org_id":"org-abc","bot_id":"bot-abc","session_id":"","api_key":""}"#,
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            store
+                .state
+                .lock()
+                .await
+                .devin
+                .as_ref()
+                .is_some_and(|settings| settings.api_key.is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn conversation_changed_response_has_a_distinct_code() {
+        let response = ApiError(Error::ConversationChanged).into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let value: Value = serde_json::from_slice(&body).expect("error response");
+        assert_eq!(value["code"], "conversation_changed");
+        assert_eq!(
+            value["error"],
+            "Capri's conversation changed — paste the new session ID in Settings > Devin."
+        );
     }
 
     #[test]

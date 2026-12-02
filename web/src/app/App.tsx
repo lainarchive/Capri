@@ -29,6 +29,7 @@ import { openNewChatMenu } from "../sessions/SessionsSection";
 import { t } from "../i18n";
 import { MenuIcon } from "../ui";
 import { SetupWizard } from "../setup/SetupWizard";
+import { DevinChat } from "../devin/DevinChat";
 
 // The terminal view (and xterm with it) loads when a session is first opened.
 const SessionView = lazy(() => import("../sessions/SessionView").then((m) => ({ default: m.SessionView })));
@@ -77,7 +78,7 @@ export function App() {
   // a bot's chat shows its Details and Plans; a SESSIONS chat shows Plans for that session alone
   // on a server (rule 47) a session of this computer has no Plans panel: its agent's records are here, not there
   const onSession = s.ui.view === "session" && !!s.ui.session;
-  const panelOpen = s.ui.panelOpen && (onSession || !!bot);
+  const panelOpen = s.ui.view !== "devin" && s.ui.panelOpen && (onSession || !!bot);
   // maximised in place: the panel takes the chat column's room; the chat stays mounted (draft, scroll, stream)
   const panelMax = panelOpen && !onSession && s.ui.panelMax;
   const close = () => s.togglePanel(false);
@@ -106,7 +107,7 @@ export function App() {
         >
           <MenuIcon />
         </button>
-        {view === "settings" ? <SettingsView /> : view === "mission" ? <MissionControl /> : view === "plugins" ? <LocalPluginsPage /> : view === "apps" ? <AppsPage /> : view === "automations" ? <AutomationsPage /> : view === "session" ? (
+        {view === "devin" ? <DevinChat /> : view === "settings" ? <SettingsView /> : view === "mission" ? <MissionControl /> : view === "plugins" ? <LocalPluginsPage /> : view === "apps" ? <AppsPage /> : view === "automations" ? <AutomationsPage /> : view === "session" ? (
           <Suspense fallback={null}>
             <SessionView />
           </Suspense>

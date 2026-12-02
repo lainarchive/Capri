@@ -32,6 +32,17 @@ pub struct State {
     pub model_prices: BTreeMap<String, BTreeMap<String, ModelPrice>>,
     #[serde(default)]
     pub voice: VoiceSettings,
+    #[serde(default)]
+    pub devin: Option<DevinSettings>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct DevinSettings {
+    pub api_key: String,
+    pub org_id: String,
+    pub bot_id: String,
+    pub session_id: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -348,6 +359,13 @@ pub fn now_ms() -> u64 {
 mod tests {
     use super::*;
     use crate::provider::ProviderView;
+
+    #[test]
+    fn older_state_files_default_to_no_devin_settings() {
+        let state: State = serde_json::from_value(serde_json::json!({}))
+            .expect("load a state file without Devin settings");
+        assert!(state.devin.is_none());
+    }
 
     #[test]
     fn providers_without_enabled_state_default_to_enabled() {

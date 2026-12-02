@@ -11,6 +11,7 @@ import { UpdateButton } from "./UpdateButton";
 import { openNewSessionMenu } from "../sessions/SessionsSection";
 import { Usage } from "./Usage";
 import "./codexSidebar.css";
+import { DevinSidebarRow } from "../devin/DevinSidebarRow";
 
 const collapseKey = (bot: string, cwd: string) => `capri.codex.collapsed.${bot}.${encodeURIComponent(cwd)}`;
 const basename = (path: string) => path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path;
@@ -166,6 +167,7 @@ export function CodexSidebar({ rail = false }: { rail?: boolean }) {
             <span>{t("app.brand")}</span>
           </div>}
       </div>
+      <DevinSidebarRow />
       {rail ? <div className="codex-actions">
         <button type="button" className={`codex-action${s.ui.view === "chat" && !s.ui.thread ? " on" : ""}`} onClick={() => bot && void s.selectBot(bot.name)}>
           <Avatar bot={bot?.name ?? ""} size={17} /><span>{t("codex.mainChat")}</span>

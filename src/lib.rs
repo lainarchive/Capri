@@ -4,6 +4,7 @@ pub mod automation;
 pub mod bridge;
 pub mod command_path;
 pub mod checkpoint;
+pub mod devin;
 pub mod git;
 pub mod mcp;
 pub mod ollama;
@@ -23,6 +24,8 @@ pub enum Error {
     Busy(String),
     #[error("{0}")]
     Upstream(String),
+    #[error("Capri's conversation changed — paste the new session ID in Settings > Devin.")]
+    ConversationChanged,
     #[error("{message}")]
     ProviderStatus { status: u16, message: String },
     #[error("{0}")]

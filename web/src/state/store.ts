@@ -628,9 +628,9 @@ export interface Ui {
   paletteOpen: boolean;
   /** "session" = a terminal session (SESSIONS in the sidebar) fills the main column; `session` names it.
    *  "automations", "plugins" and "apps" are the pages of the sidebar's foot. */
-  view: "chat" | "settings" | "session" | "automations" | "plugins" | "apps" | "tasks" | "mission";
-  /** Where a page's back arrow (and Settings' ×) returns: the chat or the session the page was opened from. */
-  back: "chat" | "session";
+  view: "chat" | "settings" | "session" | "automations" | "plugins" | "apps" | "tasks" | "mission" | "devin";
+  /** Where a page's back arrow (and Settings' ×) returns: the chat, session, or Devin view it was opened from. */
+  back: "chat" | "session" | "devin";
   /** Automations: the job the detail panel shows (`<bot>:<id>`); Plugins: the bot whose plugins the page shows. */
   automation: string | null;
   /** Automations: the bot the list is filtered to when the page opens (a bot page's "Open in Automations"). */
@@ -1492,6 +1492,7 @@ export type Action =
   | { type: "ui.theme"; theme: Theme }
   | { type: "ui.look"; look: Partial<Look> }
   | { type: "ui.settings"; page?: string }
+  | { type: "ui.devin" }
   | { type: "ui.closeSettings" }
   | { type: "system.note"; bot: string; text: string; now: number }
   | { type: "ui.pin"; bot: string; on: boolean }
@@ -2403,9 +2404,11 @@ export function reduce(state: AppState, a: Action): AppState {
       return { ...state, ui: { ...state.ui, look: { ...state.ui.look, ...a.look } } };
     case "ui.settings":
       return { ...state, ui: { ...state.ui, view: "settings", back: backOf(state.ui), settingsPage: a.page ?? state.ui.settingsPage } };
+    case "ui.devin":
+      return { ...state, ui: { ...state.ui, view: "devin", back: backOf(state.ui) } };
     case "ui.closeSettings":
       // back to the session the page was opened from, when it is still open; otherwise the chat
-      return { ...state, ui: { ...state.ui, view: state.ui.back === "session" && state.ui.session ? "session" : "chat", back: "chat" } };
+      return { ...state, ui: { ...state.ui, view: state.ui.back === "session" && state.ui.session ? "session" : state.ui.back === "devin" ? "devin" : "chat", back: "chat" } };
     case "system.note":
       return touchChat(state, a.bot, (c) =>
         withItems(c, [...c.items, { kind: "system", id: `system-${a.now}-${c.items.length}`, ts: a.now / 1000, text: a.text }]),
@@ -2641,7 +2644,7 @@ export function heldDrafts(state: AppState, drafts: Record<string, string>): Rec
  *  a send's turn has not started, or the chat is being read again after the bridge came back. */
 /** The view a page returns to: the one it was opened from, or (page to page) where the first page returns. */
 function backOf(ui: Ui): Ui["back"] {
-  return ui.view === "chat" || ui.view === "session" ? ui.view : ui.back;
+  return ui.view === "chat" || ui.view === "session" || ui.view === "devin" ? ui.view : ui.back;
 }
 
 /** Hermes' run states that mean a routine failed (the bridge's FAILED_RUN). */
@@ -2879,6 +2882,7 @@ export interface Actions {
   setPaletteOpen(open: boolean): void;
   prefillChat(chatKey: string, text: string): void;
   openSettings(page?: string): void;
+  openDevinChat(): void;
   closeSettings(): void;
   /** Sidebar row menu: pin to top (saved on this computer). */
   pinBot(bot: string, on: boolean): void;
@@ -4146,6 +4150,7 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       writeStoreItem("capri.look", JSON.stringify(state.ui.look));
     },
     openSettings: (page) => dispatch({ type: "ui.settings", page }),
+    openDevinChat: () => dispatch({ type: "ui.devin" }),
     closeSettings: () => dispatch({ type: "ui.closeSettings" }),
     pinBot(bot, on) {
       dispatch({ type: "ui.pin", bot, on });

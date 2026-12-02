@@ -103,6 +103,7 @@ function stepTerminal(step: 1 | -1) {
 function toggleDetails() {
   const store = getStore();
   const s = store.getState();
+  if (s.ui.view === "devin") return;
   if (s.ui.view !== "chat" && s.ui.view !== "session") store.actions.closeSettings();
   store.actions.togglePanel();
 }
@@ -191,7 +192,7 @@ export function useShortcuts(): void {
         // maximise the side panel in place, or restore it; a closed panel opens on Plans
         if (s.ui.panelMax && s.ui.panelOpen) a.setPanelMax(false);
         else if (s.selectedBot) {
-          if (s.ui.view !== "chat") a.closeSettings();
+          if (s.ui.view !== "chat" && s.ui.view !== "devin") a.closeSettings();
           a.setPanelMax(true, s.ui.panelOpen ? undefined : "runs");
         }
       } else if (hit.kind === "bot") {

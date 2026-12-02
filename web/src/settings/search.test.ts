@@ -153,6 +153,7 @@ const PAGE_SOURCE: Record<keyof typeof SETTING_ROWS, string[]> = {
   mcp: [read("settings/providers/McpPage.tsx")],
   voice: [read("settings/voice/VoicePage.tsx")],
   phone: [read("settings/phone/PhonePage.tsx")],
+  devin: [read("settings/devin/DevinPage.tsx")],
 };
 
 /** Labels on a page that are not entries, and why. */
@@ -161,6 +162,7 @@ const NOT_OFFERED: Partial<Record<keyof typeof SETTING_ROWS, Record<string, stri
   agents: { "ag.addTitle": "the add form's heading, shown only while the form is open" },
   voice: { "voice.title": "the page's own title: the page is the entry" },
   phone: { "phone.title": "the page's own title: the page is the entry" },
+  devin: { "devin.title": "the page's own title: the page is the entry" },
   computer: {
     "set.computer": "the page's own title: the page is the entry",
     "cu.cannotTell": "a status line: what Hermes reported",

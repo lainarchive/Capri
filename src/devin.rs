@@ -1,0 +1,360 @@
+use std::time::Duration;
+
+use reqwest::{Client, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    Error, Result,
+    store::DevinSettings,
+};
+
+const API_BASE: &str = "https://api.devin.ai";
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const PAGE_SIZE: &str = "100";
+const MAX_PAGES: usize = 20;
+const REJECTED_KEY: &str = "Devin rejected the API key (needs a personal access token or service user that can view and message this session)";
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct SessionMessage {
+    pub created_at: i64,
+    pub event_id: String,
+    pub message: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Messages {
+    pub items: Vec<SessionMessage>,
+    pub end_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Page {
+    #[serde(default)]
+    items: Vec<SessionMessage>,
+    #[serde(default)]
+    end_cursor: Option<String>,
+    #[serde(default)]
+    has_next_page: bool,
+}
+
+#[derive(Serialize)]
+struct SendMessage<'a> {
+    message: &'a str,
+}
+
+pub fn validate_ids(org_id: &str, bot_id: &str, session_id: &str) -> Result<()> {
+    if !valid_id(org_id, "org-") {
+        return Err(Error::Invalid(
+            "Organization ID must start with org- and contain 5–80 letters, numbers, underscores, or hyphens.".into(),
+        ));
+    }
+    if !valid_id(bot_id, "bot-") {
+        return Err(Error::Invalid(
+            "Bot ID must start with bot- and contain 5–80 letters, numbers, underscores, or hyphens.".into(),
+        ));
+    }
+    if !session_id.is_empty()
+        && !valid_id(session_id, "bot-")
+        && !valid_id(session_id, "devin-")
+    {
+        return Err(Error::Invalid(
+            "Current conversation session ID must start with bot- or devin- and contain 5–80 letters, numbers, underscores, or hyphens.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn valid_id(id: &str, prefix: &str) -> bool {
+    (5..=80).contains(&id.len())
+        && id.starts_with(prefix)
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+pub fn validate_message(message: &str) -> Result<()> {
+    let length = message.chars().count();
+    if length == 0 || length > 20_000 {
+        return Err(Error::Invalid(
+            "Message must contain 1–20,000 characters.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn conversation_id(settings: &DevinSettings) -> &str {
+    if settings.session_id.is_empty() {
+        &settings.bot_id
+    } else {
+        &settings.session_id
+    }
+}
+
+fn messages_url(base_url: &str, settings: &DevinSettings) -> Result<String> {
+    validate_ids(&settings.org_id, &settings.bot_id, &settings.session_id)?;
+    Ok(format!(
+        "{}/v3/organizations/{}/sessions/{}/messages",
+        base_url.trim_end_matches('/'),
+        settings.org_id,
+        conversation_id(settings),
+    ))
+}
+
+fn client() -> Result<Client> {
+    Ok(Client::builder().timeout(REQUEST_TIMEOUT).build()?)
+}
+
+pub async fn list_messages(
+    settings: &DevinSettings,
+    after: Option<&str>,
+) -> Result<Messages> {
+    list_messages_at(&client()?, API_BASE, settings, after).await
+}
+
+async fn list_messages_at(
+    client: &Client,
+    base_url: &str,
+    settings: &DevinSettings,
+    after: Option<&str>,
+) -> Result<Messages> {
+    let url = messages_url(base_url, settings)?;
+    let mut cursor = after.map(str::to_owned);
+    let mut end_cursor = cursor.clone();
+    let mut items = Vec::new();
+    for _ in 0..MAX_PAGES {
+        let mut request = client
+            .get(&url)
+            .bearer_auth(&settings.api_key)
+            .query(&[("first", PAGE_SIZE)]);
+        if let Some(cursor) = cursor.as_deref() {
+            request = request.query(&[("after", cursor)]);
+        }
+        let response = request.send().await?;
+        ensure_success(response.status())?;
+        let page: Page = response.json().await?;
+        items.extend(page.items);
+        end_cursor.clone_from(&page.end_cursor);
+        if !page.has_next_page {
+            break;
+        }
+        let Some(next_cursor) = page.end_cursor else {
+            break;
+        };
+        if cursor.as_deref() == Some(next_cursor.as_str()) {
+            break;
+        }
+        cursor = Some(next_cursor);
+    }
+    Ok(Messages { items, end_cursor })
+}
+
+pub async fn send_message(settings: &DevinSettings, message: &str) -> Result<()> {
+    send_message_at(&client()?, API_BASE, settings, message).await
+}
+
+async fn send_message_at(
+    client: &Client,
+    base_url: &str,
+    settings: &DevinSettings,
+    message: &str,
+) -> Result<()> {
+    validate_message(message)?;
+    let url = messages_url(base_url, settings)?;
+    let response = client
+        .post(url)
+        .bearer_auth(&settings.api_key)
+        .json(&SendMessage { message })
+        .send()
+        .await?;
+    ensure_success(response.status())
+}
+
+fn ensure_success(status: StatusCode) -> Result<()> {
+    if status.is_success() {
+        Ok(())
+    } else if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        Err(Error::Upstream(REJECTED_KEY.into()))
+    } else if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
+        Err(Error::ConversationChanged)
+    } else {
+        Err(Error::Upstream(format!("Devin API returned HTTP {status}.")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use axum::{
+        Json, Router,
+        extract::Query,
+        http::StatusCode,
+        routing::{get, post},
+    };
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn settings() -> DevinSettings {
+        DevinSettings {
+            api_key: "test-token".into(),
+            org_id: "org-abc".into(),
+            bot_id: "bot-abc".into(),
+            session_id: "devin-xyz".into(),
+        }
+    }
+
+    fn test_client() -> Client {
+        Client::new()
+    }
+
+    async fn mock_server(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock listener");
+        let address = listener.local_addr().expect("mock address");
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("mock server");
+        });
+        (format!("http://{address}"), task)
+    }
+
+    fn message(id: &str, source: &str) -> Value {
+        json!({"created_at":1,"event_id":id,"message":id,"source":source})
+    }
+
+    #[test]
+    fn validates_organization_bot_and_optional_session_ids() {
+        assert!(validate_ids("org-abc", "bot-abc", "").is_ok());
+        assert!(validate_ids("org-abc", "bot-abc", "devin-xyz").is_ok());
+        assert!(validate_ids("org-abc", "bot-abc", "bot-xyz").is_ok());
+        assert!(validate_ids("organization", "bot-abc", "").is_err());
+        assert!(validate_ids("org-abc", "devin-abc", "").is_err());
+        assert!(validate_ids("org-abc", "bot-abc", "bad/xyz").is_err());
+        assert!(validate_ids("org-abc", "bot-abc", &format!("devin-{}", "x".repeat(75))).is_err());
+    }
+
+    #[test]
+    fn validates_message_length() {
+        assert!(validate_message("hello").is_ok());
+        assert!(validate_message("").is_err());
+        assert!(validate_message(&"x".repeat(20_001)).is_err());
+    }
+
+    #[test]
+    fn empty_session_uses_bot_id_in_the_path() {
+        let settings = DevinSettings {
+            session_id: String::new(),
+            ..settings()
+        };
+        assert_eq!(
+            messages_url("https://api.devin.ai/", &settings).expect("URL"),
+            "https://api.devin.ai/v3/organizations/org-abc/sessions/bot-abc/messages"
+        );
+    }
+
+    #[tokio::test]
+    async fn merges_cursor_pages_using_after_and_first() {
+        let app = Router::new().route(
+            "/v3/organizations/org-abc/sessions/devin-xyz/messages",
+            get(|Query(query): Query<HashMap<String, String>>| async move {
+                assert_eq!(query.get("first").map(String::as_str), Some("100"));
+                if query.get("after").map(String::as_str) == Some("cursor-1") {
+                    Json(json!({
+                        "items":[message("event-2","devin")],
+                        "end_cursor":"cursor-2",
+                        "has_next_page":false
+                    }))
+                } else {
+                    Json(json!({
+                        "items":[message("event-1","user")],
+                        "end_cursor":"cursor-1",
+                        "has_next_page":true
+                    }))
+                }
+            }),
+        );
+        let (base, task) = mock_server(app).await;
+
+        let result = list_messages_at(&test_client(), &base, &settings(), None)
+            .await
+            .expect("messages");
+
+        task.abort();
+        assert_eq!(result.items.len(), 2);
+        assert_eq!(result.items[0].event_id, "event-1");
+        assert_eq!(result.items[1].event_id, "event-2");
+        assert_eq!(result.end_cursor.as_deref(), Some("cursor-2"));
+    }
+
+    #[tokio::test]
+    async fn empty_session_requests_the_bot_id_path() {
+        let app = Router::new().route(
+            "/v3/organizations/org-abc/sessions/bot-abc/messages",
+            get(|| async { Json(json!({"items":[],"end_cursor":null,"has_next_page":false})) }),
+        );
+        let (base, task) = mock_server(app).await;
+        let mut config = settings();
+        config.session_id.clear();
+
+        let result = list_messages_at(&test_client(), &base, &config, None).await;
+
+        task.abort();
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn maps_unauthorized_to_a_clear_key_error() {
+        let app = Router::new().route(
+            "/v3/organizations/org-abc/sessions/devin-xyz/messages",
+            get(|| async { StatusCode::UNAUTHORIZED }),
+        );
+        let (base, task) = mock_server(app).await;
+
+        let result = list_messages_at(&test_client(), &base, &settings(), None).await;
+
+        task.abort();
+        assert!(matches!(result, Err(Error::Upstream(message)) if message == REJECTED_KEY));
+    }
+
+    #[tokio::test]
+    async fn maps_missing_or_expired_conversations_to_conversation_changed() {
+        for status in [StatusCode::NOT_FOUND, StatusCode::GONE] {
+            let app = Router::new().route(
+                "/v3/organizations/org-abc/sessions/devin-xyz/messages",
+                get(move || async move { status }),
+            );
+            let (base, task) = mock_server(app).await;
+
+            let result = list_messages_at(&test_client(), &base, &settings(), None).await;
+
+            task.abort();
+            assert!(matches!(result, Err(Error::ConversationChanged)));
+        }
+    }
+
+    #[tokio::test]
+    async fn sends_message_json_to_the_configured_session() {
+        let app = Router::new().route(
+            "/v3/organizations/org-abc/sessions/devin-xyz/messages",
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(body, json!({"message":"hello"}));
+                StatusCode::OK
+            }),
+        );
+        let (base, task) = mock_server(app).await;
+
+        let result = send_message_at(&test_client(), &base, &settings(), "hello").await;
+
+        task.abort();
+        assert!(result.is_ok());
+    }
+}
