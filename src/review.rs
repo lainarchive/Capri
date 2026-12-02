@@ -130,6 +130,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         .unwrap_or(GITHUB_API_BASE);
     let client = Client::builder()
         .timeout(Duration::from_secs(5 * 60))
+        .user_agent("capri-review")
         .build()?;
     let review = review_pull(
         &client,
