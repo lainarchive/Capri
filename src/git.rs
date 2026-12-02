@@ -306,6 +306,11 @@ pub async fn revert(project: &Path, path: &str) -> Result<()> {
     if let Some(original) = entries.iter().find_map(|(state, file, original)| {
         (file == path && state.contains('R')).then_some(original.as_deref()).flatten()
     }) {
+        if fs::symlink_metadata(root.join(original)).await.is_ok() {
+            return Err(Error::Invalid(format!(
+                "Reverting this rename would overwrite {original}, which has new changes."
+            )));
+        }
         let revision = format!("HEAD:{original}");
         if run(&root, &["cat-file", "-e", &revision]).await?.status.success() {
             checked(&root, &["restore", "--source=HEAD", "--staged", "--worktree", "--", original]).await?;
@@ -621,6 +626,25 @@ mod tests {
         );
         assert!(!repository.path().join("renamed.txt").exists());
         assert_eq!(git(repository.path(), &["status", "--porcelain"]).await, "");
+    }
+
+    #[tokio::test]
+    async fn revert_does_not_overwrite_a_new_file_at_a_renamed_source() {
+        let repository = repo().await;
+        let original = repository.path().join("tracked.txt");
+        let renamed = repository.path().join("moved.txt");
+        git(repository.path(), &["mv", "tracked.txt", "moved.txt"]).await;
+        fs::write(&original, "new local work\n").await.expect("new original path");
+        let before_status = git(repository.path(), &["status", "--porcelain"]).await;
+
+        let error = revert(repository.path(), "moved.txt").await.expect_err("avoid overwrite");
+
+        assert!(error.to_string().contains(
+            "Reverting this rename would overwrite tracked.txt, which has new changes."
+        ));
+        assert_eq!(fs::read_to_string(&original).await.expect("new file remains"), "new local work\n");
+        assert_eq!(fs::read_to_string(&renamed).await.expect("renamed file remains"), "before\n");
+        assert_eq!(git(repository.path(), &["status", "--porcelain"]).await, before_status);
     }
 
     #[tokio::test]
