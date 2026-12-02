@@ -1667,7 +1667,7 @@ struct AgentFailure {
     content: String,
     tools: Vec<ToolRun>,
     tools_ran: bool,
-    usage: Option<Usage>,
+    usage: Option<Box<Usage>>,
     stopped: bool,
 }
 
@@ -3093,7 +3093,7 @@ async fn run_agent_attempt(
                 content: agent_content_snapshot(&content),
                 tools: execution.tools,
                 tools_ran: execution.tools_ran,
-                usage,
+                usage: usage.map(Box::new),
                 stopped: true,
             });
         }
@@ -3128,7 +3128,7 @@ async fn run_agent_attempt(
                         content: agent_content_snapshot(&content),
                         tools: execution.tools,
                         tools_ran: execution.tools_ran,
-                        usage,
+                        usage: usage.map(Box::new),
                         stopped: true,
                     });
                 }
@@ -3169,7 +3169,7 @@ async fn run_agent_attempt(
                         content: agent_content_snapshot(&content),
                         tools: execution.tools,
                         tools_ran: execution.tools_ran,
-                        usage,
+                        usage: usage.map(Box::new),
                         stopped: true,
                     });
                 }
@@ -3183,7 +3183,7 @@ async fn run_agent_attempt(
                     content: agent_content_snapshot(&content),
                     tools: execution.tools,
                     tools_ran: execution.tools_ran,
-                    usage,
+                    usage: usage.map(Box::new),
                     stopped: false,
                 });
             }
@@ -3206,7 +3206,7 @@ async fn run_agent_attempt(
                 content: agent_content_snapshot(&content),
                 tools: execution.tools,
                 tools_ran: execution.tools_ran,
-                usage,
+                usage: usage.map(Box::new),
                 stopped: false,
             });
         }
@@ -3216,7 +3216,7 @@ async fn run_agent_attempt(
                 content: agent_content_snapshot(&content),
                 tools: execution.tools,
                 tools_ran: execution.tools_ran,
-                usage,
+                usage: usage.map(Box::new),
                 stopped: false,
             });
         }
@@ -3254,7 +3254,7 @@ async fn run_agent_attempt(
                     content: agent_content_snapshot(&content),
                     tools: execution.tools,
                     tools_ran: execution.tools_ran,
-                    usage,
+                    usage: usage.map(Box::new),
                     stopped: true,
                 });
             }
@@ -3285,7 +3285,7 @@ async fn run_agent_attempt(
                     content: agent_content_snapshot(&content),
                     tools: execution.tools,
                     tools_ran: execution.tools_ran,
-                    usage,
+                    usage: usage.map(Box::new),
                     stopped: true,
                 });
             }
@@ -3313,7 +3313,7 @@ async fn run_agent_attempt(
         content: agent_content_snapshot(&content),
         tools: execution.tools,
         tools_ran: execution.tools_ran,
-        usage,
+        usage: usage.map(Box::new),
         stopped: false,
     })
 }
@@ -3647,7 +3647,7 @@ async fn run_route(
             }
             Err(failure) => {
                 if failure.stopped {
-                    let usage = priced_usage(&state, &candidate, &entry.model, failure.usage).await;
+                    let usage = priced_usage(&state, &candidate, &entry.model, failure.usage.map(|usage| *usage)).await;
                     save_stopped_message(
                         &state,
                         StoppedRun {
@@ -3669,7 +3669,7 @@ async fn run_route(
                 notes.push(format!("{}: {error}", candidate.name));
                 if failure.tools_ran {
                     let now = now_ms();
-                    let usage = priced_usage(&state, &candidate, &entry.model, failure.usage).await;
+                    let usage = priced_usage(&state, &candidate, &entry.model, failure.usage.map(|usage| *usage)).await;
                     let assistant = StoredMessage {
                         id: Uuid::new_v4().to_string(),
                         role: "assistant".into(),
@@ -3736,7 +3736,7 @@ async fn priced_usage(
     let mut usage = usage?;
     let stored = state.store.state.lock().await;
     let fetched = stored.model_prices.get(&provider.id);
-    let input = usage.billed_input.unwrap_or(usage.input);
+    let input = usage.billed_input.map(std::num::NonZeroU64::get).unwrap_or(usage.input);
     usage.cost = provider::model_price(provider, model, fetched).map(|price| {
         (input as f64 * price.input_per_mtok
             + usage.output as f64 * price.output_per_mtok)
@@ -3750,11 +3750,12 @@ fn record_step_usage(total: &mut Option<Usage>, input: u64, output: u64) {
         input: 0,
         output: 0,
         cost: None,
-        billed_input: Some(0),
+        billed_input: None,
     });
     usage.input = input;
     usage.output = usage.output.saturating_add(output);
-    usage.billed_input = Some(usage.billed_input.unwrap_or_default().saturating_add(input));
+    let billed_input = usage.billed_input.map(std::num::NonZeroU64::get).unwrap_or_default().saturating_add(input);
+    usage.billed_input = std::num::NonZeroU64::new(billed_input);
 }
 
 fn emit(sender: &UnboundedSender<String>, event: Value) {
@@ -3842,7 +3843,7 @@ mod tests {
             .await
             .expect("priced usage");
         assert_eq!(usage.input, 150);
-        assert_eq!(usage.billed_input, Some(250));
+        assert_eq!(usage.billed_input.map(std::num::NonZeroU64::get), Some(250));
         assert_eq!(usage.cost, Some(250e-6));
     }
 

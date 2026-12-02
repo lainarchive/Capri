@@ -108,7 +108,7 @@ pub struct Usage {
     #[serde(default)]
     pub cost: Option<f64>,
     #[serde(skip)]
-    pub billed_input: Option<u64>,
+    pub billed_input: Option<std::num::NonZeroU64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
