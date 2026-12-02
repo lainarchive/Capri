@@ -962,11 +962,10 @@ mod tests {
             "Review:\n{\"summary\":\"wrapped\",\"comments\":[]}\nDone",
         ] {
             assert!(
-                parse_model_review(reply)
+                !parse_model_review(reply)
                     .expect("review JSON")
                     .summary
-                    .len()
-                    > 0
+                    .is_empty()
             );
         }
     }
