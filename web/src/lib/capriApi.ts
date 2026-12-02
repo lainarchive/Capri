@@ -30,3 +30,21 @@ export async function capriApi<T>(method: string, path: string, body?: unknown):
   }
   return result as T;
 }
+
+export async function capriApiRaw(path: string): Promise<{ contentType: string; bytes: Uint8Array }> {
+  if (inTauri()) {
+    const [contentType, bytes] = await invoke<[string, number[]]>("capri_api_raw", { path });
+    return { contentType, bytes: Uint8Array.from(bytes) };
+  }
+  const response = await fetch(path, { credentials: "same-origin" });
+  if (!response.ok) throw new Error(`Capri API returned ${response.status}${response.statusText ? ` ${response.statusText}` : ""}.`);
+  return {
+    contentType: response.headers.get("content-type") ?? "application/octet-stream",
+    bytes: new Uint8Array(await response.arrayBuffer()),
+  };
+}
+
+export function openCapriExternal(url: string): void {
+  if (inTauri()) void invoke("open_external", { url });
+  else window.open(url, "_blank", "noopener,noreferrer");
+}

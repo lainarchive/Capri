@@ -229,6 +229,22 @@ mod tests {
         (app, directory)
     }
 
+    #[tokio::test]
+    async fn raw_preview_requires_the_same_cookie_as_other_api_routes() {
+        let (app, _directory) = token_test_app().await;
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/threads/thread-id/raw?path=index.html")
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("raw request"),
+            )
+            .await
+            .expect("raw response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
     async fn api_health(app: Router, cookie: Option<&str>) -> StatusCode {
         let mut request = Request::builder()
             .uri("/api/health")
@@ -248,16 +264,10 @@ mod tests {
         let state = open_state(&directory.path().join("data"))
             .await
             .expect("shared state");
-        let first = router(
-            state.clone(),
-            directory.path(),
-            Vec::new(),
-            None,
-            None,
-        )
-        .expect("first router");
-        let second = router(state, directory.path(), Vec::new(), None, None)
-            .expect("second router");
+        let first =
+            router(state.clone(), directory.path(), Vec::new(), None, None).expect("first router");
+        let second =
+            router(state, directory.path(), Vec::new(), None, None).expect("second router");
 
         let response = first
             .oneshot(

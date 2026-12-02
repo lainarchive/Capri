@@ -15,9 +15,10 @@ import { HandoverCard, handBots, type HandoverFrom } from "../handover/HandoverC
 import { SessionMenu, MENU_W_PX, menuHeight } from "../sessions/SessionsSection";
 import { NEEDS_ICON } from "../needs/NeedsTab";
 import { threadKey, type GitStatus } from "../threads/types";
+import { firstLoopbackUrl, previewableFile, savePreviewUrl } from "../threads/preview";
 import "./panel.css";
 
-export type PanelTab = "details" | "terminal" | "schedule" | "worktrees" | "diff" | "runs" | "needs";
+export type PanelTab = "details" | "terminal" | "schedule" | "worktrees" | "diff" | "preview" | "runs" | "needs";
 
 const TAB_KEY: Record<PanelTab, Key> = {
   details: "pn.details",
@@ -25,6 +26,7 @@ const TAB_KEY: Record<PanelTab, Key> = {
   schedule: "pn.schedule",
   worktrees: "pn.worktrees",
   diff: "pn.diff",
+  preview: "pn.preview",
   runs: "plans.tab",
   needs: "nd.tab",
 };
@@ -67,6 +69,12 @@ export const TAB_ICON: Record<PanelTab, ReactElement> = {
   diff: (
     <svg viewBox="0 0 24 24" {...I}>
       <path d="M8 3v8M4 7h8M4 18h8M15 6h6M15 18h6M15 12h6" />
+    </svg>
+  ),
+  preview: (
+    <svg viewBox="0 0 24 24" {...I}>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M3 9h18M8 9v11" />
     </svg>
   ),
   // three nodes with edges: one on the left feeding two on the right
@@ -354,7 +362,8 @@ const CMD_LINES = 4;
 const leaf = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 
 export function TerminalTab({ bot }: { bot: Bot }) {
-  const running = !!useStore().chats[bot.name]?.turn;
+  const s = useStore();
+  const running = !!s.chats[bot.name]?.turn;
   const { data, error, reload } = useLoad(`t:${bot.name}`, () => act().panelTerminal(bot.name));
   // a finished turn may have run commands: re-read when the running turn ends (not on first mount,
   // where useLoad already reads)
@@ -376,6 +385,7 @@ export function TerminalTab({ bot }: { bot: Bot }) {
       </div>
       {runs.length === 0 && <Loading error={null} empty={t("pn.noRuns", { bot: bot.display_name })} />}
       {runs.map((r) => {
+        const previewUrl = firstLoopbackUrl(r.output);
         const all = open === r.id;
         const long = r.output.split("\n").length > 6 || r.output.length > 360;
         const shown = all || !long ? r.output : r.output.split("\n").slice(0, 6).join("\n").slice(0, 360);
@@ -390,6 +400,19 @@ export function TerminalTab({ bot }: { bot: Bot }) {
               </code>
             </div>
             {r.output && <pre className="pn-out">{shown}</pre>}
+            {previewUrl && s.ui.thread === r.session_id && (
+              <button
+                type="button"
+                className="pn-more"
+                onClick={() => {
+                  savePreviewUrl(bot.name, s.ui.thread!, previewUrl);
+                  s.setPanelTab("preview");
+                }}
+                data-testid="terminal-preview"
+              >
+                {t("pn.preview")}
+              </button>
+            )}
             {(long || tallCmd) && (
               <button type="button" className="pn-more" onClick={() => setOpen(all ? null : r.id)}>
                 {all ? t("pn.less") : t("pn.showAll")}
@@ -557,6 +580,11 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
     act().panelDiff(bot.name, target ?? undefined, chat?.sessionId ?? undefined),
   );
   const turnFiles = preferStoredTurnFiles(reviewFiles, diff.data?.turn_files);
+  const previewFile = (file: string) => {
+    if (!chat?.sessionId) return;
+    savePreviewUrl(bot.name, chat.sessionId, file);
+    store.setPanelTab("preview");
+  };
   const lines = useMemo(() => (diff.data?.patch ?? "").split("\n"), [diff.data]);
   const fresh = useMemo(() => (diff.data?.files ?? []).filter((f) => f.untracked), [diff.data]);
   const [undoError, setUndoError] = useState("");
@@ -590,13 +618,14 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
               {t("pn.turnChanges")}
               <span>{turnFiles.length === 1 ? t("pn.file1") : t("pn.files", { n: turnFiles.length })}</span>
             </div>
-            <DiffView files={turnFiles} />
+            <DiffView files={turnFiles} onPreview={previewFile} />
           </section>
         )}
         {git.data ? (
           <GitWorkspace
             status={git.data}
             compareUrl={compareUrl}
+            onPreviewFile={previewFile}
             onRevert={async (file) => {
               if (!chat.sessionId || !window.confirm(t("pn.confirmRevert", { file }))) return;
               await act().threadGitRevert(bot.name, chat.sessionId, file);
@@ -645,7 +674,7 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
                 {t("pn.turnChanges")}
                 <span>{reviewFiles.length === 1 ? t("pn.file1") : t("pn.files", { n: reviewFiles.length })}</span>
               </div>
-              <DiffView files={reviewFiles} />
+              <DiffView files={reviewFiles} onPreview={previewFile} />
             </section>
           ) : d.turn_files && (
             <section className="pn-turn-diff" data-testid="turn-diff">
@@ -657,7 +686,10 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
               {undoError && <div className="pn-empty" role="alert">{undoError}</div>}
               {d.turn_files.map((file) => (
                 <div key={file.path} className="pn-turn-file">
-                  <div className="df-f">{file.path}</div>
+                  <div className="df-f">
+                    {file.path}
+                    {previewableFile(file.path) && <button type="button" className="ui-btn" onClick={() => previewFile(file.path)}>{t("pn.preview")}</button>}
+                  </div>
                   <pre className="pn-diff">
                     {file.lines.map((line, index) => (
                       <span key={index} className={`df-l ${line.startsWith("@@") ? "h" : line.startsWith("+") ? "a" : line.startsWith("-") ? "d" : ""}`}>
@@ -686,6 +718,7 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
               {fresh.map((f) => (
                 <div key={f.path} className="df-l a mono" title={f.path}>
                   {f.path}
+                  {previewableFile(f.path) && <button type="button" className="ui-btn" onClick={() => previewFile(f.path)}>{t("pn.preview")}</button>}
                 </div>
               ))}
             </div>
@@ -699,6 +732,7 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
                 return (
                   <div key={i} className="df-f">
                     {name}
+                    {f && previewableFile(name) && <button type="button" className="ui-btn" onClick={() => previewFile(name)}>{t("pn.preview")}</button>}
                     {f && (
                       <span>
                         <i className="n-add">+{f.add}</i> <i className="n-del">−{f.del}</i>
@@ -734,6 +768,7 @@ export function GitWorkspace({
   fileDiff,
   onSelectFile,
   reviewLayout = false,
+  onPreviewFile,
 }: {
   status: GitStatus;
   compareUrl: string | null;
@@ -744,6 +779,7 @@ export function GitWorkspace({
   fileDiff?: DiffFile | null;
   onSelectFile?: (path: string) => void;
   reviewLayout?: boolean;
+  onPreviewFile?: (path: string) => void;
 }) {
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
@@ -780,10 +816,13 @@ export function GitWorkspace({
         <span className="git-file-path">{file.path.split("/").at(-1)}</span>
         <span className="git-file-counts"><i>+{file.added}</i> <i>−{file.removed}</i></span>
       </button>
+      {onPreviewFile && previewableFile(file.path) && (
+        <button type="button" className="ui-btn" onClick={() => onPreviewFile(file.path)} data-testid="changed-file-preview">{t("pn.preview")}</button>
+      )}
       <button type="button" className="git-revert" title={t("pn.revert")} aria-label={`${t("pn.revert")} ${file.path}`} disabled={busy} onClick={() => void run(() => onRevert(file.path))}>
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 5.5H9a3.5 3.5 0 0 1 0 7H7" /><path d="m6.5 2.5-3 3 3 3" /></svg>
       </button>
-      {!reviewLayout && selectedPath === file.path && fileDiff && <DiffView files={[fileDiff]} />}
+      {!reviewLayout && selectedPath === file.path && fileDiff && <DiffView files={[fileDiff]} onPreview={onPreviewFile} />}
     </div>
   ));
   type Directory = { folders: Map<string, Directory>; files: GitStatus["files"] };

@@ -17,11 +17,15 @@ describe("thread review", () => {
 
   it("renders git status files and the selected diff in the shared workspace", () => {
     const html = renderToStaticMarkup(createElement(GitWorkspace, {
-      status: { branch: "feature", ahead: 0, files: [{ path: "src/components/a.ts", status: " M", added: 2, removed: 1 }] },
+      status: { branch: "feature", ahead: 0, files: [
+        { path: "src/components/a.ts", status: " M", added: 2, removed: 1 },
+        { path: "public/index.html", status: " M", added: 1, removed: 0 },
+      ] },
       compareUrl: null,
       selectedPath: "src/components/a.ts",
       fileDiff: { path: "src/components/a.ts", kind: "update", lines: ["@@ -1 +1 @@", "-old", "+new"], added: 1, removed: 1 },
       onSelectFile: () => {},
+      onPreviewFile: () => {},
       onRevert: () => {},
       onCommit: () => {},
       onPush: () => {},
@@ -30,6 +34,7 @@ describe("thread review", () => {
     expect(html).toContain("<summary>components</summary>");
     expect(html).toContain("src/components/a.ts");
     expect(html).toContain("feature");
+    expect(html).toContain("data-testid=\"changed-file-preview\"");
     expect(html).toContain("data-kind=\"add\"");
     expect(html).toContain("data-old=\"1\"");
     expect(html).toContain("data-new=\"1\"");
@@ -48,9 +53,10 @@ describe("thread review", () => {
       "+extra",
     ].join("\n"), " M", 2, 1);
     expect(diff.lines).toEqual(["@@ -2,2 +2,3 @@", " context", "-old", "+new", "+extra"]);
-    const html = renderToStaticMarkup(createElement(DiffView, { files: [diff] }));
+    const html = renderToStaticMarkup(createElement(DiffView, { files: [diff], onPreview: () => {} }));
     expect(html).not.toContain("diff --git");
     expect(html).toContain("data-old=\"2\"");
     expect(html).toContain("data-new=\"2\"");
+    expect(html).toContain("data-testid=\"diff-preview\"");
   });
 });

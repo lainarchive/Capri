@@ -28,8 +28,8 @@ mod gh_me;
 mod git_branch;
 mod keep;
 mod past_chats;
-mod platform;
 mod phone;
+mod platform;
 mod ports;
 mod power;
 mod program_resume;
@@ -102,6 +102,11 @@ async fn capri_api(
 ) -> Result<serde_json::Value, String> {
     let method = capri_api_method(&method)?;
     shell.capri_api.request(method, &path, body).await
+}
+
+#[tauri::command]
+async fn capri_api_raw(shell: State<'_, Shell>, path: String) -> Result<(String, Vec<u8>), String> {
+    shell.capri_api.request_bytes(&path).await
 }
 
 fn capri_api_method(method: &str) -> Result<reqwest::Method, String> {
@@ -1565,6 +1570,7 @@ pub fn run() {
             phone::phone_access_status,
             phone::phone_access_set,
             capri_api,
+            capri_api_raw,
             capri_bridge_endpoint,
             account_env,
             account_clis,

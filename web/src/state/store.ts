@@ -71,7 +71,7 @@ import type {
 import type { AgentRunSummary, CliAgent, NodePr, RunDetail } from "../lib/runs";
 import { firstWords, hideSplitBlocks, threadEvent, threadKey, type ThreadOps, type ThreadRow } from "../threads/types";
 
-export type PanelTabId = "details" | "terminal" | "schedule" | "worktrees" | "diff" | "runs" | "needs";
+export type PanelTabId = "details" | "terminal" | "schedule" | "worktrees" | "diff" | "preview" | "runs" | "needs";
 
 // ---- view model types -----------------------------------------------------------------------
 
@@ -100,6 +100,7 @@ export interface Step {
   errorCut?: boolean;
   /** The step's `error` was dropped: only the newest ERRORS_KEPT failed steps of a chat keep theirs. */
   errorDropped?: boolean;
+  url?: string;
 }
 
 export interface Turn {
@@ -1150,7 +1151,7 @@ function lateStepEnd(chat: Chat, ev: EventOf<"tool.end">, now: number): Chat {
   if (!held) return chat;
   return patchTurnById(chat, held.id, (t) => ({
     ...t,
-    steps: t.steps.map((s) => (s.id === ev.tool_id ? { ...s, late: { ok: ev.ok, endedAt: now, ms: ev.ms > 0 ? ev.ms : now - s.startedAt } } : s)),
+    steps: t.steps.map((s) => (s.id === ev.tool_id ? { ...s, late: { ok: ev.ok, endedAt: now, ms: ev.ms > 0 ? ev.ms : now - s.startedAt }, ...(ev.url ? { url: ev.url } : {}) } : s)),
   }));
 }
 
@@ -1748,7 +1749,7 @@ function reduceEvent(state: AppState, ev: BridgeEvent, now: number): AppState {
         const next = marked(
           patchTurn(c, (t) => ({
             ...t,
-            steps: t.steps.map((s) => (s.id === ev.tool_id ? { ...s, endedAt: now, ok: ev.ok, ...err } : s)),
+            steps: t.steps.map((s) => (s.id === ev.tool_id ? { ...s, endedAt: now, ok: ev.ok, ...(ev.url ? { url: ev.url } : {}), ...err } : s)),
           })),
         );
         return err.error ? keptErrors(next) : next;

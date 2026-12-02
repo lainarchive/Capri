@@ -6,12 +6,13 @@ import type { DiffFile, PlanItem } from "../../lib/protocol";
 import { t, type Key } from "../../i18n";
 import { ChevronRight } from "../../ui";
 import { diffRows, gutterWidth } from "./diffLines";
+import { previewableFile } from "../../threads/preview";
 import "./work.css";
 
 /** One file's change: path and counts, then its lines in mono with their old and new line numbers (diffLines.ts),
  *  capped in height with their own scroll. A hunk header is a thin rule between hunks. The numbers are drawn from data
  *  attributes, so a line's text (and what a copy takes) is the line alone. */
-function DiffFileView({ f }: { f: DiffFile }) {
+function DiffFileView({ f, onPreview }: { f: DiffFile; onPreview?: (path: string) => void }) {
   const rows = diffRows(f.lines);
   const w = gutterWidth(rows);
   return (
@@ -24,6 +25,7 @@ function DiffFileView({ f }: { f: DiffFile }) {
         {f.kind === "delete" && <span className="dv-kind">{t("diff.deleted")}</span>}
         {f.added > 0 && <span className="dv-add">+{f.added}</span>}
         {f.removed > 0 && <span className="dv-del">−{f.removed}</span>}
+        {onPreview && previewableFile(f.path) && <button type="button" className="ui-btn" onClick={() => onPreview(f.path)} data-testid="diff-preview">{t("pn.preview")}</button>}
       </div>
       <div
         className={`dv-body${w ? " num" : ""}`}
@@ -54,7 +56,7 @@ function DiffFileView({ f }: { f: DiffFile }) {
 
 /** A file edit's change, per file. Opened by a click, it scrolls itself into view (only then: never while an
  *  answer streams). */
-export function DiffView({ files }: { files: DiffFile[] }) {
+export function DiffView({ files, onPreview }: { files: DiffFile[]; onPreview?: (path: string) => void }) {
   const ref = useRef<HTMLDivElement>(null);
   // a block body: newer Chromium (WebView2) returns a Promise from scrollIntoView, which React would then call as
   // this effect's cleanup when the diff closes or its turn is taken back ("destroy is not a function", blank app)
@@ -64,7 +66,7 @@ export function DiffView({ files }: { files: DiffFile[] }) {
   return (
     <div className="dv" data-testid="diff-view" ref={ref}>
       {files.map((f, i) => (
-        <DiffFileView key={`${f.path}-${i}`} f={f} />
+        <DiffFileView key={`${f.path}-${i}`} f={f} onPreview={onPreview} />
       ))}
     </div>
   );

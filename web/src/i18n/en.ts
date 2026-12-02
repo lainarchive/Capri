@@ -1855,6 +1855,7 @@ export const en = {
   "pn.schedule": "Schedule",
   "pn.worktrees": "Worktrees",
   "pn.diff": "Diff",
+  "pn.preview": "Preview",
   "pn.review": "Review",
   "pn.noChangesYet": "No changes yet",
   "pn.branch": "Branch",

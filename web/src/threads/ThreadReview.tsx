@@ -5,6 +5,7 @@ import { t } from "../i18n";
 import type { GitStatus } from "../threads/types";
 import type { DiffFile } from "../lib/protocol";
 import { DiffView } from "../chat/activity/Work";
+import { savePreviewUrl } from "./preview";
 
 export function parseReviewDiff(path: string, patch: string, status = " M", added = 0, removed = 0): DiffFile {
   const lines = patch.split(/\r?\n/).filter((line) =>
@@ -52,11 +53,12 @@ export function ThreadReview({ bot, thread }: { bot: string; thread: string }) {
     return () => { active = false; };
   }, [bot, thread, selected, signature, status, s.threadGitDiff]);
   if (!status) return error && fallback.length
-    ? <section className="thread-review" data-testid="thread-review-fallback"><DiffView files={fallback} /></section>
+    ? <section className="thread-review" data-testid="thread-review-fallback"><DiffView files={fallback} onPreview={(path) => { savePreviewUrl(bot, thread, path); s.setPanelTab("preview"); }} /></section>
     : error ? <div role="alert" className="thread-review-error">{error}</div> : <div className="thread-review" />;
   return <div className="thread-review">
     <GitWorkspace status={status} compareUrl={compareUrl} reviewLayout
       selectedPath={selected} fileDiff={diff} onSelectFile={setSelected}
+      onPreviewFile={(path) => { savePreviewUrl(bot, thread, path); s.setPanelTab("preview"); }}
       onRevert={async (path) => {
         if (!window.confirm(t("pn.confirmRevert", { file: path }))) return;
         await s.threadGitRevert(bot, thread, path);

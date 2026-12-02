@@ -43,6 +43,15 @@ describe("a browser step", () => {
     ]);
     expect(liveLabel(s.chats.kami.turn!)).toEqual({ verb: "Checking the cart" });
   });
+
+  it("keeps a run-command preview URL on the step", () => {
+    const s = run(initialState(), [
+      { event: "turn.start", bot: "kami" },
+      { event: "tool.start", bot: "kami", tool_id: "server", name: "run_command", detail: "npm run dev" },
+      { event: "tool.end", bot: "kami", tool_id: "server", name: "run_command", ok: true, ms: 4, url: "http://localhost:5173/" },
+    ]);
+    expect(s.chats.kami.turn?.steps[0].url).toBe("http://localhost:5173/");
+  });
 });
 
 describe("a step's screenshot", () => {
