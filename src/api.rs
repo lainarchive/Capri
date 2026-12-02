@@ -892,7 +892,7 @@ async fn test_sandbox(
         .into());
     }
     let command = Command::new(&settings.runtime)
-        .args(["run", "--rm", settings.image.as_str(), "true"])
+        .args(sandbox_test_argv(&settings.image, settings.network))
         .kill_on_drop(true)
         .output();
     let output = tokio::time::timeout(Duration::from_secs(90), command)
@@ -904,6 +904,15 @@ async fn test_sandbox(
         return Err(Error::Upstream(truncate_output(&detail, 4 * 1024)).into());
     }
     Ok(Json(json!({"ok": true})))
+}
+
+fn sandbox_test_argv(image: &str, network: bool) -> Vec<String> {
+    let mut args = vec!["run".into(), "--rm".into()];
+    if !network {
+        args.extend(["--network".into(), "none".into()]);
+    }
+    args.extend([image.into(), "true".into()]);
+    args
 }
 
 fn detected_sandbox_runtime() -> String {
@@ -6552,6 +6561,19 @@ mod tests {
                 "npm run dev",
             ]
             .map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn sandbox_test_disables_network_when_configured() {
+        assert_eq!(
+            sandbox_test_argv("node:22-bookworm", false),
+            ["run", "--rm", "--network", "none", "node:22-bookworm", "true"]
+                .map(str::to_owned)
+        );
+        assert_eq!(
+            sandbox_test_argv("node:22-bookworm", true),
+            ["run", "--rm", "node:22-bookworm", "true"].map(str::to_owned)
         );
     }
 
