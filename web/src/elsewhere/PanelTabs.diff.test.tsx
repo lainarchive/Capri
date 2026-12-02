@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { GitWorkspace, ReviewEmptyState, preferStoredTurnFiles, shouldWaitForWorktrees, usesGitWorkspace } from "./PanelTabs";
+import { GitWorkspace, ReviewEmptyState, gitStatusRefreshToken, preferStoredTurnFiles, shouldWaitForWorktrees, usesGitWorkspace } from "./PanelTabs";
 
 describe("DiffTab worktree loading", () => {
   it("lets a thread diff load when Capri has no worktree list", () => {
@@ -83,5 +83,12 @@ describe("DiffTab worktree loading", () => {
     const stored = [{ path: "styles.css", kind: "update" as const, lines: ["+new"], added: 1, removed: 0 }];
     expect(preferStoredTurnFiles([], stored)).toEqual(stored);
     expect(preferStoredTurnFiles([{ path: "menu.js" }], stored)).toEqual([{ path: "menu.js" }]);
+  });
+
+  it("changes the Git status load key when a turn emits a diff", () => {
+    const before = gitStatusRefreshToken({ turn: { id: "turn-1", steps: [] }, lastTurn: null });
+    const after = gitStatusRefreshToken({ turn: { id: "turn-1", steps: [{ diff: [{ path: "src/main.rs" }] }] }, lastTurn: null });
+    expect(after).not.toBe(before);
+    expect(gitStatusRefreshToken({ turn: null, lastTurn: { id: "turn-1" } })).not.toBe(before);
   });
 });

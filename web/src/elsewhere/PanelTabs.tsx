@@ -320,6 +320,14 @@ export function preferStoredTurnFiles<T>(reviewFiles: T[], storedFiles?: T[]): T
   return reviewFiles.length ? reviewFiles : storedFiles ?? [];
 }
 
+export function gitStatusRefreshToken(chat?: {
+  turn?: { id: string; steps: { diff?: unknown[] }[] } | null;
+  lastTurn?: { id: string } | null;
+}): string {
+  const diffEvents = chat?.turn?.steps.filter((step) => !!step.diff?.length).length ?? 0;
+  return `${diffEvents}:${chat?.turn?.id ?? ""}:${chat?.lastTurn?.id ?? ""}`;
+}
+
 export function ReviewEmptyState() {
   return <div className="pn-empty">{t("pn.noChangesYet")}</div>;
 }
@@ -537,7 +545,7 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
     : undefined;
   const reviewFiles = review ? changedFiles(review) : [];
   const gitWorkspace = usesGitWorkspace(store.ui.look.layout);
-  const git = useLoad(`git:${gitWorkspace ? "codex" : "off"}:${bot.name}:${chat?.sessionId ?? ""}`, () =>
+  const git = useLoad(`git:${gitWorkspace ? "codex" : "off"}:${bot.name}:${chat?.sessionId ?? ""}:${gitStatusRefreshToken(chat)}`, () =>
     gitWorkspace
       ? chat?.sessionId
         ? store.threadGitStatus(bot.name, chat.sessionId)
