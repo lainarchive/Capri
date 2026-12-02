@@ -431,6 +431,11 @@ async fn prepare_compare(
     }).collect::<std::result::Result<Vec<_>, BridgeError>>()?;
     let stored = state.store.state.lock().await;
     let project_dir = request.get("project_dir").and_then(Value::as_str).map(str::to_owned)
+        .or_else(|| request.get("from_thread").and_then(Value::as_str).and_then(|thread_id| {
+            stored.threads.iter().find(|thread| {
+                thread.id == thread_id && thread.agent_id.as_deref() == Some(agent.id.as_str())
+            }).and_then(|thread| thread.project_dir.clone())
+        }))
         .or_else(|| stored.threads.iter().find(|thread| thread.agent_id.as_deref() == Some(agent.id.as_str()) && thread.title == "Bot Chat").and_then(|thread| thread.project_dir.clone()))
         .or_else(|| std::env::current_dir().ok().map(|path| path.to_string_lossy().into_owned()));
     drop(stored);
@@ -3230,6 +3235,46 @@ mod tests {
             assert_eq!(thread.compare_group.as_deref(), ids[0]["compare_group"].as_str());
         }
         drop(stored);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn compare_inherits_project_directory_from_same_bot_source_thread() {
+        let data = tempfile::tempdir().expect("data directory");
+        let bot_chat_project = tempfile::tempdir().expect("bot chat project");
+        let source_project = tempfile::tempdir().expect("source thread project");
+        let (state, server) = mock_chat_state(data.path(), bot_chat_project.path(), Vec::new()).await;
+        let mut source = Thread::new(
+            "Source thread".into(),
+            Some(source_project.path().to_string_lossy().into_owned()),
+            Vec::new(),
+        );
+        source.agent_id = Some("bot".into());
+        let source_id = source.id.clone();
+        state.store.state.lock().await.threads.push(source);
+        let (outgoing, _) = mpsc::unbounded_channel();
+
+        let (result, _) = prepare_compare(
+            &state,
+            &BridgeRuntime::default(),
+            &outgoing,
+            &json!({
+                "bot":"bot",
+                "from_thread":source_id,
+                "text":"compare from this thread",
+                "routes":[
+                    {"provider":"mock","model":"first"},
+                    {"provider":"mock","model":"second"}
+                ]
+            }),
+        )
+        .await
+        .expect("compare uses its source thread project");
+
+        let expected = source_project.path().to_string_lossy();
+        for row in result["threads"].as_array().expect("rows") {
+            assert_eq!(row["cwd"], expected.as_ref());
+        }
         server.abort();
     }
 

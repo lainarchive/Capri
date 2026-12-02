@@ -100,7 +100,7 @@ export function ThreadChat({ bot, thread, hideHeader = false }: { bot: Bot; thre
             bot: bot.name,
             text,
             routes,
-            ...(row?.cwd ? { project_dir: row.cwd } : {}),
+            from_thread: thread,
           })}
           onStop={() => void s.threadInterrupt(bot.name, thread)}
           // `./thread` here opens a sibling thread under the same bot, as it does in the bot's main chat

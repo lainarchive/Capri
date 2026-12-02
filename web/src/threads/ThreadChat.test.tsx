@@ -4,11 +4,13 @@ import { ThreadChat } from "./ThreadChat";
 
 const mocks = vi.hoisted(() => ({
   state: {
-    threads: { capri: [{ thread: "thread-1", title: "Build thread" }] },
+    threads: { capri: [{ thread: "thread-1", title: "Build thread", cwd: "/server/local/project" }] },
     chats: {},
     conn: "open",
     ui: { look: { layout: "omher" } },
+    compareThreads: vi.fn(),
   },
+  compare: null as null | ((text: string, routes: [{ provider: string; model: string }, { provider: string; model: string }]) => void),
 }));
 
 vi.mock("../state/store", () => ({ selectAsks: () => [], useStore: () => mocks.state }));
@@ -18,7 +20,12 @@ vi.mock("../chat/ContextMeter", () => ({
   ),
 }));
 vi.mock("../chat/parts/Timeline", () => ({ Timeline: () => null }));
-vi.mock("../chat/parts/Composer", () => ({ Composer: () => null }));
+vi.mock("../chat/parts/Composer", () => ({
+  Composer: (props: { onCompare: (text: string, routes: [{ provider: string; model: string }, { provider: string; model: string }]) => void }) => {
+    mocks.compare = props.onCompare;
+    return null;
+  },
+}));
 vi.mock("../chat/parts/LostTurnBlock", () => ({ LostTurnBlock: () => null }));
 vi.mock("../ui", () => ({ Avatar: () => null }));
 vi.mock("./ThreadTree", () => ({ rowStatus: () => "done" }));
@@ -45,5 +52,35 @@ describe("ThreadChat context meter", () => {
     expect(markup).toContain('data-testid="context-meter"');
     expect(markup).toContain('data-bot="capri"');
     expect(markup).toContain('data-compact="true"');
+  });
+
+  it("starts compare from its thread without sending a server-local project path", () => {
+    const routes: [{ provider: string; model: string }, { provider: string; model: string }] = [
+      { provider: "one", model: "model-one" },
+      { provider: "two", model: "model-two" },
+    ];
+    renderToStaticMarkup(
+      <ThreadChat
+        bot={{
+          name: "capri",
+          display_name: "Capri",
+          is_default: true,
+          model: "test/model",
+          provider: "test",
+          description: "",
+          status: "online",
+          running: false,
+        }}
+        thread="thread-1"
+      />,
+    );
+    mocks.compare?.("Compare these", routes);
+
+    expect(mocks.state.compareThreads).toHaveBeenCalledWith({
+      bot: "capri",
+      text: "Compare these",
+      routes,
+      from_thread: "thread-1",
+    });
   });
 });

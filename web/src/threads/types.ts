@@ -72,7 +72,7 @@ export interface ThreadOps {
   "git.revert": { params: { bot: string; thread: string; path: string }; result: { ok: boolean } };
   "git.commit": { params: { bot: string; thread: string; message: string }; result: { ok: boolean } };
   "git.push": { params: { bot: string; thread: string }; result: { compare_url: string | null } };
-  "chat.compare": { params: { bot: string; text: string; project_dir?: string; worktree?: boolean; mode?: string; routes: [{ provider: string; model: string }, { provider: string; model: string }] }; result: { threads: ThreadRow[] } };
+  "chat.compare": { params: { bot: string; text: string; project_dir?: string; from_thread?: string; worktree?: boolean; mode?: string; routes: [{ provider: string; model: string }, { provider: string; model: string }] }; result: { threads: ThreadRow[] } };
   "chat.compare.keep": { params: { bot: string; thread: string }; result: { thread: string; removed: unknown[] } };
   /** The PRs the bot named in its answers in this thread, newest first (at most three), with GitHub's word on each
    *  through the person's own `gh` (BOUNDARY rules 21 and 40). `fresh`: the person pressed Refresh. */
