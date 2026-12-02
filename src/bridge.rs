@@ -94,7 +94,7 @@ pub(crate) async fn upgrade(
     }
     let revoked = revoked
         .map(|Extension(token)| token)
-        .unwrap_or_else(CancellationToken::new);
+        .unwrap_or_default();
     upgrade.on_upgrade(move |socket| run(state, socket, revoked))
 }
 
