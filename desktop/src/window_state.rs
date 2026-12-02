@@ -928,7 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn new_windows_allow_only_the_app_origin_and_its_blobs() {
+    fn new_windows_allow_only_the_app_origin() {
         let own = "http://localhost:5207";
         assert!(allows_new_window(
             &Url::parse("http://localhost:5207/settings").expect("same origin"),
