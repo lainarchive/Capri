@@ -2768,7 +2768,8 @@ async fn chat_open(state: &AppState, request: &Value) -> Result<Value, (&'static
     let model = route.map(|route| route.model.clone()).unwrap_or_default();
     let session = thread.id.clone();
     let mut result = json!({
-        "session_id":session,"messages":[],"running":false,
+        "session_id":session,"messages":[],"running":thread.run.as_ref().is_some_and(|run| run.status == "running"),
+        "run":thread.run.clone(),
         "model":model,"provider":provider,"reasoning":"","reasoning_wire":"",
         "auto_approve":thread.autonomy == crate::store::Autonomy::High,
         "autonomy":thread.autonomy,

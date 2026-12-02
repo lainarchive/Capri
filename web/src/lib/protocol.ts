@@ -728,6 +728,7 @@ export interface ChatOpenResult {
   session_id: string;
   messages: Msg[];
   running: boolean;
+  run?: { started_at: number; status: "running" | "interrupted" | "paused"; reason?: string | null; resumes: number } | null;
   auto_approve?: boolean;
   autonomy?: "off" | "low" | "medium" | "high";
   /** Turns of this chat Hermes lost in a restart: the chat is paused until they are discarded. */

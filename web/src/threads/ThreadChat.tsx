@@ -18,6 +18,7 @@ import { StatusGlyph } from "./StatusGlyph";
 import { TerminalToggle } from "../chat/parts/TerminalToggle";
 import { slots } from "../features";
 import { ThreadReview } from "./ThreadReview";
+import { ThreadRunBanner } from "./ThreadRunBanner";
 import { TeamShareToggle } from "../team/TeamShareToggle";
 
 export function ThreadChat({ bot, thread, hideHeader = false }: { bot: Bot; thread: string; hideHeader?: boolean }) {
@@ -92,13 +93,12 @@ export function ThreadChat({ bot, thread, hideHeader = false }: { bot: Bot; thre
           <strong>{setupNotice.status}</strong>
           {setupNotice.output && <pre>{setupNotice.output}</pre>}
         </div>}
-        {row?.run && (row.run.status === "paused" || row.run.status === "interrupted") && (
-          <div className="thread-run-banner" role="status" data-testid="thread-run-banner">
-            <span>{t(row.run.status === "paused" ? "thread.runPaused" : "thread.runInterrupted", { reason: row.run.reason || "" })}</span>
-            <button type="button" className="st-btn" onClick={() => void s.resumeThread(bot.name, thread)}>{t("thread.resume")}</button>
-            <button type="button" className="st-btn" onClick={() => void s.dismissThreadRun(bot.name, thread)}>{t("thread.dismiss")}</button>
-          </div>
-        )}
+        {row?.run && <ThreadRunBanner
+          run={row.run}
+          onResume={() => void s.resumeThread(bot.name, thread)}
+          onDismiss={() => void s.dismissThreadRun(bot.name, thread)}
+          testId="thread-run-banner"
+        />}
         {reviewMode && row?.cwd ? <ThreadReview bot={bot.name} thread={thread} /> : <>
         <Timeline
           bot={as}

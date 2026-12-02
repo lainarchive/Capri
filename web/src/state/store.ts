@@ -548,6 +548,8 @@ export interface Chat {
   reasoningWire: string;
   mode?: ChatMode;
   todos?: PlanItem[];
+  run?: ChatOpenResult["run"];
+  runAt?: number;
   loaded: boolean;
   sessionId: string | null;
   turnSeq: number;
@@ -1393,6 +1395,7 @@ function applyOpened(chat: Chat, opened: ChatOpenResult, now: number, bot: strin
     if (i.kind === "user" && (i.waiting || i.id.startsWith("q-") || i.id.startsWith("s-"))) return false;
     return i.ts >= lastServerTs;
   });
+  const runUpdatedAfterOpen = chat.runAt !== undefined && chat.runAt >= since;
   let next: Chat = {
     ...withItems(chat, mergeByTs(serverAll, keep)),
     model: res.model,
@@ -1403,6 +1406,8 @@ function applyOpened(chat: Chat, opened: ChatOpenResult, now: number, bot: strin
     reasoningWire: res.reasoning_wire ?? "",
     mode: res.mode ?? chat.mode ?? "build",
     todos: res.todos ?? chat.todos ?? [],
+    run: runUpdatedAfterOpen ? chat.run : opened.run ?? null,
+    runAt: runUpdatedAfterOpen ? chat.runAt : now,
     loaded: true,
     sessionId: res.session_id,
     stale: false,
@@ -1525,7 +1530,7 @@ export type Action =
   | { type: "threads"; bot: string; threads: ThreadRow[] }
   | { type: "thread.autoApprove"; bot: string; thread: string; autoApprove: boolean }
   | { type: "thread.autonomy"; bot: string; thread: string; autonomy: "off" | "low" | "medium" | "high" }
-  | { type: "thread.run"; bot: string; thread: string; run: ThreadRow["run"] }
+  | { type: "thread.run"; bot: string; thread: string; run: ThreadRow["run"]; now: number }
   /** One thread joined (made here, or the bot opened one) or changed (named, active). */
   | { type: "thread.upsert"; bot: string; row: ThreadRow }
   /** A thread was archived: its row, its chat and the asks in it go. */
@@ -2165,6 +2170,9 @@ export function reduce(state: AppState, a: Action): AppState {
     case "thread.run":
       return {
         ...state,
+        chats: state.chats[a.bot]?.sessionId === a.thread
+          ? { ...state.chats, [a.bot]: { ...state.chats[a.bot], run: a.run, runAt: a.now } }
+          : state.chats,
         threads: {
           ...state.threads,
           [a.bot]: (state.threads[a.bot] ?? []).map((row) =>
@@ -3834,7 +3842,7 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
             if (said && (state.threads[tev.bot] ?? []).some((r) => r.thread === tev.thread))
               dispatch({ type: "thread.note", bot: tev.bot, message: tev.message, item: { kind: "threadRoute", id: `route-${tev.message}`, ts: now() / 1000, bot: tev.bot, thread: tev.thread, title: tev.title, text: said.text } });
           } else if (tev.event === "thread.run") {
-            dispatch({ type: "thread.run", bot: tev.bot, thread: tev.thread, run: tev.run });
+            dispatch({ type: "thread.run", bot: tev.bot, thread: tev.thread, run: tev.run, now: now() });
           }
           // a thread the bot opened itself (or another window made): the list re-reads
           else if (!(state.threads[tev.bot] ?? []).some((r) => r.thread === tev.thread)) void loadThreads(tev.bot);
@@ -4405,7 +4413,7 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
     },
     async dismissThreadRun(bot, thread) {
       await threadReq("thread.dismiss_run", { bot, thread });
-      dispatch({ type: "thread.run", bot, thread, run: null });
+      dispatch({ type: "thread.run", bot, thread, run: null, now: now() });
     },
     newThread(bot, cwd) {
       // one press = one thread: a second press while the create is out reuses it (a fresh key would make a second thread)
