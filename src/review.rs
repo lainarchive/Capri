@@ -131,6 +131,7 @@ pub async fn run(args: &[String]) -> Result<()> {
     let client = Client::builder()
         .timeout(Duration::from_secs(5 * 60))
         .user_agent("capri-review")
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let review = review_pull(
         &client,
