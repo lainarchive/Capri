@@ -8,6 +8,7 @@ vi.mock("../state/store", () => ({ getStore: () => ({ actions: { reloadBots } })
 import {
   canContinueFromProviderStep,
   connectProviderWithModels,
+  providerDraftForChoice,
   providerDraftForPreset,
 } from "./SetupWizard";
 import {
@@ -45,6 +46,13 @@ describe("first-run setup", () => {
     expect(providerDraftForPreset(draft, "anthropic").api_key).toBe("");
     expect(providerDraftForPreset(draft, "custom").api_key).toBe("");
     expect(providerDraftForPreset(draft, "ollama").api_key).toBe("");
+  });
+
+  it("keeps the typed key when selecting the active preset again", () => {
+    const draft = { name: "OpenAI", kind: "openai" as const, base_url: "https://api.openai.com/v1", api_key: "secret" };
+
+    expect(providerDraftForChoice("openrouter", "openrouter", draft)).toBeNull();
+    expect(draft.api_key).toBe("secret");
   });
 
   it("keeps the wizard open from Agents through Done until Finish", () => {

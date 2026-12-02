@@ -29,6 +29,14 @@ export function providerDraftForPreset(current: ProviderDraft, id: string): Prov
   };
 }
 
+export function providerDraftForChoice(
+  currentPreset: string,
+  id: string,
+  current: ProviderDraft,
+): ProviderDraft | null {
+  return id === currentPreset ? null : providerDraftForPreset(current, id);
+}
+
 const LAYOUT_KEYS: Record<"omher" | "codex" | "rail", Key> = {
   omher: "setup.layout.omher",
   codex: "setup.layout.codex",
@@ -158,12 +166,14 @@ export function SetupWizard() {
   };
 
   const choosePreset = (id: string) => {
+    const nextDraft = providerDraftForChoice(preset, id, draft);
+    if (!nextDraft) return;
     setPreset(id);
     setProviderId(null);
     setConnectedProvider(null);
     setProviderMessage("");
     setError("");
-    setDraft((current) => providerDraftForPreset(current, id));
+    setDraft(nextDraft);
   };
 
   const connect = async () => {
