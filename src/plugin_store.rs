@@ -9,7 +9,7 @@ use reqwest::{Client, Response, Url};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::{fs, io::AsyncWriteExt};
+use tokio::fs;
 use uuid::Uuid;
 
 use crate::{
@@ -139,8 +139,7 @@ async fn install_staged(
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).await?;
         }
-        let mut output = fs::File::create(path).await?;
-        output.write_all(&bytes).await?;
+        fs::write(path, &bytes).await?;
     }
 
     let manifest = plugin::read_manifest(staging).await?;
