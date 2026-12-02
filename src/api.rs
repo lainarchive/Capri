@@ -5750,7 +5750,7 @@ async fn run_route(
                 }
                 let error = failure.error.to_string();
                 notes.push(format!("{}: {error}", candidate.name));
-                if authentication_error(&failure.error) {
+                if authentication_error(&failure.error) && !failure.tools_ran {
                     let reason = format!("{} needs you to sign in again", candidate.name);
                     let mut stored = state.store.state.lock().await;
                     if let Some(current) = stored.threads.iter_mut().find(|current| current.id == thread.id)
@@ -5764,6 +5764,8 @@ async fn run_route(
                     return;
                 }
                 if failure.tools_ran {
+                    let pause_reason = authentication_error(&failure.error)
+                        .then(|| format!("{} needs you to sign in again", candidate.name));
                     let now = now_ms();
                     let usage = priced_usage(&state, &candidate, &entry.model, failure.usage.map(|usage| *usage),
                     ).await;
@@ -5794,6 +5796,14 @@ async fn run_route(
                     {
                         current.messages.push(assistant);
                         current.updated_at = now;
+                        if let Some(reason) = &pause_reason {
+                            if let Some(run) = current.run.as_mut() {
+                                run.status = "paused".into();
+                                run.reason = Some(reason.clone());
+                            }
+                        } else {
+                            current.run = None;
+                        }
                         if state.store.save(&stored).await.is_err() {
                             emit(
                                 &sender,
@@ -5802,7 +5812,11 @@ async fn run_route(
                             return;
                         }
                     }
-                    emit(&sender, json!({"type":"error","error":error}));
+                    if let Some(reason) = pause_reason {
+                        emit(&sender, json!({"type":"paused","reason":reason}));
+                    } else {
+                        emit(&sender, json!({"type":"error","error":error}));
+                    }
                     return;
                 }
                 if let Some(reset_at) = rate_limit_until(&failure.error, now_ms())
@@ -6381,7 +6395,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unauthorized_provider_pauses_the_thread_with_sign_in_reason() {
+    async fn unauthorized_after_a_tool_persists_partial_message_and_pauses_the_thread() {
         let directory = tempfile::tempdir().expect("data directory");
         let project = directory.path().join("project");
         tokio::fs::create_dir(&project).await.expect("project");
@@ -6394,13 +6408,27 @@ mod tests {
             post({
                 let auth_requests = Arc::clone(&auth_requests);
                 move || {
-                    auth_requests.fetch_add(1, Ordering::SeqCst);
-                    async {
-                        Response::builder()
-                            .status(StatusCode::UNAUTHORIZED)
-                            .header(header::CONTENT_TYPE, "application/json")
-                            .body(Body::from(r#"{"error":{"message":"expired token"}}"#))
-                            .expect("unauthorized response")
+                    let request = auth_requests.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if request == 0 {
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/event-stream")
+                                .body(Body::from(
+                                    r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-list","type":"function","function":{"name":"list_dir","arguments":"{\"path\":\".\"}"}}]}}]}
+
+data: [DONE]
+
+"#,
+                                ))
+                                .expect("tool response")
+                        } else {
+                            Response::builder()
+                                .status(StatusCode::UNAUTHORIZED)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .body(Body::from(r#"{"error":{"message":"expired token"}}"#))
+                                .expect("unauthorized response")
+                        }
                     }
                 }
             }),
@@ -6422,6 +6450,7 @@ mod tests {
             route.clone(),
         );
         thread.id = "auth-thread".into();
+        thread.autonomy = crate::store::Autonomy::High;
         thread.run = Some(crate::store::RunMark {
             started_at: now_ms(),
             status: "running".into(),
@@ -6484,8 +6513,12 @@ mod tests {
             event["type"] == "paused"
                 && event["reason"] == "Auth Provider needs you to sign in again"
         }));
-        assert_eq!(auth_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(auth_requests.load(Ordering::SeqCst), 2);
         let stored = store.state.lock().await;
+        let partial = stored.threads[0].messages.last().expect("partial assistant");
+        assert_eq!(partial.role, "assistant");
+        assert_eq!(partial.tools.len(), 1);
+        assert_eq!(partial.tools[0].name, "list_dir");
         let run = stored.threads[0].run.as_ref().expect("run mark");
         assert_eq!(run.status, "paused");
         assert_eq!(
