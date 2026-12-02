@@ -100,14 +100,19 @@ async fn capri_api(
     path: String,
     body: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
-    let method = match method.to_ascii_uppercase().as_str() {
-        "GET" => reqwest::Method::GET,
-        "POST" => reqwest::Method::POST,
-        "PATCH" => reqwest::Method::PATCH,
-        "DELETE" => reqwest::Method::DELETE,
-        _ => return Err("Capri API method must be GET, POST, PATCH, or DELETE.".into()),
-    };
+    let method = capri_api_method(&method)?;
     shell.capri_api.request(method, &path, body).await
+}
+
+fn capri_api_method(method: &str) -> Result<reqwest::Method, String> {
+    match method.to_ascii_uppercase().as_str() {
+        "GET" => Ok(reqwest::Method::GET),
+        "POST" => Ok(reqwest::Method::POST),
+        "PUT" => Ok(reqwest::Method::PUT),
+        "PATCH" => Ok(reqwest::Method::PATCH),
+        "DELETE" => Ok(reqwest::Method::DELETE),
+        _ => Err("Capri API method must be GET, POST, PUT, PATCH, or DELETE.".into()),
+    }
 }
 
 #[tauri::command]
@@ -1775,7 +1780,17 @@ pub(crate) fn quit_cleanup<R: tauri::Runtime>(handle: &AppHandle<R>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{allowed_external, past_home_in};
+    use super::{allowed_external, capri_api_method, past_home_in};
+
+    #[test]
+    fn capri_api_method_maps_put_and_the_other_supported_methods() {
+        assert_eq!(capri_api_method("GET"), Ok(reqwest::Method::GET));
+        assert_eq!(capri_api_method("POST"), Ok(reqwest::Method::POST));
+        assert_eq!(capri_api_method("PUT"), Ok(reqwest::Method::PUT));
+        assert_eq!(capri_api_method("PATCH"), Ok(reqwest::Method::PATCH));
+        assert_eq!(capri_api_method("DELETE"), Ok(reqwest::Method::DELETE));
+        assert!(capri_api_method("OPTIONS").is_err());
+    }
 
     #[test]
     fn a_session_account_whose_folder_is_gone_is_not_read_elsewhere() {
