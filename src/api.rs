@@ -499,6 +499,16 @@ async fn probe_local_provider(state: &AppState, id: &'static str) -> LocalProvid
         "lmstudio" => ("http://localhost:1234/v1/", "http://localhost:1234/v1/models", false),
         _ => ("http://localhost:8000/v1/", "http://localhost:8000/v1/models", false),
     };
+    probe_local_provider_at(state, id, base_url, endpoint, ollama).await
+}
+
+async fn probe_local_provider_at(
+    state: &AppState,
+    id: &'static str,
+    base_url: &'static str,
+    endpoint: &str,
+    ollama: bool,
+) -> LocalProviderStatus {
     let value = tokio::time::timeout(
         Duration::from_millis(1500),
         async {
@@ -8107,47 +8117,59 @@ data: [DONE]
     #[tokio::test]
     async fn local_provider_detection_reads_lmstudio_and_vllm_node_fakes() {
         use std::io::BufRead;
-        use std::net::TcpListener;
 
-        for port in [1234, 8000] {
-            if TcpListener::bind(("127.0.0.1", port)).is_err() {
-                eprintln!("skipping Node fake-server test: port {port} is already in use");
-                return;
-            }
-        }
-        let script = r#"const http=require('node:http');const port=Number(process.argv[1]);http.createServer((_,res)=>{res.setHeader('content-type','application/json');res.end(JSON.stringify({data:[{id:`fake-${port}`}]}))}).listen(port,()=>process.stdout.write('ready\n'))"#;
-        let mut servers = NodeFakeServers(Vec::new());
-        for port in [1234, 8000] {
-            let mut child = Command::new("node")
-                .arg("-e")
-                .arg(script)
-                .arg(port.to_string())
-                .stdout(Stdio::piped())
-                .spawn()
-                .expect("start Node fake server");
-            let stdout = child.stdout.take().expect("Node fake server stdout");
-            servers.0.push(child);
-            let readiness = tokio::task::spawn_blocking(move || {
-                let mut ready = String::new();
-                std::io::BufReader::new(stdout)
-                    .read_line(&mut ready)
-                    .map(|_| ready)
-            });
-            let ready = tokio::time::timeout(Duration::from_secs(5), readiness)
-                .await
-                .expect("Node fake server did not become ready")
-                .expect("Node fake server readiness task failed")
-                .expect("read Node fake server readiness");
-            assert_eq!(ready.trim_end(), "ready");
-        }
+        let script = r#"const http=require('node:http');const ports={};let ready=0;for(const id of ['lmstudio','vllm']){const server=http.createServer((_,res)=>{res.setHeader('content-type','application/json');res.end(JSON.stringify({data:[{id:`fake-${id}`}]}))});server.listen(0,'127.0.0.1',()=>{ports[id]=server.address().port;if(++ready===2)process.stdout.write(JSON.stringify(ports)+'\n')})}"#;
+        let mut child = Command::new("node")
+            .arg("-e")
+            .arg(script)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start Node fake servers");
+        let stdout = child.stdout.take().expect("Node fake-server stdout");
+        let _servers = NodeFakeServers(vec![child]);
+        let readiness = tokio::task::spawn_blocking(move || {
+            let mut ready = String::new();
+            std::io::BufReader::new(stdout)
+                .read_line(&mut ready)
+                .map(|_| ready)
+        });
+        let ready = tokio::time::timeout(Duration::from_secs(15), readiness)
+            .await
+            .expect("Node fake servers did not become ready")
+            .expect("Node fake-server readiness task failed")
+            .expect("read Node fake-server readiness");
+        let ports: Value = serde_json::from_str(&ready).expect("Node fake-server ports");
+        let lmstudio_endpoint = format!(
+            "http://127.0.0.1:{}/v1/models",
+            ports["lmstudio"].as_u64().expect("LM Studio port")
+        );
+        let vllm_endpoint = format!(
+            "http://127.0.0.1:{}/v1/models",
+            ports["vllm"].as_u64().expect("vLLM port")
+        );
         let directory = tempfile::tempdir().expect("data directory");
         let store = Store::open(directory.path()).await.expect("store");
-        let detected = local_providers(State(AppState::test(store))).await.0;
-        for (id, expected) in [("lmstudio", "fake-1234"), ("vllm", "fake-8000")] {
-            let provider = detected.iter().find(|provider| provider.id == id).expect("provider");
-            assert!(provider.running, "{id} was not detected");
-            assert_eq!(provider.models, vec![expected.to_owned()]);
-        }
+        let state = AppState::test(store);
+        let (lmstudio, vllm) = tokio::join!(
+            probe_local_provider_at(
+                &state,
+                "lmstudio",
+                "http://localhost:1234/v1/",
+                &lmstudio_endpoint,
+                false
+            ),
+            probe_local_provider_at(
+                &state,
+                "vllm",
+                "http://localhost:8000/v1/",
+                &vllm_endpoint,
+                false
+            )
+        );
+        assert!(lmstudio.running, "lmstudio was not detected");
+        assert_eq!(lmstudio.models, vec!["fake-lmstudio"]);
+        assert!(vllm.running, "vllm was not detected");
+        assert_eq!(vllm.models, vec!["fake-vllm"]);
     }
 
     #[tokio::test]
