@@ -95,22 +95,56 @@ fn validate_relative(path: &str) -> Result<()> {
     Ok(())
 }
 
-async fn project_path(project: &Path, path: &str) -> Result<PathBuf> {
+async fn repo_paths(project: &Path) -> Result<(PathBuf, PathBuf)> {
+    let project = fs::canonicalize(project).await?;
+    let root = text(
+        &checked(&project, &["rev-parse", "--show-toplevel"]).await?,
+    );
+    let root = fs::canonicalize(root).await?;
+    if !project.starts_with(&root) {
+        return Err(Error::Invalid("Project folder is outside its git repository.".into()));
+    }
+    Ok((root, project))
+}
+
+fn project_scope(root: &Path, project: &Path) -> Result<String> {
+    let relative = project
+        .strip_prefix(root)
+        .map_err(|_| Error::Invalid("Project folder is outside its git repository.".into()))?;
+    if relative.as_os_str().is_empty() {
+        Ok(".".into())
+    } else {
+        Ok(relative.to_string_lossy().replace('\\', "/"))
+    }
+}
+
+async fn project_path(project: &Path, path: &str) -> Result<(PathBuf, PathBuf)> {
     validate_relative(path)?;
-    let project = project.to_string_lossy();
-    let (root, target) = crate::api::canonical_project_path(&project, path).await?;
+    let (root, project) = repo_paths(project).await?;
+    let (_, target) = crate::api::canonical_project_path(&root.to_string_lossy(), path).await?;
+    if !target.starts_with(&root) || !target.starts_with(&project) {
+        return Err(Error::Invalid("Path must stay inside the project folder.".into()));
+    }
     if let Ok(parent) = fs::canonicalize(target.parent().unwrap_or(&root)).await
-        && !parent.starts_with(&root)
+        && (!parent.starts_with(&root) || !parent.starts_with(&project))
     {
         return Err(Error::Invalid("Path must stay inside the project folder.".into()));
     }
-    Ok(target)
+    Ok((root, target))
 }
 
-async fn status_entries(project: &Path) -> Result<(String, Vec<(String, String)>)> {
+async fn status_entries(root: &Path, scope: &str) -> Result<(String, Vec<(String, String)>)> {
     let output = checked(
-        project,
-        &["status", "--porcelain=v1", "-z", "--branch", "--untracked-files=all"],
+        root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--branch",
+            "--untracked-files=all",
+            "--",
+            scope,
+        ],
     )
     .await?;
     let raw = String::from_utf8_lossy(&output.stdout);
@@ -146,17 +180,19 @@ async fn status_entries(project: &Path) -> Result<(String, Vec<(String, String)>
 }
 
 pub async fn status(project: &Path) -> Result<Value> {
-    let (branch, entries) = status_entries(project).await?;
-    let output = checked(project, &["status", "--porcelain=v1", "-b"]).await?;
+    let (root, project) = repo_paths(project).await?;
+    let scope = project_scope(&root, &project)?;
+    let (branch, entries) = status_entries(&root, &scope).await?;
+    let output = checked(&root, &["status", "--porcelain=v1", "-b", "--", &scope]).await?;
     let header = text(&output);
     let ahead = ahead_count(&header);
-    let has_head = run(project, &["rev-parse", "--verify", "HEAD"]).await?.status.success();
+    let has_head = run(&root, &["rev-parse", "--verify", "HEAD"]).await?.status.success();
     let mut numstats = Vec::new();
     if has_head {
-        numstats.push(checked(project, &["diff", "--numstat", "HEAD"]).await?.stdout);
+        numstats.push(checked(&root, &["diff", "--numstat", "HEAD", "--", &scope]).await?.stdout);
     } else {
-        numstats.push(checked(project, &["diff", "--cached", "--numstat"]).await?.stdout);
-        numstats.push(checked(project, &["diff", "--numstat"]).await?.stdout);
+        numstats.push(checked(&root, &["diff", "--cached", "--numstat", "--", &scope]).await?.stdout);
+        numstats.push(checked(&root, &["diff", "--numstat", "--", &scope]).await?.stdout);
     }
     let mut counts = BTreeMap::<String, (u64, u64)>::new();
     for numstat in numstats {
@@ -174,7 +210,7 @@ pub async fn status(project: &Path) -> Result<Value> {
     let mut files = Vec::new();
     for (state, path) in entries {
         let (added, removed) = if state == "??" {
-            let file = project.join(&path);
+            let file = root.join(&path);
             let data = if fs::symlink_metadata(&file).await.is_ok_and(|meta| meta.file_type().is_symlink()) {
                 Vec::new()
             } else {
@@ -206,18 +242,24 @@ fn line_count(data: &[u8]) -> u64 {
 }
 
 pub async fn diff(project: &Path, path: Option<&str>) -> Result<String> {
+    let (root, project) = repo_paths(project).await?;
+    let scope = project_scope(&root, &project)?;
     if let Some(path) = path {
-        project_path(project, path).await?;
+        project_path(&project, path).await?;
     }
-    let output = match path {
-        Some(path) => checked(project, &["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--", path]).await?,
-        None => checked(project, &["diff", "--no-ext-diff", "--no-textconv", "HEAD"]).await?,
+    let path = path.unwrap_or(&scope);
+    let mut result = if run(&root, &["rev-parse", "--verify", "HEAD"]).await?.status.success() {
+        text(&checked(&root, &["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--", path]).await?)
+    } else {
+        let empty_tree = empty_tree(&root).await?;
+        let staged = text(&checked(&root, &["diff", "--cached", "--no-ext-diff", "--no-textconv", &empty_tree, "--", path]).await?);
+        let unstaged = text(&checked(&root, &["diff", "--no-ext-diff", "--no-textconv", "--", path]).await?);
+        [staged, unstaged].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n")
     };
-    let mut result = text(&output);
-    let (_, entries) = status_entries(project).await?;
-    for (_, file) in entries.into_iter().filter(|(state, file)| state == "??" && path.is_none_or(|path| path == file)) {
+    let (_, entries) = status_entries(&root, &scope).await?;
+    for (_, file) in entries.into_iter().filter(|(state, file)| state == "??" && path == file) {
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
-        let output = run(project, &["diff", "--no-index", "--no-ext-diff", "--no-textconv", "--", null, &file]).await?;
+        let output = run(&root, &["diff", "--no-index", "--no-ext-diff", "--no-textconv", "--", null, &file]).await?;
         if output.status.code().is_some_and(|code| code > 1) {
             return Err(Error::Upstream(String::from_utf8_lossy(&output.stderr).trim().into()));
         }
@@ -229,14 +271,14 @@ pub async fn diff(project: &Path, path: Option<&str>) -> Result<String> {
 }
 
 pub async fn revert(project: &Path, path: &str) -> Result<()> {
-    let target = project_path(project, path).await?;
-    let listing = run(project, &["ls-files", "--error-unmatch", "--", path]).await?;
+    let (root, target) = project_path(project, path).await?;
+    let listing = run(&root, &["ls-files", "--error-unmatch", "--", path]).await?;
     if listing.status.success() {
         let revision = format!("HEAD:{path}");
-        if run(project, &["cat-file", "-e", &revision]).await?.status.success() {
-            checked(project, &["restore", "--source=HEAD", "--staged", "--worktree", "--", path]).await?;
+        if run(&root, &["cat-file", "-e", &revision]).await?.status.success() {
+            checked(&root, &["restore", "--source=HEAD", "--staged", "--worktree", "--", path]).await?;
         } else {
-            checked(project, &["rm", "--cached", "--force", "--", path]).await?;
+            checked(&root, &["rm", "--cached", "--force", "--", path]).await?;
             if let Ok(metadata) = fs::symlink_metadata(&target).await {
                 if metadata.is_dir() {
                     fs::remove_dir_all(target).await?;
@@ -431,6 +473,25 @@ mod tests {
                 .expect("other file remains"),
             "changed ab\n"
         );
+    }
+
+    #[tokio::test]
+    async fn git_operations_use_repository_relative_paths_for_subfolder_projects() {
+        let repository = repo().await;
+        let project = repository.path().join("sub");
+        fs::create_dir_all(&project).await.expect("subfolder");
+        let file = project.join("x.txt");
+        fs::write(&file, "before\n").await.expect("initial file");
+        git(repository.path(), &["add", "sub/x.txt"]).await;
+        git(repository.path(), &["commit", "-qm", "add subfolder file"]).await;
+        fs::write(&file, "after\n").await.expect("edit file");
+
+        let listed = status(&project).await.expect("subfolder status");
+        assert!(listed["files"].as_array().expect("files").iter().any(|file| file["path"] == "sub/x.txt"));
+        assert!(diff(&project, Some("sub/x.txt")).await.expect("subfolder diff").contains("+after"));
+        revert(&project, "sub/x.txt").await.expect("subfolder revert");
+        assert_eq!(fs::read_to_string(file).await.expect("restored file"), "before\n");
+        assert!(revert(&project, "tracked.txt").await.is_err());
     }
 
     #[tokio::test]
