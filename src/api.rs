@@ -14,7 +14,7 @@ use axum::{
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::{get, patch, post, put},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -30,7 +30,8 @@ use crate::{
     provider::{self, ChatMessage, ProviderKind, ProviderView},
     store::{
         Agent, ChatMessage as StoredMessage, Effort, Image, McpServer, McpTransport, Mode,
-        DevinSettings, Provider, RouteEntry, Store, Thread, ToolRun, Usage, VoiceSettings, now_ms,
+        DevinSettings, Provider, RouteEntry, Store, TeamSettings, Thread, ToolRun, Usage,
+        VoiceSettings, now_ms,
     },
 };
 
@@ -45,6 +46,7 @@ type ClarificationMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sen
 pub struct AppState {
     pub(crate) store: Store,
     client: reqwest::Client,
+    team_client: reqwest::Client,
     running: Arc<Mutex<HashMap<String, CancellationToken>>>,
     pub(crate) approvals: ApprovalMap,
     pub(crate) session_auto_approve: Arc<tokio::sync::Mutex<HashSet<String>>>,
@@ -58,9 +60,15 @@ impl AppState {
             .read_timeout(Duration::from_secs(120))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
+        let team_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("capri-team")
+            .build()?;
         Ok(Self {
             store,
             client,
+            team_client,
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -89,6 +97,12 @@ impl AppState {
         Self {
             store,
             client: reqwest::Client::new(),
+            team_client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent("capri-team")
+                .build()
+                .expect("team test client"),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -149,6 +163,15 @@ pub(crate) fn router_with_state(state: AppState, allowed_hosts: Vec<String>) -> 
             "/api/settings/devin",
             get(get_devin_settings).put(update_devin_settings),
         )
+        .route(
+            "/api/team/settings",
+            get(get_team_settings).put(update_team_settings),
+        )
+        .route("/api/team/test", post(test_team_server))
+        .route("/api/team/threads", get(list_team_threads))
+        .route("/api/team/threads/{id}", get(get_team_thread))
+        .route("/api/team/threads/{id}/comments", post(post_team_comment))
+        .route("/api/threads/{id}/share", put(update_thread_sharing))
         .route(
             "/api/devin/messages",
             get(get_devin_messages).post(post_devin_message),
@@ -407,6 +430,342 @@ async fn update_devin_settings(
     stored.devin = Some(settings.clone());
     state.store.save(&stored).await?;
     Ok(Json(DevinSettingsView::from(&settings)))
+}
+
+#[derive(Serialize)]
+struct TeamSettingsView {
+    server_url: String,
+    display_name: String,
+    has_token: bool,
+}
+
+impl From<Option<&TeamSettings>> for TeamSettingsView {
+    fn from(settings: Option<&TeamSettings>) -> Self {
+        match settings {
+            Some(settings) => Self {
+                server_url: settings.server_url.clone(),
+                display_name: settings.display_name.clone(),
+                has_token: !settings.token.is_empty(),
+            },
+            None => Self {
+                server_url: String::new(),
+                display_name: String::new(),
+                has_token: false,
+            },
+        }
+    }
+}
+
+async fn get_team_settings(State(state): State<AppState>) -> Json<TeamSettingsView> {
+    let stored = state.store.state.lock().await;
+    Json(TeamSettingsView::from(stored.team.as_ref()))
+}
+
+#[derive(Deserialize)]
+struct UpdateTeamSettings {
+    server_url: String,
+    #[serde(default)]
+    token: String,
+    display_name: String,
+}
+
+async fn update_team_settings(
+    State(state): State<AppState>,
+    Json(input): Json<UpdateTeamSettings>,
+) -> std::result::Result<Json<TeamSettingsView>, ApiError> {
+    let server_url = validate_team_server_url(&input.server_url)?;
+    let display_name = input.display_name.trim().to_owned();
+    if display_name.is_empty() || display_name.chars().count() > 200 {
+        return Err(Error::Invalid("Display name must contain 1 to 200 characters.".into()).into());
+    }
+    let mut stored = state.store.state.lock().await;
+    let token = if input.token.is_empty() {
+        match stored.team.as_ref() {
+            Some(settings) => settings.token.clone(),
+            None => String::new(),
+        }
+    } else {
+        input.token
+    };
+    let settings = TeamSettings {
+        server_url,
+        token,
+        display_name,
+    };
+    stored.team = Some(settings.clone());
+    state.store.save(&stored).await?;
+    Ok(Json(TeamSettingsView::from(Some(&settings))))
+}
+
+fn validate_team_server_url(value: &str) -> Result<String> {
+    let parsed = url::Url::parse(value.trim())
+        .map_err(|_| Error::Invalid("Enter a valid team server URL.".into()))?;
+    let authority = parsed
+        .as_str()
+        .split_once("://")
+        .and_then(|(_, remainder)| remainder.split('/').next());
+    if parsed.host().is_none()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.username() != ""
+        || parsed.password().is_some()
+        || authority.is_some_and(|value| value.contains('@'))
+    {
+        return Err(Error::Invalid(
+            "Team server URLs cannot contain credentials, queries, or fragments.".into(),
+        ));
+    }
+    match (parsed.scheme(), parsed.host()) {
+        ("https", Some(_)) => {}
+        ("http", Some(url::Host::Ipv4(address)))
+            if address.is_loopback()
+                || (address.octets()[0] == 100 && (64..=127).contains(&address.octets()[1])) => {}
+        ("http", Some(url::Host::Ipv6(address))) if address.is_loopback() => {}
+        ("http", Some(url::Host::Domain(host)))
+            if host == "localhost" || host.ends_with(".localhost") => {}
+        _ => {
+            return Err(Error::Invalid(
+                "Team servers must use HTTPS, loopback HTTP, or Tailscale HTTP.".into(),
+            ));
+        }
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
+}
+
+async fn configured_team_settings(store: &Store) -> Result<TeamSettings> {
+    let settings = store
+        .state
+        .lock()
+        .await
+        .team
+        .clone()
+        .ok_or_else(|| Error::Invalid("Configure Team in Settings > Team.".into()))?;
+    if settings.token.is_empty() {
+        return Err(Error::Invalid(
+            "Add a team server token in Settings > Team.".into(),
+        ));
+    }
+    if settings.display_name.trim().is_empty() {
+        return Err(Error::Invalid(
+            "Add a display name in Settings > Team.".into(),
+        ));
+    }
+    Ok(TeamSettings {
+        server_url: validate_team_server_url(&settings.server_url)?,
+        ..settings
+    })
+}
+
+fn team_endpoint(settings: &TeamSettings, path: &str) -> Result<url::Url> {
+    let base = format!("{}/", settings.server_url.trim_end_matches('/'));
+    url::Url::parse(&base)
+        .and_then(|url| url.join(path))
+        .map_err(|_| Error::Invalid("Invalid team server URL.".into()))
+}
+
+async fn team_send(
+    state: &AppState,
+    settings: &TeamSettings,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<reqwest::Response> {
+    let mut request = state
+        .team_client
+        .request(method, team_endpoint(settings, path)?)
+        .bearer_auth(&settings.token);
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|_| Error::Upstream("Team server request failed.".into()))?;
+    match response.status() {
+        status if status.is_success() => Ok(response),
+        reqwest::StatusCode::NOT_FOUND => Err(Error::NotFound("Team thread not found.".into())),
+        reqwest::StatusCode::BAD_REQUEST => {
+            Err(Error::Invalid("Team server rejected the request.".into()))
+        }
+        reqwest::StatusCode::UNAUTHORIZED => Err(Error::Invalid(
+            "Team server rejected the configured token.".into(),
+        )),
+        status => Err(Error::Upstream(format!(
+            "Team server returned HTTP {status}."
+        ))),
+    }
+}
+
+async fn team_json(
+    state: &AppState,
+    settings: &TeamSettings,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value> {
+    team_send(state, settings, method, path, body)
+        .await?
+        .json()
+        .await
+        .map_err(|_| Error::Upstream("Team server returned invalid JSON.".into()))
+}
+
+async fn test_team_server(
+    State(state): State<AppState>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let settings = configured_team_settings(&state.store).await?;
+    team_json(&state, &settings, reqwest::Method::GET, "v1/threads", None).await?;
+    Ok(Json(json!({"ok":true})))
+}
+
+async fn list_team_threads(
+    State(state): State<AppState>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let settings = configured_team_settings(&state.store).await?;
+    Ok(Json(
+        team_json(&state, &settings, reqwest::Method::GET, "v1/threads", None).await?,
+    ))
+}
+
+async fn get_team_thread(
+    State(state): State<AppState>,
+    PathParam(id): PathParam<String>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    if !crate::team::valid_id(&id) {
+        return Err(Error::Invalid("Invalid team thread ID.".into()).into());
+    }
+    let settings = configured_team_settings(&state.store).await?;
+    Ok(Json(
+        team_json(
+            &state,
+            &settings,
+            reqwest::Method::GET,
+            &format!("v1/threads/{id}"),
+            None,
+        )
+        .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct TeamCommentInput {
+    content: String,
+}
+
+async fn post_team_comment(
+    State(state): State<AppState>,
+    PathParam(id): PathParam<String>,
+    Json(input): Json<TeamCommentInput>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    if !crate::team::valid_id(&id) {
+        return Err(Error::Invalid("Invalid team thread ID.".into()).into());
+    }
+    let settings = configured_team_settings(&state.store).await?;
+    Ok(Json(
+        team_json(
+            &state,
+            &settings,
+            reqwest::Method::POST,
+            &format!("v1/threads/{id}/comments"),
+            Some(json!({"author":settings.display_name,"content":input.content})),
+        )
+        .await?,
+    ))
+}
+
+async fn update_thread_sharing(
+    State(state): State<AppState>,
+    PathParam(id): PathParam<String>,
+    Json(input): Json<ShareThreadInput>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    if !crate::team::valid_id(&id) {
+        return Err(Error::Invalid("Invalid thread ID.".into()).into());
+    }
+    let settings = configured_team_settings(&state.store).await?;
+    let thread = {
+        let mut stored = state.store.state.lock().await;
+        let thread = stored
+            .threads
+            .iter_mut()
+            .find(|thread| thread.id == id)
+            .ok_or_else(|| Error::NotFound("Thread not found.".into()))?;
+        thread.shared = input.shared;
+        let thread = thread.clone();
+        state.store.save(&stored).await?;
+        thread
+    };
+    if input.shared {
+        push_team_thread(&state, &settings, &thread).await?;
+    } else {
+        team_send(
+            &state,
+            &settings,
+            reqwest::Method::DELETE,
+            &format!("v1/threads/{id}"),
+            None,
+        )
+        .await?;
+    }
+    Ok(Json(json!({"shared":input.shared})))
+}
+
+#[derive(Deserialize)]
+struct ShareThreadInput {
+    shared: bool,
+}
+
+fn team_thread_payload(thread: &Thread, settings: &TeamSettings) -> Value {
+    let messages = thread
+        .messages
+        .iter()
+        .filter(|message| {
+            (message.role == "user" || message.role == "assistant")
+                && !message.content.trim().is_empty()
+        })
+        .map(|message| {
+            let author = if message.role == "user" {
+                settings.display_name.clone()
+            } else {
+                let model = message
+                    .model
+                    .as_deref()
+                    .filter(|model| !model.is_empty())
+                    .or_else(|| thread.route.first().map(|route| route.model.as_str()));
+                match model {
+                    Some(model) => model.to_owned(),
+                    None => "Assistant".into(),
+                }
+            };
+            json!({
+                "id":message.id,
+                "role":message.role,
+                "author":author,
+                "content":message.content,
+                "created_at":message.created_at
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "title":thread.title,
+        "owner":settings.display_name,
+        "messages":messages
+    })
+}
+
+async fn push_team_thread(
+    state: &AppState,
+    settings: &TeamSettings,
+    thread: &Thread,
+) -> Result<()> {
+    team_json(
+        state,
+        settings,
+        reqwest::Method::PUT,
+        &format!("v1/threads/{}", thread.id),
+        Some(team_thread_payload(thread, settings)),
+    )
+    .await?;
+    Ok(())
 }
 
 async fn configured_devin_settings(store: &Store) -> Result<DevinSettings> {
@@ -3549,12 +3908,31 @@ async fn save_done_message(
     };
     current.messages.push(assistant.clone());
     current.updated_at = assistant.created_at;
+    let shared_thread = if current.shared {
+        Some(current.clone())
+    } else {
+        None
+    };
     if state.store.save(&stored).await.is_err() {
         emit(
             sender,
             json!({ "type": "error", "error": "Could not save the assistant response." }),
         );
         return false;
+    }
+    drop(stored);
+    if let Some(thread) = shared_thread {
+        let task_state = state.clone();
+        tokio::spawn(async move {
+            let result = async {
+                let settings = configured_team_settings(&task_state.store).await?;
+                push_team_thread(&task_state, &settings, &thread).await
+            }
+            .await;
+            if let Err(error) = result {
+                eprintln!("Team thread push failed for {}: {error}", thread.id);
+            }
+        });
     }
     let usage = assistant.usage;
     emit(
@@ -4101,6 +4479,7 @@ mod tests {
         let state = AppState {
             store: store.clone(),
             client: reqwest::Client::new(),
+            team_client: reqwest::Client::new(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -4355,6 +4734,7 @@ mod tests {
             .with_state(AppState {
                 store: store.clone(),
                 client: reqwest::Client::new(),
+                team_client: reqwest::Client::new(),
                 running,
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -4459,6 +4839,7 @@ mod tests {
             .with_state(AppState {
                 store: store.clone(),
                 client: reqwest::Client::new(),
+                team_client: reqwest::Client::new(),
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -4621,6 +5002,7 @@ mod tests {
             AppState {
                 store: store.clone(),
                 client: reqwest::Client::new(),
+                team_client: reqwest::Client::new(),
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -4752,6 +5134,7 @@ data: [DONE]
             AppState {
                 store: store.clone(),
                 client: reqwest::Client::new(),
+                team_client: reqwest::Client::new(),
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::clone(&approvals),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -4893,6 +5276,7 @@ data: [DONE]
             AppState {
                 store: store.clone(),
                 client: reqwest::Client::new(),
+                team_client: reqwest::Client::new(),
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -5125,6 +5509,126 @@ data: [DONE]
             kind: None,
             created_at: now_ms(),
         }
+    }
+
+    #[test]
+    fn team_urls_allow_https_loopback_and_tailscale_only() {
+        assert!(validate_team_server_url("https://team.example/path").is_ok());
+        assert!(validate_team_server_url("http://127.0.0.1:8790").is_ok());
+        assert!(validate_team_server_url("http://[::1]:8790").is_ok());
+        assert!(validate_team_server_url("http://100.64.0.1:8790").is_ok());
+        assert!(validate_team_server_url("http://192.168.1.10:8790").is_err());
+        assert!(validate_team_server_url("https://user:pass@team.example").is_err());
+    }
+
+    #[tokio::test]
+    async fn team_settings_never_return_the_token_and_empty_updates_preserve_it() {
+        let directory = tempfile::tempdir().expect("team settings data");
+        let store = Store::open(directory.path()).await.expect("store");
+        let app = router(store, Vec::new()).expect("router");
+        let saved = api_request(
+            app.clone(),
+            "PUT",
+            "/api/team/settings",
+            Some(json!({
+                "server_url":"https://team.example",
+                "token":"team-secret-token",
+                "display_name":"Jaden"
+            })),
+        )
+        .await;
+        let saved: Value =
+            serde_json::from_str(&response_text(saved).await).expect("saved settings");
+        assert_eq!(saved["has_token"], true);
+        assert!(saved.get("token").is_none());
+
+        let updated = api_request(
+            app.clone(),
+            "PUT",
+            "/api/team/settings",
+            Some(json!({
+                "server_url":"https://team.example",
+                "token":"",
+                "display_name":"Jaden K."
+            })),
+        )
+        .await;
+        assert_eq!(updated.status(), StatusCode::OK);
+        let settings = api_request(app, "GET", "/api/team/settings", None).await;
+        let settings: Value =
+            serde_json::from_str(&response_text(settings).await).expect("settings");
+        assert_eq!(settings["display_name"], "Jaden K.");
+        assert_eq!(settings["has_token"], true);
+        assert!(settings.get("token").is_none());
+    }
+
+    #[test]
+    fn team_transcript_payload_excludes_private_message_fields_and_paths() {
+        let mut thread = Thread::new(
+            "Review".into(),
+            Some("/private/project".into()),
+            vec![RouteEntry {
+                provider_id: "private-provider".into(),
+                model: "model-name".into(),
+            }],
+        );
+        thread.messages.push(StoredMessage {
+            id: "assistant-1".into(),
+            role: "assistant".into(),
+            content: "Answer".into(),
+            provider_id: Some("private-provider-id".into()),
+            provider_name: Some("private provider".into()),
+            model: Some("model-name".into()),
+            duration_ms: Some(10),
+            notes: vec!["private note".into()],
+            tools: vec![crate::store::ToolRun {
+                id: "tool".into(),
+                name: "read_file".into(),
+                args: json!({"path":"/private/project/file"}),
+                ok: true,
+                output: "private output".into(),
+            }],
+            usage: Some(crate::store::Usage {
+                input: 1,
+                output: 2,
+                ..Default::default()
+            }),
+            attachments: vec!["/private/attachment".into()],
+            images: vec![Image {
+                media_type: "image/png".into(),
+                data: "private image data".into(),
+            }],
+            changes: vec![crate::store::FileChange {
+                path: "/private/project/file".into(),
+                before: None,
+                after: "private diff".into(),
+            }],
+            kind: None,
+            created_at: 10,
+        });
+        let settings = TeamSettings {
+            server_url: "https://team.example".into(),
+            token: "private-token".into(),
+            display_name: "Jaden".into(),
+        };
+        let payload = team_thread_payload(&thread, &settings);
+        let message = payload["messages"][0].as_object().expect("message payload");
+        let mut keys = message.keys().map(String::as_str).collect::<Vec<_>>();
+        keys.sort_unstable();
+        assert_eq!(keys, ["author", "content", "created_at", "id", "role"]);
+        let serialized = payload.to_string();
+        for private in [
+            "/private/project",
+            "private-provider-id",
+            "private note",
+            "private output",
+            "private image data",
+            "private diff",
+            "private-token",
+        ] {
+            assert!(!serialized.contains(private));
+        }
+        assert_eq!(payload["messages"][0]["author"], "model-name");
     }
 
     async fn api_request(app: Router, method: &str, uri: &str, body: Option<Value>) -> Response {
@@ -5571,6 +6075,7 @@ data: [DONE]
         let state = AppState {
             store,
             client: reqwest::Client::new(),
+            team_client: reqwest::Client::new(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -5651,6 +6156,7 @@ data: [DONE]
         let state = AppState {
             store: store.clone(),
             client: reqwest::Client::new(),
+            team_client: reqwest::Client::new(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -5874,6 +6380,7 @@ data: [DONE]
         let state = AppState {
             store: store.clone(),
             client: reqwest::Client::new(),
+            team_client: reqwest::Client::new(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -6036,6 +6543,7 @@ data: [DONE]
         let state = AppState {
             store: store.clone(),
             client: reqwest::Client::new(),
+            team_client: reqwest::Client::new(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -6184,6 +6692,7 @@ data: [DONE]
         let state = AppState {
             store: store.clone(),
             client: reqwest::Client::new(),
+            team_client: reqwest::Client::new(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -6363,6 +6872,7 @@ data: [DONE]
         let state = AppState {
             store: store.clone(),
             client: reqwest::Client::new(),
+            team_client: reqwest::Client::new(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -6430,6 +6940,7 @@ data: [DONE]
         let state = AppState {
             store: store.clone(),
             client: reqwest::Client::new(),
+            team_client: reqwest::Client::new(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),

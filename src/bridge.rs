@@ -565,6 +565,7 @@ async fn prepare_compare(
         rows.push(json!({
             "thread":thread.id,"title":thread.title,"cwd":thread.project_dir.as_deref().unwrap_or(""),
             "started_at":thread.created_at as f64 / 1000.0,"running":false,"needs":false,"auto_approve":false,
+            "shared":false,
             "message_count":0,"preview":"","last":thread.updated_at as f64 / 1000.0,
             "provider":route.provider_id,"model":route.model,"compare_group":group,"worktree":thread.worktree
         }));
@@ -1789,6 +1790,7 @@ async fn thread_list(
                 "running":active.contains(&thread.id),
                 "needs":false,
                 "auto_approve":thread.auto_approve,
+                "shared":thread.shared,
                 "worktree":thread.worktree,
                 "compare_group":thread.compare_group,
                 "provider":route.map(|route| route.provider_id.clone()).unwrap_or_default(),
@@ -1885,6 +1887,7 @@ async fn thread_create(state: &AppState, request: &Value) -> Result<Value, Bridg
         "running":false,
         "needs":false,
         "auto_approve":thread.auto_approve,
+        "shared":thread.shared,
         "worktree":thread.worktree,
         "message_count":0,
         "preview":"",
@@ -1975,6 +1978,7 @@ async fn thread_open(
             crate::store::Mode::Creator => "creator"
         },
         "auto_approve":thread.auto_approve,
+        "shared":thread.shared,
         "todos":thread.todos.iter().map(|todo| json!({
             "text":todo.text,
             "status":match todo.status {
@@ -2590,6 +2594,7 @@ async fn chat_open(state: &AppState, request: &Value) -> Result<Value, (&'static
         "session_id":session,"messages":[],"running":false,
         "model":model,"provider":provider,"reasoning":"","reasoning_wire":"",
         "auto_approve":thread.auto_approve,
+        "shared":thread.shared,
         "worktree":thread.worktree,
         "compare_group":thread.compare_group,
         "mode":match thread.mode { Mode::Build => "build", Mode::Plan => "plan", Mode::Creator => "creator" },
