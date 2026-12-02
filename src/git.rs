@@ -133,7 +133,10 @@ async fn project_path(project: &Path, path: &str) -> Result<(PathBuf, PathBuf)> 
     Ok((root, target))
 }
 
-async fn status_entries(root: &Path, scope: &str) -> Result<(String, Vec<(String, String)>)> {
+async fn status_entries(
+    root: &Path,
+    scope: &str,
+) -> Result<(String, Vec<(String, String, Option<String>)>)> {
     let output = checked(
         root,
         &[
@@ -169,12 +172,14 @@ async fn status_entries(root: &Path, scope: &str) -> Result<(String, Vec<(String
         }
         let state = entry[..2].to_owned();
         let path = entry[3..].to_owned();
-        entries.push((state, path));
-        if entry.as_bytes().first().is_some_and(|state| matches!(*state, b'R' | b'C'))
+        let original = if entry.as_bytes().first().is_some_and(|state| matches!(*state, b'R' | b'C'))
             || entry.as_bytes().get(1).is_some_and(|state| matches!(*state, b'R' | b'C'))
         {
-            parts.next();
-        }
+            parts.next().map(str::to_owned)
+        } else {
+            None
+        };
+        entries.push((state, path, original));
     }
     Ok((branch, entries))
 }
@@ -208,7 +213,7 @@ pub async fn status(project: &Path) -> Result<Value> {
         }
     }
     let mut files = Vec::new();
-    for (state, path) in entries {
+    for (state, path, _) in entries {
         let (added, removed) = if state == "??" {
             let file = root.join(&path);
             let data = if fs::symlink_metadata(&file).await.is_ok_and(|meta| meta.file_type().is_symlink()) {
@@ -257,7 +262,7 @@ pub async fn diff(project: &Path, path: Option<&str>) -> Result<String> {
         [staged, unstaged].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n")
     };
     let (_, entries) = status_entries(&root, &scope).await?;
-    for (_, file) in entries.into_iter().filter(|(state, file)| state == "??" && path == file) {
+    for (_, file, _) in entries.into_iter().filter(|(state, file, _)| state == "??" && path == file.as_str()) {
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
         let output = run(&root, &["diff", "--no-index", "--no-ext-diff", "--no-textconv", "--", null, &file]).await?;
         if output.status.code().is_some_and(|code| code > 1) {
@@ -272,28 +277,30 @@ pub async fn diff(project: &Path, path: Option<&str>) -> Result<String> {
 
 pub async fn revert(project: &Path, path: &str) -> Result<()> {
     let (root, target) = project_path(project, path).await?;
-    let listing = run(&root, &["ls-files", "--error-unmatch", "--", path]).await?;
-    if listing.status.success() {
-        let revision = format!("HEAD:{path}");
+    let (root, project) = repo_paths(project).await?;
+    let scope = project_scope(&root, &project)?;
+    let (_, entries) = status_entries(&root, &scope).await?;
+    if let Some(original) = entries.iter().find_map(|(state, file, original)| {
+        (file == path && state.contains('R')).then_some(original.as_deref()).flatten()
+    }) {
+        let revision = format!("HEAD:{original}");
         if run(&root, &["cat-file", "-e", &revision]).await?.status.success() {
-            checked(&root, &["restore", "--source=HEAD", "--staged", "--worktree", "--", path]).await?;
-        } else {
-            checked(&root, &["rm", "--cached", "--force", "--", path]).await?;
-            if let Ok(metadata) = fs::symlink_metadata(&target).await {
-                if metadata.is_dir() {
-                    fs::remove_dir_all(target).await?;
-                } else {
-                    fs::remove_file(target).await?;
-                }
-            }
+            checked(&root, &["restore", "--source=HEAD", "--staged", "--worktree", "--", original]).await?;
         }
-    } else {
-        if let Ok(metadata) = fs::symlink_metadata(&target).await {
-            if metadata.is_dir() {
-                fs::remove_dir_all(target).await?;
-            } else {
-                fs::remove_file(target).await?;
-            }
+    }
+    let revision = format!("HEAD:{path}");
+    if run(&root, &["cat-file", "-e", &revision]).await?.status.success() {
+        checked(&root, &["restore", "--source=HEAD", "--staged", "--worktree", "--", path]).await?;
+        return Ok(());
+    }
+    if run(&root, &["ls-files", "--error-unmatch", "--", path]).await?.status.success() {
+        checked(&root, &["rm", "--cached", "--force", "--", path]).await?;
+    }
+    if let Ok(metadata) = fs::symlink_metadata(&target).await {
+        if metadata.is_dir() {
+            fs::remove_dir_all(target).await?;
+        } else {
+            fs::remove_file(target).await?;
         }
     }
     Ok(())
@@ -547,6 +554,37 @@ mod tests {
 
         revert(repository.path(), "staged-new.txt").await.expect("revert staged addition");
         assert!(!path.exists());
+        assert_eq!(git(repository.path(), &["status", "--porcelain"]).await, "");
+    }
+
+    #[tokio::test]
+    async fn revert_restores_a_staged_deletion_from_head() {
+        let repository = repo().await;
+        git(repository.path(), &["rm", "tracked.txt"]).await;
+
+        revert(repository.path(), "tracked.txt").await.expect("restore staged deletion");
+        assert_eq!(
+            fs::read_to_string(repository.path().join("tracked.txt"))
+                .await
+                .expect("restored file"),
+            "before\n"
+        );
+        assert_eq!(git(repository.path(), &["status", "--porcelain"]).await, "");
+    }
+
+    #[tokio::test]
+    async fn revert_restores_the_source_of_a_staged_rename() {
+        let repository = repo().await;
+        git(repository.path(), &["mv", "tracked.txt", "renamed.txt"]).await;
+
+        revert(repository.path(), "renamed.txt").await.expect("revert staged rename");
+        assert_eq!(
+            fs::read_to_string(repository.path().join("tracked.txt"))
+                .await
+                .expect("restored original"),
+            "before\n"
+        );
+        assert!(!repository.path().join("renamed.txt").exists());
         assert_eq!(git(repository.path(), &["status", "--porcelain"]).await, "");
     }
 
