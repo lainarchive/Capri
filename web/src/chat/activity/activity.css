@@ -232,6 +232,19 @@
   color: var(--danger);
   background: color-mix(in srgb, var(--danger) 13%, transparent);
 }
+.act-preview-chip {
+  flex: none;
+  align-self: center;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--body);
+  background: var(--glass);
+  font: inherit;
+  font-size: 10px;
+  line-height: 16px;
+  cursor: pointer;
+}
 .act-err-chip + .s {
   margin-left: 0;
   padding-left: 6px;

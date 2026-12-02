@@ -104,6 +104,14 @@ async fn capri_api(
     shell.capri_api.request(method, &path, body).await
 }
 
+#[tauri::command]
+async fn capri_api_raw(
+    shell: State<'_, Shell>,
+    path: String,
+) -> Result<(String, Option<String>, Vec<u8>), String> {
+    shell.capri_api.request_bytes(&path).await
+}
+
 fn capri_api_method(method: &str) -> Result<reqwest::Method, String> {
     match method.to_ascii_uppercase().as_str() {
         "GET" => Ok(reqwest::Method::GET),
@@ -458,6 +466,7 @@ async fn shell_start(
     panel: Option<String>,
     resume: Option<bool>,
     integrate: Option<bool>,
+    port: Option<u16>,
     cols: u16,
     rows: u16,
     on_data: Channel<InvokeResponseBody>,
@@ -479,7 +488,7 @@ async fn shell_start(
             }),
             _ => None,
         };
-        let started = sessions.start_shell_resumable(
+        let started = sessions.start_shell_resumable_with_port(
             cwd.as_deref(),
             shell_id.as_deref(),
             link.as_deref(),
@@ -488,6 +497,7 @@ async fn shell_start(
             &home,
             cols,
             rows,
+            port,
             move |ev| match ev {
                 Output::Data(b) => {
                     let _ = on_data.send(InvokeResponseBody::Raw(b));
@@ -1565,6 +1575,7 @@ pub fn run() {
             phone::phone_access_status,
             phone::phone_access_set,
             capri_api,
+            capri_api_raw,
             capri_bridge_endpoint,
             account_env,
             account_clis,

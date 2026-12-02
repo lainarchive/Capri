@@ -62,6 +62,41 @@ impl Api {
         }
     }
 
+    pub(crate) async fn request_bytes(&self, path: &str) -> Result<(String, Option<String>, Vec<u8>), String> {
+        if !api_path_allowed(path) {
+            return Err("Capri API paths must start with /api/.".into());
+        }
+        let response = self
+            .client
+            .get(format!("{}{path}", self.base))
+            .header(reqwest::header::COOKIE, &self.cookie)
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(format!("Capri API returned {status}: {body}"));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        let etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| error.to_string())?
+            .to_vec();
+        Ok((content_type, etag, bytes))
+    }
+
     pub(crate) async fn has_endpoint_provider(&self) -> bool {
         self.request(reqwest::Method::GET, "/api/providers", None)
             .await
@@ -94,13 +129,18 @@ pub(crate) fn api_path_allowed(path: &str) -> bool {
 }
 
 fn allowed_query(route: &str, query: &str) -> bool {
-    if route != "/api/devin/messages" {
-        return false;
+    if route.starts_with("/api/threads/") && route.ends_with("/raw") {
+        return query.starts_with("path=") && !query.contains('&');
     }
-    let Some(cursor) = query.strip_prefix("after=") else {
+    let value = match route {
+        "/api/devin/messages" => query.strip_prefix("after="),
+        "/api/projects/scripts" => query.strip_prefix("project="),
+        _ => None,
+    };
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
         return false;
     };
-    let bytes = cursor.as_bytes();
+    let bytes = value.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
         let byte = bytes[index];
@@ -806,9 +846,18 @@ mod tests {
         assert!(super::api_path_allowed("/api/providers"));
         assert!(super::api_path_allowed("/api/devin/messages?after=cursor-1"));
         assert!(super::api_path_allowed("/api/devin/messages?after=cursor%3D1"));
+        assert!(super::api_path_allowed(
+            "/api/projects/scripts?project=%2Fhome%2Fuser%2Fproject"
+        ));
         assert!(!super::api_path_allowed("/api/devin/messages?after=one&after=two"));
         assert!(!super::api_path_allowed("/api/providers?after=cursor"));
         assert!(!super::api_path_allowed("/api/devin/messages?after=%xx"));
+        assert!(!super::api_path_allowed(
+            "/api/projects/scripts?project=%xx"
+        ));
+        assert!(!super::api_path_allowed(
+            "/api/projects/scripts?project=%2Fhome%2Fuser%2Fproject&extra=1"
+        ));
     }
 
     #[tokio::test]

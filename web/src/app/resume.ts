@@ -12,7 +12,7 @@ import { fgHasId, isFgCli, isUuid, type FgCli } from "../sessions/fgResume";
 export const RESUME_KEY = "omher.resume";
 export const RESUME_VERSION = 1;
 
-const PANEL_TABS: readonly PanelTabId[] = ["details", "terminal", "schedule", "worktrees", "diff", "runs", "needs"];
+const PANEL_TABS: readonly PanelTabId[] = ["details", "terminal", "schedule", "worktrees", "diff", "preview", "runs", "needs"];
 /** Every session is kept, however many there are: a row left out of the snapshot would lose its history and
  *  files at the next boot. Only the newest this many keep their chat's last messages, which is what takes room. */
 const MAX_CHATS = 20;

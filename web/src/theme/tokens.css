@@ -39,6 +39,18 @@
   --side: #121014;
   --raise: #1b181e;
   --raise2: #232026;
+  --glass: var(--raise);
+  --glass-backdrop-filter: none;
+  --window-glass: var(--raise);
+  --window-glass-backdrop-filter: none;
+  --details-glass: var(--raise);
+  --details-glass-backdrop-filter: none;
+  --composer-glass: var(--raise);
+  --composer-glass-backdrop-filter: none;
+  --setup-glass: color-mix(in srgb, var(--side) 62%, transparent);
+  --setup-glass-backdrop-filter: blur(28px) saturate(160%);
+  --glass-top-highlight: transparent;
+  --glass-edge-gradient: none;
   --line: #29252c;
   --line-soft: #1c1a1f;
   --line-strong: #3d3640;
@@ -244,11 +256,15 @@
 
 [data-palette="tahoe"] {
   --font: "Inter", -apple-system, system-ui, sans-serif;
+  --glass: color-mix(in srgb, var(--raise) 88%, transparent);
   --a1: #64d2ff;
   --a2: #3a8dff;
   --a3: #8e7dff;
   --link: #8cc8ff;
   --bub-me: rgba(100, 170, 255, 0.16);
+  --glass-backdrop-filter: blur(18px);
+  --glass-top-highlight: rgba(255, 255, 255, 0.1);
+  --glass-edge-gradient: linear-gradient(135deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.035) 55%, rgba(255, 255, 255, 0.09));
 }
 
 [data-theme="dark"][data-palette="tahoe"] {
@@ -270,6 +286,12 @@
   --fl-sh: rgba(0, 0, 0, 0.45);
   --fl-spec: rgba(255, 255, 255, 0.1);
   --win-under: rgba(12, 14, 22, 0.5);
+  --window-glass: var(--win-under);
+  --window-glass-backdrop-filter: blur(30px) saturate(160%);
+  --details-glass: rgba(22, 24, 34, 0.3);
+  --details-glass-backdrop-filter: blur(40px) saturate(180%);
+  --composer-glass: rgba(40, 44, 58, 0.45);
+  --composer-glass-backdrop-filter: blur(30px) saturate(170%);
 }
 
 [data-theme="light"][data-palette="tahoe"] {
@@ -279,6 +301,73 @@
   --a3: #5e5ce6;
   --link: #0a6cff;
   --bub-me: rgba(10, 132, 255, 0.13);
+  --glass-top-highlight: rgba(255, 255, 255, 0.55);
+  --glass-edge-gradient: linear-gradient(135deg, rgba(255, 255, 255, 0.72), rgba(0, 0, 0, 0.035) 55%, rgba(0, 0, 0, 0.08));
+}
+
+html[data-palette="tahoe"] :is(.ui-btn, .ui-ib, .ui-pill, .st-btn, .codex-chip, .act-preview-chip, .act-err-chip, .agent-chip, .iv-chip, .nb-chip, .model-pill, .cmp-mode button, .composer, .preview-bar, .diff-comment-bar, .setup-card, .thread-scripts-popover, .ui-pop, .palette-dialog) {
+  position: relative;
+}
+
+html[data-palette="tahoe"] :is(.ui-btn, .ui-ib, .ui-pill, .st-btn, .codex-chip, .act-preview-chip, .act-err-chip, .agent-chip, .iv-chip, .nb-chip, .model-pill, .cmp-mode button, .composer, .preview-bar, .diff-comment-bar, .setup-card, .thread-scripts-popover, .ui-pop, .palette-dialog)::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 1px 0 var(--glass-top-highlight);
+  pointer-events: none;
+}
+
+html[data-palette="tahoe"] :is(.ui-btn, .ui-ib, .ui-pill, .st-btn, .codex-chip, .act-preview-chip, .act-err-chip, .agent-chip, .iv-chip, .nb-chip, .model-pill, .cmp-mode button, .composer, .preview-bar, .diff-comment-bar, .setup-card, .thread-scripts-popover, .ui-pop, .palette-dialog)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: var(--glass-edge-gradient);
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+}
+
+:root[data-reduce-transparency="true"] {
+  --glass: var(--raise);
+  --glass-backdrop-filter: none;
+  --window-glass: var(--raise);
+  --window-glass-backdrop-filter: none;
+  --details-glass: var(--raise);
+  --details-glass-backdrop-filter: none;
+  --composer-glass: var(--raise);
+  --composer-glass-backdrop-filter: none;
+  --setup-glass: var(--raise);
+  --setup-glass-backdrop-filter: none;
+  --glass-top-highlight: transparent;
+  --glass-edge-gradient: none;
+  --win-under: var(--raise);
+  --cmp-spec: transparent;
+  --fl-spec: transparent;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root:not([data-reduce-transparency="false"]) {
+    --glass: var(--raise);
+    --glass-backdrop-filter: none;
+    --window-glass: var(--raise);
+    --window-glass-backdrop-filter: none;
+    --details-glass: var(--raise);
+    --details-glass-backdrop-filter: none;
+    --composer-glass: var(--raise);
+    --composer-glass-backdrop-filter: none;
+    --setup-glass: var(--raise);
+    --setup-glass-backdrop-filter: none;
+    --glass-top-highlight: transparent;
+    --glass-edge-gradient: none;
+    --win-under: var(--raise);
+    --cmp-spec: transparent;
+    --fl-spec: transparent;
+  }
 }
 
 [data-theme="light"][data-palette="graphite"] {

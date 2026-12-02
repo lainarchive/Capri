@@ -14,7 +14,7 @@ describe("look attributes", () => {
     const root = { dataset: {} as DOMStringMap };
     vi.stubGlobal("document", { documentElement: root });
 
-    useLookAttributes({ palette: "tahoe", bubbles: "soft", text: "small", layout: "codex", missionControl: true, reviewMode: true, commandPalette: true, background: "default" });
+    useLookAttributes({ palette: "tahoe", bubbles: "soft", text: "small", layout: "codex", missionControl: true, reviewMode: true, commandPalette: true, background: "default", reduceTransparency: null });
 
     expect(root.dataset.layout).toBe("codex");
   });

@@ -17,6 +17,7 @@ export interface ThreadRow {
   needs: boolean;
   auto_approve?: boolean;
   shared?: boolean;
+  port?: number | null;
   provider?: string;
   model?: string;
   message_count: number;

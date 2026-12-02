@@ -1,10 +1,14 @@
 import { useEffect, useState } from "react";
+import { capriApi } from "../lib/capriApi";
 import { useStore } from "../state/store";
 import { GitWorkspace } from "../elsewhere/PanelTabs";
 import { t } from "../i18n";
-import type { GitStatus } from "../threads/types";
+import type { GitStatus, ThreadRow } from "../threads/types";
 import type { DiffFile } from "../lib/protocol";
 import { DiffView } from "../chat/activity/Work";
+import { DiffCommentBar } from "./DiffCommentBar";
+import { savePreviewUrl } from "./preview";
+import { runTerminalCommand } from "../terminal/state";
 
 export function parseReviewDiff(path: string, patch: string, status = " M", added = 0, removed = 0): DiffFile {
   const lines = patch.split(/\r?\n/).filter((line) =>
@@ -24,9 +28,15 @@ export async function loadThreadReview(
   return { status: git, path: file?.path ?? null, diff: file ? parseReviewDiff(file.path, (await diff(file.path)).diff, file.status, file.added, file.removed) : null };
 }
 
+export function scriptsProjectPath(threadRow?: Pick<ThreadRow, "cwd" | "worktree">): string | undefined {
+  return threadRow?.worktree?.repo ?? threadRow?.cwd;
+}
+
 export function ThreadReview({ bot, thread }: { bot: string; thread: string }) {
   const s = useStore();
   const chat = s.chats[`fold:${bot}:${thread}`];
+  const threadRow = (s.threads[bot] ?? []).find((row) => row.thread === thread);
+  const scriptsProject = scriptsProjectPath(threadRow);
   const [status, setStatus] = useState<GitStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
@@ -34,6 +44,8 @@ export function ThreadReview({ bot, thread }: { bot: string; thread: string }) {
   const [compareUrl, setCompareUrl] = useState<string | null>(null);
   const signature = chat?.turn?.steps.flatMap((step) => step.diff?.map((file) => file.path) ?? []).join("|") ?? "";
   const fallback = chat?.lastTurn?.steps.flatMap((step) => step.diff ?? []) ?? [];
+  const onComment = (path: string, side: "old" | "new", line: number, lineText: string, comment: string) =>
+    s.addDiffComment(bot, thread, { id: `${Date.now()}-${Math.random()}`, path, side, line, lineText, comment });
   const reload = async () => {
     try {
       const result = await s.threadGitStatus(bot, thread);
@@ -52,11 +64,14 @@ export function ThreadReview({ bot, thread }: { bot: string; thread: string }) {
     return () => { active = false; };
   }, [bot, thread, selected, signature, status, s.threadGitDiff]);
   if (!status) return error && fallback.length
-    ? <section className="thread-review" data-testid="thread-review-fallback"><DiffView files={fallback} /></section>
+    ? <section className="thread-review" data-testid="thread-review-fallback"><DiffView files={fallback} onPreview={(path) => { savePreviewUrl(bot, thread, path); s.setPanelTab("preview"); }} onComment={onComment} /><DiffCommentBar bot={bot} thread={thread} /></section>
     : error ? <div role="alert" className="thread-review-error">{error}</div> : <div className="thread-review" />;
   return <div className="thread-review">
     <GitWorkspace status={status} compareUrl={compareUrl} reviewLayout
       selectedPath={selected} fileDiff={diff} onSelectFile={setSelected}
+      headerExtra={scriptsProject ? <ScriptsPopover key={scriptsProject} project={scriptsProject} cwd={threadRow?.cwd ?? null} port={threadRow?.port ?? null} /> : undefined}
+      onPreviewFile={(path) => { savePreviewUrl(bot, thread, path); s.setPanelTab("preview"); }}
+      onComment={onComment}
       onRevert={async (path) => {
         if (!window.confirm(t("pn.confirmRevert", { file: path }))) return;
         await s.threadGitRevert(bot, thread, path);
@@ -72,5 +87,50 @@ export function ThreadReview({ bot, thread }: { bot: string; thread: string }) {
       }}
     />
     {error && <p role="status">{error}</p>}
+    <DiffCommentBar bot={bot} thread={thread} />
   </div>;
+}
+
+function ScriptsPopover({ project, cwd, port }: { project: string; cwd: string | null; port: number | null }) {
+  const [open, setOpen] = useState(false);
+  const [setup, setSetup] = useState("");
+  const [run, setRun] = useState("");
+  const [savedRun, setSavedRun] = useState("");
+  const [message, setMessage] = useState("");
+  const load = async () => {
+    setOpen((value) => !value);
+    if (open) return;
+    try {
+      const scripts = await capriApi<{ setup: string; run: string }>("GET", `/api/projects/scripts?project=${encodeURIComponent(project)}`);
+      setSetup(scripts.setup);
+      setRun(scripts.run);
+      setSavedRun(scripts.run);
+      setMessage("");
+    } catch (reason) {
+      setMessage(reason instanceof Error ? reason.message : String(reason));
+    }
+  };
+  const save = async () => {
+    try {
+      await capriApi("PUT", `/api/projects/scripts?project=${encodeURIComponent(project)}`, { setup, run });
+      setSavedRun(run);
+      setMessage("Scripts saved.");
+    } catch (reason) {
+      setMessage(reason instanceof Error ? reason.message : String(reason));
+    }
+  };
+  return (
+    <div className="thread-scripts">
+      <button type="button" className="ui-btn" aria-expanded={open} onClick={() => void load()}>Scripts</button>
+      {open && <div className="thread-scripts-popover" role="dialog" aria-label="Worktree scripts">
+        <label>Setup<textarea value={setup} onChange={(event) => setSetup(event.target.value)} rows={3} /></label>
+        <label>Run<textarea value={run} onChange={(event) => setRun(event.target.value)} rows={3} /></label>
+        <div className="st-pair">
+          <button type="button" className="st-btn primary" onClick={() => void save()}>Save</button>
+          <button type="button" className="st-btn" disabled={!cwd || !savedRun.trim() || run !== savedRun} onClick={() => { runTerminalCommand(savedRun, cwd, port); setOpen(false); }}>Run</button>
+        </div>
+        {message && <p role="status">{message}</p>}
+      </div>}
+    </div>
+  );
 }

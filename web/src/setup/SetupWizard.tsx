@@ -8,7 +8,7 @@ import { markSetupDone, SETUP_DONE_KEY, SETUP_LAST_STEP, SETUP_OPEN_EVENT, setup
 import capriMark from "../assets/capri-mark.png";
 import "./setup.css";
 
-type OllamaStatus = { running: boolean; models: string[] };
+type LocalProvider = { id: "ollama" | "lmstudio" | "vllm"; running: boolean; base_url: string; models: string[] };
 export type ProviderDraft = { name: string; kind: "openai" | "anthropic"; base_url: string; api_key: string };
 
 const PRESETS = [
@@ -17,14 +17,20 @@ const PRESETS = [
   { id: "anthropic", key: "setup.anthropic" as Key, name: "Anthropic", kind: "anthropic", base_url: "https://api.anthropic.com" },
   { id: "google", key: "setup.google" as Key, name: "Google AI Studio", kind: "openai", base_url: "https://generativelanguage.googleapis.com/v1beta/openai/" },
 ] as const;
+const LOCAL_PRESETS: Record<LocalProvider["id"], { name: string; base_url: string }> = {
+  ollama: { name: "Ollama", base_url: "http://localhost:11434/v1/" },
+  lmstudio: { name: "LM Studio", base_url: "http://localhost:1234/v1/" },
+  vllm: { name: "vLLM", base_url: "http://localhost:8000/v1/" },
+};
 
 export function providerDraftForPreset(current: ProviderDraft, id: string): ProviderDraft {
   const choice = PRESETS.find((item) => item.id === id);
+  const local = LOCAL_PRESETS[id as LocalProvider["id"]];
   return {
     ...current,
-    name: choice?.name ?? (id === "custom" ? "Custom" : "Ollama"),
+    name: choice?.name ?? local?.name ?? (id === "custom" ? "Custom" : "Ollama"),
     kind: choice?.kind ?? "openai",
-    base_url: choice?.base_url ?? (id === "custom" ? "" : "http://localhost:11434/v1/"),
+    base_url: choice?.base_url ?? local?.base_url ?? (id === "custom" ? "" : "http://localhost:11434/v1/"),
     api_key: "",
   };
 }
@@ -90,7 +96,7 @@ export function SetupWizard() {
   const [wizard, dispatchWizard] = useReducer(setupWizardReducer, { open: false, step: 0 });
   const { open, step } = wizard;
   const [providers, setProviders] = useState<SetupProvider[]>([]);
-  const [ollama, setOllama] = useState<OllamaStatus | null>(null);
+  const [localProviders, setLocalProviders] = useState<LocalProvider[]>([]);
   const [preset, setPreset] = useState("openrouter");
   const [draft, setDraft] = useState<ProviderDraft>({
     name: PRESETS[0].name,
@@ -128,16 +134,16 @@ export function SetupWizard() {
   useEffect(() => {
     let live = true;
     const load = async (autoOpen: boolean) => {
-      const [providerResult, ollamaResult] = await Promise.allSettled([
+      const [providerResult, localResult] = await Promise.allSettled([
         capriApi<SetupProvider[]>("GET", "/api/providers"),
-        capriApi<OllamaStatus>("GET", "/api/ollama"),
+        capriApi<LocalProvider[]>("GET", "/api/local-providers"),
       ]);
       if (!live) return;
       if (providerResult.status === "fulfilled") {
         setProviders(providerResult.value);
         if (autoOpen && shouldAutoShowSetup(doneValue(), providerResult.value)) dispatchWizard("open");
       }
-      if (ollamaResult.status === "fulfilled") setOllama(ollamaResult.value);
+      if (localResult.status === "fulfilled") setLocalProviders(localResult.value);
     };
     const show = () => {
       reset();
@@ -181,15 +187,17 @@ export function SetupWizard() {
     setProviderMessage("");
     setError("");
     try {
-      if (preset === "ollama") {
+      const localProvider = localProviders.find((provider) => provider.id === preset);
+      if (localProvider) {
+        if (!localProvider.running) throw new Error(`${LOCAL_PRESETS[localProvider.id].name} is not running.`);
         let saved: SetupProvider | undefined;
         await refreshBotsAfterProviderMutation(async () => {
-          saved = await capriApi<SetupProvider>("POST", "/api/ollama/connect");
+          saved = await capriApi<SetupProvider>("POST", `/api/local-providers/${localProvider.id}/connect`);
           setProviderId(saved.id);
           setConnectedProvider(saved);
           setProviders((current) => [...current.filter((provider) => provider.id !== saved!.id), saved!]);
         });
-        if (!saved) throw new Error("Ollama could not be connected.");
+        if (!saved) throw new Error(`${LOCAL_PRESETS[localProvider.id].name} could not be connected.`);
         setProviderMessage(t("setup.modelsFound", { n: saved.models.length }));
       } else {
         const refreshed = await connectProviderWithModels(draft, providerId, (saved) => {
@@ -278,16 +286,16 @@ export function SetupWizard() {
                   {t(item.key)}
                   </button>
                 ))}
-                {ollama?.running && (
-                  <button className={preset === "ollama" ? "on" : ""} type="button" aria-pressed={preset === "ollama"} onClick={() => choosePreset("ollama")}>
-                    {t("setup.ollama")}
-                  </button>
-                )}
+                {localProviders.map((provider) => <button key={provider.id} className={preset === provider.id ? "on" : ""} type="button" aria-pressed={preset === provider.id} onClick={() => choosePreset(provider.id)}>
+                  {LOCAL_PRESETS[provider.id].name}{provider.running ? "" : " · not detected"}
+                </button>)}
                 <button className={preset === "custom" ? "on" : ""} type="button" aria-pressed={preset === "custom"} onClick={() => choosePreset("custom")}>
                   {t("setup.custom")}
                 </button>
               </div>
-              {preset !== "ollama" ? (
+              {localProviders.some((provider) => provider.id === preset) ? (
+                <p className="setup-hint">{localProviders.find((provider) => provider.id === preset)?.models.join(", ") || "Connect to use the detected local provider."}</p>
+              ) : (
                 <div className="setup-fields">
                   {preset === "custom" && (
                     <>
@@ -303,11 +311,9 @@ export function SetupWizard() {
                   )}
                   <label>{t("provider.apiKey")}<input type="password" autoComplete="new-password" value={draft.api_key} onChange={(event) => setDraft({ ...draft, api_key: event.target.value })} /></label>
                 </div>
-              ) : (
-                <p className="setup-hint">{t("setup.ollamaLocal")}</p>
               )}
               <div className="setup-connect">
-                <button className="setup-primary" type="button" disabled={busy || (preset === "custom" && !draft.base_url.trim())} onClick={() => void connect()}>
+                <button className="setup-primary" type="button" disabled={busy || (preset === "custom" && !draft.base_url.trim()) || (localProviders.some((provider) => provider.id === preset && !provider.running))} onClick={() => void connect()}>
                   {busy ? t("setup.connecting") : t("setup.connect")}
                 </button>
                 {providerMessage && <span role="status">{providerMessage}</span>}

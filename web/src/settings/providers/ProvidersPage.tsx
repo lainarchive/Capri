@@ -15,6 +15,7 @@ type Provider = {
 };
 
 export type OllamaStatus = { running: boolean; models: string[] };
+type LocalProvider = { id: "ollama" | "lmstudio" | "vllm"; running: boolean; base_url: string; models: string[] };
 
 type Draft = {
   kind: "openai" | "anthropic";
@@ -47,11 +48,15 @@ export function ProvidersPage() {
   const [ollamaError, setOllamaError] = useState("");
   const [pullModel, setPullModel] = useState("");
   const [ollamaBusy, setOllamaBusy] = useState(false);
+  const [localProviders, setLocalProviders] = useState<LocalProvider[]>([]);
+  const [localBusy, setLocalBusy] = useState<string | null>(null);
   const load = async () => setProviders((await capriApi<Provider[]>("GET", "/api/providers")).filter((provider) => provider.kind !== "cli"));
   const loadOllama = async () => setOllama(await capriApi<OllamaStatus>("GET", "/api/ollama"));
+  const loadLocalProviders = async () => setLocalProviders(await capriApi<LocalProvider[]>("GET", "/api/local-providers"));
   useEffect(() => {
     void load().catch((reason: unknown) => setError(String(reason)));
     void loadOllama().catch((reason: unknown) => setOllamaError(String(reason)));
+    void loadLocalProviders().catch((reason: unknown) => setError(String(reason)));
   }, []);
   const set = <K extends keyof Draft>(key: K, value: Draft[K]) => setDraft((current) => ({ ...current, [key]: value }));
   const save = async () => {
@@ -181,6 +186,18 @@ export function ProvidersPage() {
       setOllamaBusy(false);
     }
   };
+  const connectLocal = async (id: LocalProvider["id"]) => {
+    setLocalBusy(id);
+    setError("");
+    try {
+      await refreshBotsAfterProviderMutation(() => capriApi("POST", `/api/local-providers/${id}/connect`));
+      await Promise.all([load(), loadLocalProviders()]);
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setLocalBusy(null);
+    }
+  };
   const editedProvider = providers.find((provider) => provider.id === editing);
   return (
     <div className="st-page st-wide" data-testid="providers-page">
@@ -194,6 +211,17 @@ export function ProvidersPage() {
         onConnect={() => void connectOllama()}
         onPull={() => void pullOllama()}
       />
+      <div className="st-gh">Local providers</div>
+      <div className="st-grp" data-testid="local-providers">
+        {localProviders.filter((local) => local.id !== "ollama").map((local) => {
+          const connected = providers.some((provider) => provider.id === local.id);
+          const name = local.id === "lmstudio" ? "LM Studio" : local.id === "vllm" ? "vLLM" : "Ollama";
+          return <div className="st-row" key={local.id}>
+            <div className="st-k"><b>{name}</b><span>{local.base_url} · {local.running ? local.models.join(", ") || t("provider.noModels") : "Not detected"}</span></div>
+            <div className="st-v">{connected ? <span className="st-val">Connected</span> : <button className="st-btn" type="button" disabled={!local.running || localBusy === local.id} onClick={() => void connectLocal(local.id)}>{localBusy === local.id ? "Connecting…" : "Connect"}</button>}</div>
+          </div>;
+        })}
+      </div>
       <div className="st-gh">{t("provider.title")}</div>
       {error && <p role="alert" className="st-upd-note err">{error}</p>}
       <div className="st-grp">

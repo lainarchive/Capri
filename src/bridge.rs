@@ -9,7 +9,8 @@ use axum::{
         Extension, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, StatusCode, Uri, header::{HOST, ORIGIN}},
+    http::{HeaderMap, StatusCode, Uri, header::{HOST, ORIGIN},
+    },
     response::{IntoResponse, Response},
 };
 use futures_util::{SinkExt, StreamExt};
@@ -367,11 +368,9 @@ async fn prepare_send(
     .await?;
     if request.get("session").and_then(Value::as_str).is_none() {
         let mut stored = state.store.state.lock().await;
-        let route = stored.providers.iter().find(|provider| provider.enabled).map(|provider| {
-            RouteEntry {
+        let route = stored.providers.iter().find(|provider| provider.enabled).map(|provider| RouteEntry {
                 provider_id: provider.id.clone(),
                 model: provider.models.first().cloned().unwrap_or_default(),
-            }
         });
         if let Some(thread) = stored
             .threads
@@ -498,24 +497,35 @@ async fn prepare_compare(
     }
     let routes = request.get("routes").and_then(Value::as_array)
         .filter(|routes| routes.len() == 2)
-        .ok_or(("bad_request", "Exactly two model routes are required.".into()))?;
+        .ok_or(("bad_request", "Exactly two model routes are required.".into(),
+        ))?;
     let routes = routes.iter().map(|route| {
         let provider_id = route.get("provider").and_then(Value::as_str).filter(|v| !v.is_empty());
         let model = route.get("model").and_then(Value::as_str).filter(|v| !v.is_empty());
         match (provider_id, model) {
-            (Some(provider_id), Some(model)) => Ok(RouteEntry { provider_id: provider_id.into(), model: model.into() }),
-            _ => Err(("bad_request", "Each route needs a provider and model.".into())),
+            (Some(provider_id), Some(model)) => Ok(RouteEntry { provider_id: provider_id.into(), model: model.into(),
+                }),
+            _ => Err(("bad_request", "Each route needs a provider and model.".into(),
+                )),
         }
     }).collect::<std::result::Result<Vec<_>, BridgeError>>()?;
     let stored = state.store.state.lock().await;
     let project_dir = request.get("project_dir").and_then(Value::as_str).map(str::to_owned)
-        .or_else(|| request.get("from_thread").and_then(Value::as_str).and_then(|thread_id| {
+        .or_else(|| {
+            request.get("from_thread").and_then(Value::as_str).and_then(|thread_id| {
             stored.threads.iter().find(|thread| {
                 thread.id == thread_id && thread.agent_id.as_deref() == Some(agent.id.as_str())
             }).and_then(|thread| thread.project_dir.clone())
-        }))
-        .or_else(|| stored.threads.iter().find(|thread| thread.agent_id.as_deref() == Some(agent.id.as_str()) && thread.title == "Bot Chat").and_then(|thread| thread.project_dir.clone()))
-        .or_else(|| std::env::current_dir().ok().map(|path| path.to_string_lossy().into_owned()));
+        })
+        })
+        .or_else(|| {
+            stored.threads.iter().find(|thread| {
+                    thread.agent_id.as_deref() == Some(agent.id.as_str()) && thread.title == "Bot Chat"
+                }).and_then(|thread| thread.project_dir.clone())
+        })
+        .or_else(|| {
+            std::env::current_dir().ok().map(|path| path.to_string_lossy().into_owned())
+        });
     drop(stored);
     let title = text.chars().take(60).collect::<String>();
     let group = Uuid::new_v4().to_string();
@@ -594,12 +604,14 @@ async fn prepare_compare(
         }
     }
     for id in &ids {
-        send_event(outgoing, json!({"event":"thread.added","bot":bot,"thread":id,"title":title}));
+        send_event(outgoing, json!({"event":"thread.added","bot":bot,"thread":id,"title":title}),
+        );
     }
     Ok((json!({"threads":rows}), pending))
 }
 
-async fn rollback_compare(state: &AppState, ids: &[String], worktrees: &[crate::store::ThreadWorktree]) {
+async fn rollback_compare(state: &AppState, ids: &[String], worktrees: &[crate::store::ThreadWorktree],
+) {
     for id in ids {
         crate::api::interrupt_bridge_thread(state, id).await;
     }
@@ -1440,9 +1452,7 @@ async fn dispatch(
                 .map_err(apps_bridge_error)?;
             Ok(json!({"tools":tools}))
         }
-        "plugins.catalog" => {
-            plugin_store_catalog(&state.store).await
-        }
+        "plugins.catalog" => plugin_store_catalog(&state.store).await,
         "plugins.store_install" => {
             let id = plugin_id_param(request)?;
             let client = Client::builder()
@@ -1792,6 +1802,7 @@ async fn thread_list(
                 "auto_approve":thread.auto_approve,
                 "shared":thread.shared,
                 "worktree":thread.worktree,
+                "port":thread.port,
                 "compare_group":thread.compare_group,
                 "provider":route.map(|route| route.provider_id.clone()).unwrap_or_default(),
                 "model":route.map(|route| route.model.clone()).unwrap_or_default(),
@@ -1802,6 +1813,11 @@ async fn thread_list(
         })
         .collect::<Vec<_>>();
     Ok(json!({"threads":threads}))
+}
+
+fn allocate_thread_port() -> std::io::Result<u16> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    Ok(listener.local_addr()?.port())
 }
 
 async fn thread_create(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
@@ -1844,10 +1860,19 @@ async fn thread_create(state: &AppState, request: &Value) -> Result<Value, Bridg
         .to_owned();
     let mut thread = Thread::new(title, project_dir, route);
     thread.agent_id = Some(agent.id);
+    let mut setup_task = None;
     if request.get("worktree").and_then(Value::as_bool) == Some(true) {
         let Some(project_dir) = thread.project_dir.as_deref() else {
             return Err(("bad_request", "This folder isn't a git repository.".into()));
         };
+        let canonical_project = std::fs::canonicalize(project_dir).map_err(|error| {
+            ("bad_request", format!("Project folder could not be resolved: {error}"))
+        })?;
+        let scripts = stored
+            .project_scripts
+            .get(&canonical_project.to_string_lossy().into_owned())
+            .cloned()
+            .unwrap_or_default();
         let worktree = crate::git::create_worktree(
             state.store.data_dir(),
             std::path::Path::new(project_dir),
@@ -1865,8 +1890,19 @@ async fn thread_create(state: &AppState, request: &Value) -> Result<Value, Bridg
                     .to_owned(),
             )
         })?;
+        let port = allocate_thread_port()
+            .map_err(|error| ("internal", format!("Could not assign a project port: {error}")))?;
+        let worktree_path = worktree.path.clone();
         thread.project_dir = Some(worktree.path.clone());
         thread.worktree = Some(worktree);
+        thread.port = Some(port);
+        if !scripts.setup.trim().is_empty() {
+            thread.setup_notice = Some(crate::store::SetupNotice {
+                status: "Setup running".into(),
+                output: String::new(),
+            });
+            setup_task = Some((thread.id.clone(), worktree_path, port, scripts.setup));
+        }
     }
     let model = thread
         .route
@@ -1889,6 +1925,7 @@ async fn thread_create(state: &AppState, request: &Value) -> Result<Value, Bridg
         "auto_approve":thread.auto_approve,
         "shared":thread.shared,
         "worktree":thread.worktree,
+        "port":thread.port,
         "message_count":0,
         "preview":"",
         "last":thread.updated_at as f64 / 1000.0,
@@ -1902,6 +1939,39 @@ async fn thread_create(state: &AppState, request: &Value) -> Result<Value, Bridg
         .save(&stored)
         .await
         .map_err(|error| ("internal", error.to_string()))?;
+    if let Some((thread_id, project_dir, port, command)) = setup_task {
+        let store = state.store.clone();
+        tokio::spawn(async move {
+            let result = crate::api::run_project_command_with_timeout(
+                &project_dir,
+                &command,
+                Some(port),
+                std::time::Duration::from_secs(10 * 60),
+            )
+            .await;
+            let (status, output) = match result {
+                Ok(output) => ("Setup finished", output),
+                Err(error) => ("Setup failed", error.to_string()),
+            };
+            let output = output
+                .lines()
+                .rev()
+                .take(40)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut stored = store.state.lock().await;
+            if let Some(thread) = stored.threads.iter_mut().find(|thread| thread.id == thread_id) {
+                thread.setup_notice = Some(crate::store::SetupNotice {
+                    status: status.into(),
+                    output,
+                });
+                let _ = store.save(&stored).await;
+            }
+        });
+    }
     Ok(row)
 }
 
@@ -1950,9 +2020,7 @@ async fn thread_open(
         stored
             .threads
             .iter()
-            .find(|thread| {
-                thread.id == id && thread.agent_id.as_deref() == Some(agent.id.as_str())
-            })
+            .find(|thread| thread.id == id && thread.agent_id.as_deref() == Some(agent.id.as_str()))
             .cloned()
             .ok_or(("not_found", "Thread not found.".into()))?
     };
@@ -2076,7 +2144,8 @@ async fn thread_remove(
     Ok(result)
 }
 
-async fn git_thread(state: &AppState, request: &Value) -> Result<crate::store::Thread, BridgeError> {
+async fn git_thread(state: &AppState, request: &Value,
+) -> Result<crate::store::Thread, BridgeError> {
     let agent = find_agent(&state.store, bot_param(request)?).await?;
     let id = request.get("thread").and_then(Value::as_str)
         .ok_or(("bad_request", "A thread id is required.".into()))?;
@@ -2136,13 +2205,16 @@ async fn compare_keep(
         let kept = stored.threads.iter().find(|thread| thread.id == id && thread.agent_id.as_deref() == Some(agent.id.as_str()))
             .ok_or(("not_found", "Thread not found.".into()))?;
         let group = kept.compare_group.clone().ok_or(("bad_request", "Thread is not part of a comparison.".into()))?;
-        let siblings = stored.threads.iter().filter(|thread| thread.compare_group.as_deref() == Some(group.as_str()) && thread.id != id)
+        let siblings = stored.threads.iter().filter(|thread| {
+                thread.compare_group.as_deref() == Some(group.as_str()) && thread.id != id
+            })
             .map(|thread| thread.id.clone()).collect::<Vec<_>>();
         (group, siblings)
     };
     let active = runtime.inner.lock().await.active.clone();
     if siblings.iter().any(|sibling| active.contains(sibling)) {
-        return Err(("busy", "Stop the comparison before keeping a thread.".into()));
+        return Err(("busy", "Stop the comparison before keeping a thread.".into(),
+        ));
     }
     {
         let mut stored = state.store.state.lock().await;
@@ -2572,11 +2644,9 @@ async fn chat_open(state: &AppState, request: &Value) -> Result<Value, (&'static
             stored.threads.len() - 1
         }
     };
-    let route = stored.providers.iter().find(|provider| provider.enabled).map(|provider| {
-        RouteEntry {
+    let route = stored.providers.iter().find(|provider| provider.enabled).map(|provider| RouteEntry {
             provider_id: provider.id.clone(),
             model: provider.models.first().cloned().unwrap_or_default(),
-        }
     });
     if stored.threads[index].route.is_empty()
         && let Some(route) = route
@@ -2699,6 +2769,11 @@ fn translate_core_event(
             value["name"] = json!(name);
             value["ok"] = json!(ok);
             value["ms"] = json!(0);
+            if name == "run_command"
+                && let Some(url) = crate::api::first_project_url(text("output"))
+            {
+                value["url"] = json!(url);
+            }
             if !ok {
                 value["error"] = json!(text("output"));
             }
@@ -2964,7 +3039,8 @@ async fn undo_chat_turn(
 
 async fn usage_read(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
     let Some(bot) = request.get("bot").and_then(Value::as_str) else {
-        return Ok(json!({"providers":[],"context":null,"cost":{"total":null,"unpriced_tokens":0,"by_model":[]}}));
+        return Ok(json!({"providers":[],"context":null,"cost":{"total":null,"unpriced_tokens":0,"by_model":[]}}),
+        );
     };
     let thread_id = crate::bridge::chat_thread_id(
         state,
@@ -2975,7 +3051,8 @@ async fn usage_read(state: &AppState, request: &Value) -> Result<Value, BridgeEr
     .await?;
     let stored = state.store.state.lock().await;
     let Some(thread) = stored.threads.iter().find(|thread| thread.id == thread_id) else {
-        return Ok(json!({"providers":[],"context":null,"cost":{"total":null,"unpriced_tokens":0,"by_model":[]}}));
+        return Ok(json!({"providers":[],"context":null,"cost":{"total":null,"unpriced_tokens":0,"by_model":[]}}),
+        );
     };
     let context_length = thread
         .route
@@ -3093,6 +3170,11 @@ mod tests {
     use crate::{provider::ProviderKind, store::Provider};
 
     #[test]
+    fn worktree_port_allocator_returns_a_nonzero_port() {
+        assert_ne!(allocate_thread_port().expect("worktree port"), 0);
+    }
+
+    #[test]
     fn plugin_id_is_separate_from_the_request_correlation_id() {
         let request = json!({
             "id": "request-17",
@@ -3175,8 +3257,7 @@ mod tests {
         let mut close_frame = [0; 2];
         timeout(
             Duration::from_secs(2),
-            stream.read_exact(&mut close_frame),
-        )
+            stream.read_exact(&mut close_frame))
         .await
         .expect("websocket close timeout")
         .expect("close frame");
@@ -3253,8 +3334,7 @@ mod tests {
             data.path(),
             Vec::new(),
             None,
-            Some(revoked.clone()),
-        )
+            Some(revoked.clone()))
         .expect("phone router");
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -3291,8 +3371,7 @@ mod tests {
         let mut close_frame = [0; 2];
         timeout(
             Duration::from_secs(2),
-            stream.read_exact(&mut close_frame),
-        )
+            stream.read_exact(&mut close_frame))
         .await
         .expect("websocket close timeout")
         .expect("close frame");
@@ -3409,8 +3488,7 @@ mod tests {
         let mut close_frame = [0; 2];
         timeout(
             Duration::from_secs(2),
-            stream.read_exact(&mut close_frame),
-        )
+            stream.read_exact(&mut close_frame))
         .await
         .expect("websocket close timeout")
         .expect("close frame");
@@ -3645,7 +3723,8 @@ mod tests {
                 tools: Vec::new(),
                 usage: input
                     .zip(output)
-                    .map(|(input, output)| crate::store::Usage { input, output, cost: None, billed_input: None }),
+                    .map(|(input, output)| crate::store::Usage { input, output, cost: None, billed_input: None,
+                    }),
                 attachments: Vec::new(),
                 images: Vec::new(),
                 changes: Vec::new(),
@@ -3684,13 +3763,15 @@ mod tests {
             duration_ms: None,
             notes: Vec::new(),
             tools: Vec::new(),
-            usage: Some(crate::store::Usage { input, output, cost, billed_input: None }),
+            usage: Some(crate::store::Usage { input, output, cost, billed_input: None,
+                }),
             attachments: Vec::new(),
             images: Vec::new(),
             changes: Vec::new(),
             kind: None,
             created_at: 0,
-        })
+        },
+        )
         .collect();
 
         let summary = cost_summary(&thread);
@@ -3819,7 +3900,8 @@ mod tests {
             {"provider":"mock","model":"m"},
             {"provider":"mock","model":"m"},
             {"provider":"mock","model":"m"}
-        ])] {
+        ]),
+        ] {
             assert!(prepare_compare(
                 &state,
                 &runtime,
@@ -3947,7 +4029,8 @@ mod tests {
         let (state, server) = mock_chat_state(data.path(), project.path(), Vec::new()).await;
         git(project.path(), &["init", "-q"]).await;
         git(project.path(), &["config", "user.name", "Capri Test"]).await;
-        git(project.path(), &["config", "user.email", "capri-test@example.test"]).await;
+        git(project.path(), &["config", "user.email", "capri-test@example.test"],
+        ).await;
         tokio::fs::write(project.path().join("base.txt"), "base\n").await.expect("base file");
         git(project.path(), &["add", "base.txt"]).await;
         git(project.path(), &["commit", "-qm", "base"]).await;
@@ -3959,7 +4042,8 @@ mod tests {
         let id = thread.id.clone();
         state.store.state.lock().await.threads.push(thread);
 
-        rollback_compare(&state, std::slice::from_ref(&id), std::slice::from_ref(&worktree)).await;
+        rollback_compare(&state, std::slice::from_ref(&id), std::slice::from_ref(&worktree),
+        ).await;
 
         assert!(!Path::new(&worktree.path).exists());
         assert_eq!(git(project.path(), &["branch", "--list", &worktree.branch]).await, worktree.branch);
@@ -3980,7 +4064,8 @@ mod tests {
         let (state, server) = mock_chat_state(data.path(), project.path(), Vec::new()).await;
         git(project.path(), &["init", "-q"]).await;
         git(project.path(), &["config", "user.name", "Capri Test"]).await;
-        git(project.path(), &["config", "user.email", "capri-test@example.test"]).await;
+        git(project.path(), &["config", "user.email", "capri-test@example.test"],
+        ).await;
         tokio::fs::write(project.path().join("base.txt"), "base\n").await.expect("base file");
         git(project.path(), &["add", "base.txt"]).await;
         git(project.path(), &["commit", "-qm", "base"]).await;
@@ -3992,7 +4077,8 @@ mod tests {
         thread.worktree = Some(clean.clone());
         state.store.state.lock().await.threads.push(thread);
 
-        let clean_result = thread_remove(&state, &BridgeRuntime::default(), &json!({"bot":"bot","thread":"clean-id"}))
+        let clean_result = thread_remove(&state, &BridgeRuntime::default(), &json!({"bot":"bot","thread":"clean-id"}),
+        )
             .await.expect("remove clean thread");
         assert!(clean_result.get("kept_worktree").is_none());
         assert!(!Path::new(&clean.path).exists());
@@ -4006,7 +4092,8 @@ mod tests {
         thread.worktree = Some(dirty.clone());
         state.store.state.lock().await.threads.push(thread);
 
-        let dirty_result = thread_remove(&state, &BridgeRuntime::default(), &json!({"bot":"bot","thread":"dirty-id"}))
+        let dirty_result = thread_remove(&state, &BridgeRuntime::default(), &json!({"bot":"bot","thread":"dirty-id"}),
+        )
             .await.expect("remove dirty thread");
         assert_eq!(dirty_result["kept_worktree"], dirty.path);
         assert!(Path::new(&dirty.path).exists());
@@ -4067,6 +4154,22 @@ mod tests {
             vec![json!({
                 "event":"tool.end","bot":"capri","tool_id":"tool-1",
                 "name":"list_dir","ok":true,"ms":0
+            })]
+        );
+        translate_core_event(
+            "capri",
+            &json!({"type":"tool","id":"tool-3","name":"run_command","args":{"command":"npm run dev"}}),
+            &mut tool_names,
+        );
+        assert_eq!(
+            translate_core_event(
+                "capri",
+                &json!({"type":"tool_result","id":"tool-3","ok":true,"output":"Local: http://0.0.0.0:5173/"}),
+                &mut tool_names,
+            ),
+            vec![json!({
+                "event":"tool.end","bot":"capri","tool_id":"tool-3",
+                "name":"run_command","ok":true,"ms":0,"url":"http://localhost:5173/"
             })]
         );
         assert_eq!(
@@ -4302,10 +4405,22 @@ mod tests {
         let (state, server) = mock_chat_state(data.path(), project.path(), Vec::new()).await;
         git(project.path(), &["init", "-q"]).await;
         git(project.path(), &["config", "user.name", "Capri Test"]).await;
-        git(project.path(), &["config", "user.email", "capri-test@example.test"]).await;
+        git(project.path(), &["config", "user.email", "capri-test@example.test"],
+        ).await;
         tokio::fs::write(project.path().join("readme.txt"), "base\n").await.expect("initial file");
         git(project.path(), &["add", "readme.txt"]).await;
         git(project.path(), &["commit", "-qm", "initial"]).await;
+        let project_key = std::fs::canonicalize(project.path())
+            .expect("canonical project path")
+            .to_string_lossy()
+            .into_owned();
+        state.store.state.lock().await.project_scripts.insert(
+            project_key,
+            crate::store::ProjectScripts {
+                setup: "echo setup-ok".into(),
+                run: String::new(),
+            },
+        );
 
         let created = thread_create(
             &state,
@@ -4315,11 +4430,34 @@ mod tests {
         .expect("worktree thread");
         let thread_id = created["thread"].as_str().expect("thread id");
         assert_eq!(created["cwd"], created["worktree"]["path"]);
+        let port = u16::try_from(created["port"].as_u64().expect("thread port"))
+            .expect("valid thread port");
+        assert_ne!(port, 0);
         assert!(created["worktree"]["branch"].as_str().is_some_and(|branch| branch.starts_with("capri/fix-the-parser-")));
         let stored = state.store.state.lock().await;
         let thread = stored.threads.iter().find(|thread| thread.id == thread_id).expect("thread stored");
         assert_eq!(thread.project_dir.as_deref(), created["worktree"]["path"].as_str());
+        assert_eq!(thread.port, Some(port));
         drop(stored);
+        let mut setup = None;
+        for _ in 0..100 {
+            let stored = state.store.state.lock().await;
+            if let Some(notice) = stored
+                .threads
+                .iter()
+                .find(|thread| thread.id == thread_id)
+                .and_then(|thread| thread.setup_notice.as_ref())
+                .filter(|notice| notice.status != "Setup running")
+            {
+                setup = Some((notice.status.clone(), notice.output.clone()));
+                break;
+            }
+            drop(stored);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(setup.is_some_and(|(status, output)| {
+            status == "Setup finished" && output.trim() == "setup-ok"
+        }));
         server.abort();
 
         let data = tempfile::tempdir().expect("non-git data directory");

@@ -252,6 +252,10 @@
   position: relative;
   padding-block: calc((var(--fs-msg) * var(--lh-msg) + 18px - 30px) / 2);
 }
+.thread > .row.content-skip:not(.live-line) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
 .thread > .row-activity.live-line > .ui-ring-w {
   position: absolute;
   left: 0;
@@ -886,8 +890,9 @@
 }
 html[data-theme="dark"][data-palette="tahoe"] .composer {
   border-radius: 18px !important;
-  background: rgba(40, 44, 58, 0.45) !important;
-  backdrop-filter: blur(30px) saturate(170%);
+  background: var(--composer-glass) !important;
+  backdrop-filter: var(--composer-glass-backdrop-filter);
+  -webkit-backdrop-filter: var(--composer-glass-backdrop-filter);
   box-shadow:
     0 12px 40px var(--cmp-sh, rgba(0, 0, 0, 0.18)),
     inset 0 1px 0 var(--cmp-spec, rgba(255, 255, 255, 0.5));

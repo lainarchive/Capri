@@ -12,12 +12,12 @@ html[data-theme="dark"][data-palette="tahoe"] .side {
   margin: 8px 0 8px 8px;
   border-radius: 14px;
   border: 0.5px solid var(--fl-rim) !important;
-  background: rgba(22, 24, 34, 0.3) !important;
-  backdrop-filter: blur(40px) saturate(180%);
-  -webkit-backdrop-filter: blur(40px) saturate(180%);
+  background: var(--details-glass) !important;
+  backdrop-filter: var(--details-glass-backdrop-filter);
+  -webkit-backdrop-filter: var(--details-glass-backdrop-filter);
   box-shadow:
     0 10px 40px var(--fl-sh),
-    inset 0 1px 0 var(--fl-spec);
+    inset 0 1px 0 var(--glass-top-highlight);
 }
 .side-top {
   height: 52px;

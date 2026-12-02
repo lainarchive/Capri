@@ -1206,7 +1206,7 @@ export type BridgeEvent =
   /** `error`: a failed step's reason, the end of its result as Hermes gave it, masked and clipped by the bridge to its
    *  last 400 lines and 16 KB (BOUNDARY rule 57; `error_cut` when earlier text was left out). Never on a step that
    *  succeeded, nor on a browser or computer step. */
-  | (EventBase & { event: "tool.end"; tool_id: string; name: string; ok: boolean; ms: number; error?: string; error_cut?: boolean })
+  | (EventBase & { event: "tool.end"; tool_id: string; name: string; ok: boolean; ms: number; error?: string; error_cut?: boolean; url?: string })
   /** A message_agent step's delivery, right after its end (rule 59): its id and Hermes' status (`failed` for a send
    *  that sent nothing, with no id and Hermes' short `reason`; `ambiguous` when it may not have been delivered;
    *  `partial` for a message to several bots that some of them did not get), and

@@ -18,6 +18,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 use tokio::{io::AsyncReadExt, process::Command};
@@ -56,6 +57,9 @@ fn new_team_thread_locks() -> TeamThreadLocks {
 pub struct AppState {
     pub(crate) store: Store,
     client: reqwest::Client,
+    models_dev_client: reqwest::Client,
+    models_dev: ModelsDevCache,
+    raw_file_lock: Arc<tokio::sync::Mutex<()>>,
     team_client: reqwest::Client,
     team_locks: TeamThreadLocks,
     running: Arc<Mutex<HashMap<String, CancellationToken>>>,
@@ -64,11 +68,48 @@ pub struct AppState {
     clarifications: ClarificationMap,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct ModelMetadata {
+    context_length: Option<u64>,
+    price: Option<crate::store::ModelPrice>,
+}
+
+type ModelsDevCache = Arc<tokio::sync::Mutex<Option<(Instant, BTreeMap<String, ModelMetadata>)>>>;
+
+#[derive(Deserialize)]
+struct ModelsDevModel {
+    id: Option<String>,
+    canonical_model_id: Option<String>,
+    limit: Option<ModelsDevLimit>,
+    cost: Option<ModelsDevCost>,
+}
+
+#[derive(Deserialize)]
+struct ModelsDevLimit {
+    context: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ModelsDevCost {
+    input: Option<f64>,
+    output: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct ModelsDevProvider {
+    #[serde(default)]
+    models: BTreeMap<String, ModelsDevModel>,
+}
+
 impl AppState {
     pub(crate) fn new(store: Store) -> Result<Self> {
         let client = reqwest::Client::builder()
             .connect_timeout(provider::CONNECT_TIMEOUT)
             .read_timeout(Duration::from_secs(120))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let models_dev_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let team_client = reqwest::Client::builder()
@@ -79,6 +120,9 @@ impl AppState {
         Ok(Self {
             store,
             client,
+            models_dev_client,
+            models_dev: Arc::new(tokio::sync::Mutex::new(None)),
+            raw_file_lock: Arc::new(tokio::sync::Mutex::new(())),
             team_client,
             team_locks: new_team_thread_locks(),
             running: Arc::new(Mutex::new(HashMap::new())),
@@ -109,6 +153,9 @@ impl AppState {
         Self {
             store,
             client: reqwest::Client::new(),
+            models_dev_client: reqwest::Client::new(),
+            models_dev: Arc::new(tokio::sync::Mutex::new(None)),
+            raw_file_lock: Arc::new(tokio::sync::Mutex::new(())),
             team_client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(15))
                 .redirect(reqwest::redirect::Policy::none())
@@ -121,6 +168,84 @@ impl AppState {
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
+    }
+}
+
+fn models_dev_catalog(
+    providers: BTreeMap<String, ModelsDevProvider>,
+) -> BTreeMap<String, ModelMetadata> {
+    let mut catalog = BTreeMap::new();
+    let mut ambiguous = HashSet::new();
+    for provider in providers.into_values() {
+        for (key, model) in provider.models {
+            let metadata = ModelMetadata {
+                context_length: model.limit.and_then(|limit| limit.context),
+                price: model.cost.and_then(|cost| {
+                    Some(crate::store::ModelPrice {
+                        input_per_mtok: cost.input?,
+                        output_per_mtok: cost.output?,
+                    })
+                }),
+            };
+            for alias in [
+                Some(key.as_str()),
+                model.id.as_deref(),
+                model.canonical_model_id.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let alias = alias.to_owned();
+                if ambiguous.contains(&alias) {
+                    continue;
+                }
+                match catalog.get(&alias).copied() {
+                    Some(existing) if existing != metadata => {
+                        catalog.remove(&alias);
+                        ambiguous.insert(alias);
+                    }
+                    Some(_) => {}
+                    None => {
+                        catalog.insert(alias, metadata);
+                    }
+                }
+            }
+        }
+    }
+    catalog
+}
+
+fn models_dev_match(
+    catalog: &BTreeMap<String, ModelMetadata>,
+    model: &str,
+) -> Option<ModelMetadata> {
+    catalog
+        .get(model)
+        .copied()
+        .or_else(|| model.rsplit_once('/').and_then(|(_, short)| catalog.get(short).copied()))
+}
+
+impl AppState {
+    async fn models_dev(&self) -> Option<BTreeMap<String, ModelMetadata>> {
+        let mut cache = self.models_dev.lock().await;
+        if let Some((fetched_at, catalog)) = cache.as_ref()
+            && fetched_at.elapsed() < Duration::from_secs(24 * 60 * 60)
+        {
+            return Some(catalog.clone());
+        }
+        let response = self
+            .models_dev_client
+            .get("https://models.dev/api.json")
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let providers = response.json::<BTreeMap<String, ModelsDevProvider>>().await.ok()?;
+        let catalog = models_dev_catalog(providers);
+        *cache = Some((Instant::now(), catalog.clone()));
+        Some(catalog)
     }
 }
 
@@ -163,6 +288,11 @@ pub(crate) fn router_with_state(state: AppState, allowed_hosts: Vec<String>) -> 
         .route("/bridge", get(crate::bridge::upgrade))
         .route("/api/health", get(health))
         .route("/api/providers", get(list_providers).post(create_provider))
+        .route("/api/local-providers", get(local_providers))
+        .route(
+            "/api/local-providers/{id}/connect",
+            post(connect_local_provider),
+        )
         .route("/api/ollama", get(ollama_status))
         .route("/api/ollama/connect", post(ollama_connect))
         .route("/api/ollama/pull", post(ollama_pull))
@@ -205,6 +335,10 @@ pub(crate) fn router_with_state(state: AppState, allowed_hosts: Vec<String>) -> 
         .route("/api/agents/{id}", patch(patch_agent).delete(delete_agent))
         .route("/api/threads", get(list_threads).post(create_thread))
         .route(
+            "/api/projects/scripts",
+            get(get_project_scripts).put(put_project_scripts),
+        )
+        .route(
             "/api/threads/{id}",
             get(get_thread).patch(patch_thread).delete(delete_thread),
         )
@@ -212,6 +346,10 @@ pub(crate) fn router_with_state(state: AppState, allowed_hosts: Vec<String>) -> 
         .route("/api/threads/{id}/stop", post(stop_thread))
         .route("/api/threads/{id}/shell", post(shell_thread))
         .route("/api/threads/{id}/files", get(search_thread_files))
+        .route(
+            "/api/threads/{id}/raw",
+            get(get_thread_raw).put(put_thread_raw),
+        )
         .route("/api/threads/{id}/compact", post(compact_thread))
         .route("/api/threads/{id}/rewind", post(rewind_thread))
         .route(
@@ -266,6 +404,7 @@ impl IntoResponse for ApiError {
             Error::Invalid(message) => (StatusCode::BAD_REQUEST, message, None),
             Error::NotFound(message) => (StatusCode::NOT_FOUND, message, None),
             Error::Busy(message) => (StatusCode::CONFLICT, message, None),
+            Error::StaleFile(message) => (StatusCode::CONFLICT, message, None),
             Error::ConversationChanged => (
                 StatusCode::CONFLICT,
                 "Capri's conversation changed — paste the new session ID in Settings > Devin.".into(),
@@ -273,10 +412,10 @@ impl IntoResponse for ApiError {
             ),
             Error::Upstream(message) => (StatusCode::BAD_GATEWAY, message, None),
             Error::ProviderStatus { message, .. } => (StatusCode::BAD_GATEWAY, message, None),
-            Error::Http(_) => (StatusCode::BAD_GATEWAY, "Provider request failed.".into(), None),
-            Error::Io(_) | Error::Json(_) => {
-                (StatusCode::BAD_GATEWAY, "Storage operation failed.".into(), None)
-            }
+            Error::Http(_) => (StatusCode::BAD_GATEWAY, "Provider request failed.".into(), None,
+            ),
+            Error::Io(_) | Error::Json(_) => (StatusCode::BAD_GATEWAY, "Storage operation failed.".into(), None,
+            ),
         };
         let body = match code {
             Some(code) => json!({ "error": message, "code": code }),
@@ -301,6 +440,147 @@ async fn ollama_connect(
     Ok(Json(provider::view(&provider)))
 }
 
+#[derive(Serialize)]
+struct LocalProviderStatus {
+    id: &'static str,
+    running: bool,
+    base_url: &'static str,
+    models: Vec<String>,
+}
+
+async fn local_providers(State(state): State<AppState>) -> Json<Vec<LocalProviderStatus>> {
+    let (ollama, lmstudio, vllm) = tokio::join!(
+        probe_local_provider(&state, "ollama"),
+        probe_local_provider(&state, "lmstudio"),
+        probe_local_provider(&state, "vllm"),
+    );
+    Json(vec![ollama, lmstudio, vllm])
+}
+
+async fn probe_local_provider(state: &AppState, id: &'static str) -> LocalProviderStatus {
+    let (base_url, endpoint, ollama) = match id {
+        "ollama" => ("http://localhost:11434/v1", "http://localhost:11434/api/tags", true),
+        "lmstudio" => ("http://localhost:1234/v1/", "http://localhost:1234/v1/models", false),
+        _ => ("http://localhost:8000/v1/", "http://localhost:8000/v1/models", false),
+    };
+    let value = tokio::time::timeout(
+        Duration::from_millis(1500),
+        async {
+            let response = state.client.get(endpoint).send().await.ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            response.json::<Value>().await.ok()
+        },
+    )
+    .await;
+    let Some(value) = value.ok().flatten() else {
+        return LocalProviderStatus {
+            id,
+            running: false,
+            base_url,
+            models: Vec::new(),
+        };
+    };
+    let rows = if ollama {
+        value.get("models").and_then(Value::as_array)
+    } else {
+        value.get("data").and_then(Value::as_array)
+    };
+    let models = rows
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            row.get("id")
+                .or_else(|| row.get("name"))
+                .or_else(|| row.get("model"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    LocalProviderStatus {
+        id,
+        running: true,
+        base_url,
+        models,
+    }
+}
+
+async fn connect_local_provider(
+    State(state): State<AppState>,
+    PathParam(id): PathParam<String>,
+) -> std::result::Result<Json<ProviderView>, ApiError> {
+    let id: &'static str = match id.as_str() {
+        "ollama" => "ollama",
+        "lmstudio" => "lmstudio",
+        "vllm" => "vllm",
+        _ => return Err(Error::NotFound("Local provider not found.".into()).into()),
+    };
+    let local = probe_local_provider(&state, id).await;
+    if !local.running {
+        return Err(Error::Upstream("Local provider is not running.".into()).into());
+    }
+    let name = match id {
+        "ollama" => "Ollama",
+        "lmstudio" => "LM Studio",
+        _ => "vLLM",
+    };
+    let mut stored = state.store.state.lock().await;
+    let provider = crate::ollama::upsert_openai_provider(
+        &mut stored,
+        id,
+        name,
+        local.base_url,
+        local.models,
+    );
+    state.store.save(&stored).await?;
+    Ok(Json(provider::view(&provider)))
+}
+
+#[derive(Deserialize)]
+struct ProjectPathQuery {
+    project: String,
+}
+
+async fn canonical_project_key(project: &str) -> Result<String> {
+    let canonical = tokio::fs::canonicalize(project)
+        .await
+        .map_err(|_| Error::NotFound("Project folder not found.".into()))?;
+    if !canonical.is_dir() {
+        return Err(Error::Invalid("Project folder not found.".into()));
+    }
+    Ok(canonical.to_string_lossy().into_owned())
+}
+
+async fn get_project_scripts(
+    State(state): State<AppState>,
+    Query(query): Query<ProjectPathQuery>,
+) -> std::result::Result<Json<crate::store::ProjectScripts>, ApiError> {
+    let key = canonical_project_key(&query.project).await?;
+    let scripts = state
+        .store
+        .state
+        .lock()
+        .await
+        .project_scripts
+        .get(&key)
+        .cloned()
+        .unwrap_or_default();
+    Ok(Json(scripts))
+}
+
+async fn put_project_scripts(
+    State(state): State<AppState>,
+    Query(query): Query<ProjectPathQuery>,
+    Json(scripts): Json<crate::store::ProjectScripts>,
+) -> std::result::Result<Json<crate::store::ProjectScripts>, ApiError> {
+    let key = canonical_project_key(&query.project).await?;
+    let mut stored = state.store.state.lock().await;
+    stored.project_scripts.insert(key, scripts.clone());
+    state.store.save(&stored).await?;
+    Ok(Json(scripts))
+}
+
 #[derive(Deserialize)]
 struct OllamaPull {
     model: String,
@@ -311,8 +591,7 @@ async fn ollama_pull(
     Json(input): Json<OllamaPull>,
 ) -> std::result::Result<Json<crate::ollama::Status>, ApiError> {
     Ok(Json(
-        crate::ollama::pull(&state.store, &input.model).await?,
-    ))
+        crate::ollama::pull(&state.store, &input.model).await?))
 }
 
 async fn list_providers(State(state): State<AppState>) -> Json<Vec<ProviderView>> {
@@ -328,7 +607,8 @@ async fn list_providers(State(state): State<AppState>) -> Json<Vec<ProviderView>
             .find(|provider| provider.id == builtin.id)
             .unwrap_or(builtin);
         ProviderView::from_provider(configured, *available)
-    }));
+    }),
+    );
     Json(views)
 }
 
@@ -480,8 +760,7 @@ async fn get_team_settings(State(state): State<AppState>) -> Json<TeamSettingsVi
     Json(TeamSettingsView::new(
         stored.team.as_ref(),
         shared_count,
-        0,
-    ))
+        0))
 }
 
 #[derive(Deserialize)]
@@ -689,7 +968,8 @@ async fn test_team_server(
             input.token
         };
         if token.is_empty() {
-            return Err(Error::Invalid("Add a team server token in Settings > Team.".into()).into());
+            return Err(Error::Invalid("Add a team server token in Settings > Team.".into()).into(),
+            );
         }
         TeamSettings {
             server_url,
@@ -779,8 +1059,9 @@ async fn update_thread_sharing(
                 stored
                     .team
                     .clone()
-                    .ok_or_else(|| Error::Invalid("Configure Team in Settings > Team.".into()))?,
-            )?;
+                    .ok_or_else(|| {
+                        Error::Invalid("Configure Team in Settings > Team.".into())
+                    })?)?;
             let thread = stored
                 .threads
                 .iter_mut()
@@ -1150,7 +1431,8 @@ async fn patch_provider(
             || input.models.is_some()
             || input.prices.is_some()
         {
-            return Err(Error::Invalid("Only the enabled state can be changed for a CLI provider.".into()).into());
+            return Err(Error::Invalid("Only the enabled state can be changed for a CLI provider.".into(),
+            ).into());
         }
         let view = update_cli_provider(&mut stored.providers, &id, input.enabled)
             .ok_or_else(|| Error::NotFound("Provider not found.".into()))?;
@@ -1254,8 +1536,25 @@ async fn refresh_models(
     let candidate = stored.providers[index].clone();
     drop(stored);
 
-    let (models, context_lengths, prices) =
+    let (models, mut context_lengths, mut prices) =
         provider::fetch_models_with_context(&state.client, &candidate).await?;
+    if let Some(catalog) = state.models_dev().await {
+        for model in &models {
+            let Some(metadata) = models_dev_match(&catalog, model) else {
+                continue;
+            };
+            if !context_lengths.contains_key(model)
+                && let Some(context) = metadata.context_length
+            {
+                context_lengths.insert(model.clone(), context);
+            }
+            if !prices.contains_key(model)
+                && let Some(price) = metadata.price
+            {
+                prices.insert(model.clone(), price);
+            }
+        }
+    }
     stored = state.store.state.lock().await;
     let view = {
         let current = stored
@@ -1538,6 +1837,196 @@ async fn get_thread(
         .cloned()
         .map(Json)
         .ok_or_else(|| Error::NotFound("Thread not found.".into()).into())
+}
+
+#[derive(Deserialize)]
+struct RawPath {
+    path: String,
+}
+
+async fn thread_project_dir(state: &AppState, id: &str) -> Result<String> {
+    state
+        .store
+        .state
+        .lock()
+        .await
+        .threads
+        .iter()
+        .find(|thread| thread.id == id)
+        .and_then(|thread| thread.project_dir.clone())
+        .ok_or_else(|| Error::NotFound("Thread project folder not found.".into()))
+}
+
+fn raw_content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "txt" | "md" => "text/plain; charset=utf-8",
+        "json" => "application/json",
+        "css" => "text/css; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
+        "ts" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+fn raw_preview_type(path: &Path) -> Option<&'static str> {
+    let content_type = raw_content_type(path);
+    (content_type != "application/octet-stream").then_some(content_type)
+}
+
+async fn resolve_raw_path(project_dir: &str, path: &str) -> Result<(PathBuf, PathBuf)> {
+    let relative = Path::new(path);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(Error::Invalid(
+            "File path must stay under the project folder.".into(),
+        ));
+    }
+    let (root, target) = canonical_project_path(project_dir, path).await?;
+    let resolved = tokio::fs::canonicalize(&target)
+        .await
+        .map_err(|_| Error::NotFound("Project file not found.".into()))?;
+    if !resolved.starts_with(&root) || !resolved.is_file() {
+        return Err(Error::Invalid(
+            "File path must stay under the project folder.".into(),
+        ));
+    }
+    Ok((root, resolved))
+}
+
+async fn get_thread_raw(
+    State(state): State<AppState>,
+    PathParam(id): PathParam<String>,
+    Query(query): Query<RawPath>,
+) -> std::result::Result<Response, ApiError> {
+    let project = thread_project_dir(&state, &id).await?;
+    let (_, path) = resolve_raw_path(&project, &query.path).await?;
+    let content_type = raw_preview_type(&path)
+        .ok_or_else(|| Error::Invalid("Unsupported preview file type.".into()))?;
+    let file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|_| Error::Invalid("Project file could not be read.".into()))?;
+    if file
+        .metadata()
+        .await
+        .map_err(|_| Error::Invalid("Project file could not be read.".into()))?
+        .len()
+        > 25 * 1024 * 1024
+    {
+        return Err(Error::Invalid("Preview files must be 25 MB or smaller.".into()).into());
+    }
+    let bytes = tokio::fs::read(path.clone())
+        .await
+        .map_err(|_| Error::Invalid("Project file could not be read.".into()))?;
+    let etag = format!("{:x}", Sha256::digest(&bytes));
+    let mut response = Response::new(Body::from(bytes));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static(content_type),
+    );
+    response.headers_mut().insert(
+        "content-security-policy",
+        header::HeaderValue::from_static("sandbox allow-scripts"),
+    );
+    response.headers_mut().insert(
+        "x-content-type-options",
+        header::HeaderValue::from_static("nosniff"),
+    );
+    response.headers_mut().insert(
+        header::ETAG,
+        header::HeaderValue::from_str(&etag)
+            .map_err(|_| Error::Invalid("Invalid file ETag.".into()))?,
+    );
+    Ok(response)
+}
+
+#[derive(Deserialize)]
+struct RawWrite {
+    content: String,
+    expected_etag: String,
+}
+
+async fn put_thread_raw(
+    State(state): State<AppState>,
+    PathParam(id): PathParam<String>,
+    Query(query): Query<RawPath>,
+    Json(input): Json<RawWrite>,
+) -> std::result::Result<StatusCode, ApiError> {
+    if input.content.len() > 2 * 1024 * 1024 {
+        return Err(Error::Invalid("Edited files must be 2 MB or smaller.".into()).into());
+    }
+    let _write_guard = state.raw_file_lock.lock().await;
+    let project = thread_project_dir(&state, &id).await?;
+    let relative = Path::new(&query.path);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(Error::Invalid("File path must stay under the project folder.".into()).into());
+    }
+    let (root, target) = canonical_project_path(&project, &query.path).await?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| Error::Invalid("Invalid file path.".into()))?;
+    let parent = tokio::fs::canonicalize(parent)
+        .await
+        .map_err(|_| Error::Invalid("Project folder not found.".into()))?;
+    if !parent.starts_with(&root) {
+        return Err(Error::Invalid("File path must stay under the project folder.".into()).into());
+    }
+    if tokio::fs::symlink_metadata(&target).await.is_ok() {
+        let resolved = tokio::fs::canonicalize(&target)
+            .await
+            .map_err(|_| Error::Invalid("File path must stay under the project folder.".into()))?;
+        if !resolved.starts_with(&root) || !resolved.is_file() {
+            return Err(
+                Error::Invalid("File path must stay under the project folder.".into()).into(),
+            );
+        }
+    }
+    let current = tokio::fs::read(&target)
+        .await
+        .map_err(|_| Error::NotFound("Project file not found.".into()))?;
+    if format!("{:x}", Sha256::digest(&current)) != input.expected_etag {
+        return Err(Error::StaleFile(
+            "This file changed since you opened it. Reload to see the new version.".into(),
+        )
+        .into());
+    }
+    if !matches!(
+        raw_content_type(&target),
+        "text/html; charset=utf-8"
+            | "text/plain; charset=utf-8"
+            | "application/json"
+            | "text/css; charset=utf-8"
+            | "text/javascript; charset=utf-8"
+    ) {
+        return Err(Error::Invalid("Only text files can be edited.".into()).into());
+    }
+    let temp = parent.join(format!(".capri-{}.tmp", Uuid::new_v4()));
+    tokio::fs::write(&temp, input.content)
+        .await
+        .map_err(|_| Error::Upstream("Could not save project file.".into()))?;
+    tokio::fs::rename(&temp, target)
+        .await
+        .map_err(|_| Error::Upstream("Could not save project file.".into()))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -1897,7 +2386,7 @@ async fn shell_thread(
             thread_id: id.clone(),
         }
     };
-    let project_dir = state
+    let (project_dir, port) = state
         .store
         .state
         .lock()
@@ -1905,15 +2394,15 @@ async fn shell_thread(
         .threads
         .iter()
         .find(|thread| thread.id == id)
-        .ok_or_else(|| Error::NotFound("Thread not found.".into()))?
-        .project_dir
-        .clone()
+        .map(|thread| (thread.project_dir.clone(), thread.port))
+        .ok_or_else(|| Error::NotFound("Thread not found.".into()))?;
+    let project_dir = project_dir
         .ok_or_else(|| Error::Invalid("A project folder is required.".into()))?;
     if !Path::new(&project_dir).is_dir() {
         return Err(Error::Invalid("Project folder not found.".into()).into());
     }
     let output = tokio::select! {
-        output = run_project_command(&project_dir, &input.command) => {
+        output = run_project_command(&project_dir, &input.command, port) => {
             match output {
                 Ok(output) => output,
                 Err(Error::Upstream(output)) => output,
@@ -2129,12 +2618,13 @@ async fn compact_thread(
         let partial = Arc::new(Mutex::new(String::new()));
         let partial_for_delta = Arc::clone(&partial);
         let content = tokio::select! {
-            content = provider::stream_chat(
+            content = provider::stream_chat_with_port(
                 &state.client,
                 &candidate,
                 &entry.model,
                 &messages,
                 cwd,
+                thread.port,
                 move |text| append_agent_content(&partial_for_delta, &text),
             ) => content,
             _ = cancellation.cancelled() => {
@@ -2806,7 +3296,8 @@ fn truncate_read_file(mut output: String) -> String {
     output
 }
 
-pub(crate) async fn canonical_project_path(project_dir: &str, input: &str) -> Result<(PathBuf, PathBuf)> {
+pub(crate) async fn canonical_project_path(project_dir: &str, input: &str,
+) -> Result<(PathBuf, PathBuf)> {
     let path = Path::new(input);
     if path.is_absolute() {
         return Err(Error::Invalid(
@@ -3341,7 +3832,12 @@ fn agent_content_snapshot(content: &Mutex<String>) -> String {
     }
 }
 
-async fn run_builtin(tool: BuiltinTool, args: &Value, project_dir: &str) -> mcp::ToolResult {
+async fn run_builtin(
+    tool: BuiltinTool,
+    args: &Value,
+    project_dir: &str,
+    port: Option<u16>,
+) -> mcp::ToolResult {
     let result = async {
         match tool {
             BuiltinTool::ReadFile => {
@@ -3428,7 +3924,7 @@ async fn run_builtin(tool: BuiltinTool, args: &Value, project_dir: &str) -> mcp:
                     .get("command")
                     .and_then(Value::as_str)
                     .ok_or_else(|| Error::Invalid("A command is required.".into()))?;
-                run_project_command(project_dir, command).await
+                run_project_command(project_dir, command, port).await
             }
             BuiltinTool::AskUser => Err(Error::Invalid(
                 "The ask_user tool requires an active chat turn.".into(),
@@ -3451,7 +3947,16 @@ async fn run_builtin(tool: BuiltinTool, args: &Value, project_dir: &str) -> mcp:
     }
 }
 
-async fn run_project_command(project_dir: &str, command: &str) -> Result<String> {
+async fn run_project_command(project_dir: &str, command: &str, port: Option<u16>) -> Result<String> {
+    run_project_command_with_timeout(project_dir, command, port, Duration::from_secs(120)).await
+}
+
+pub(crate) async fn run_project_command_with_timeout(
+    project_dir: &str,
+    command: &str,
+    port: Option<u16>,
+    timeout: Duration,
+) -> Result<String> {
     #[cfg(windows)]
     let shell = ("cmd", "/C");
     #[cfg(not(windows))]
@@ -3460,6 +3965,12 @@ async fn run_project_command(project_dir: &str, command: &str) -> Result<String>
         .arg(shell.1)
         .arg(command)
         .current_dir(project_dir)
+        .envs(port.map(|port| {
+            [
+                ("CAPRI_PORT", port.to_string()),
+                ("PORT", port.to_string()),
+            ]
+        }).into_iter().flatten())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -3492,9 +4003,48 @@ async fn run_project_command(project_dir: &str, command: &str) -> Result<String>
             }))
         }
     };
-    tokio::time::timeout(Duration::from_secs(120), execution)
+    tokio::time::timeout(timeout, execution)
         .await
         .map_err(|_| Error::Upstream("Project command timed out.".into()))?
+}
+
+pub(crate) fn first_project_url(text: &str) -> Option<String> {
+    let mut offset = 0;
+    while offset < text.len() {
+        let tail = &text[offset..];
+        let http = tail.find("http://").map(|index| (index, "http://"));
+        let https = tail.find("https://").map(|index| (index, "https://"));
+        let (index, scheme) = match (http, https) {
+            (Some(a), Some(b)) => {
+                if a.0 < b.0 {
+                    a
+                } else {
+                    b
+                }
+            }
+            (Some(found), None) | (None, Some(found)) => found,
+            (None, None) => return None,
+        };
+        let start = offset + index;
+        let rest = &text[start + scheme.len()..];
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let candidate = &rest[..end];
+        for (prefix, host) in [
+            ("localhost:", "localhost"),
+            ("127.0.0.1:", "127.0.0.1"),
+            ("0.0.0.0:", "localhost"),
+            ("[::1]:", "[::1]"),
+        ] {
+            if let Some(suffix) = candidate.strip_prefix(prefix)
+                && suffix.bytes().take_while(u8::is_ascii_digit).count() > 0
+            {
+                let colon = prefix.len() - 1;
+                return Some(format!("{scheme}{host}{}", &candidate[colon..]));
+            }
+        }
+        offset = start + scheme.len();
+    }
+    None
 }
 
 async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
@@ -3713,7 +4263,7 @@ async fn execute_agent_tool(
                         }
                     } else if let Some(project_dir) = thread.project_dir.as_deref() {
                         execution.tools_ran = true;
-                        run_builtin(*tool, &call.arguments, project_dir).await
+                        run_builtin(*tool, &call.arguments, project_dir, thread.port).await
                     } else {
                         mcp::ToolResult {
                             ok: false,
@@ -4309,12 +4859,13 @@ async fn run_route(
                 let partial_for_delta = Arc::clone(&partial);
                 let sender_for_delta = sender.clone();
                 tokio::select! {
-                    result = provider::stream_chat(
+                    result = provider::stream_chat_with_port(
                         &state.client,
                         &candidate,
                         &entry.model,
                         &messages,
                         cwd,
+                        thread.port,
                         move |text| {
                             append_agent_content(&partial_for_delta, &text);
                             emit(&sender_for_delta, json!({ "type": "delta", "text": text }));
@@ -4401,7 +4952,8 @@ async fn run_route(
             }
             Err(failure) => {
                 if failure.stopped {
-                    let usage = priced_usage(&state, &candidate, &entry.model, failure.usage.map(|usage| *usage)).await;
+                    let usage = priced_usage(&state, &candidate, &entry.model, failure.usage.map(|usage| *usage),
+                    ).await;
                     save_stopped_message(
                         &state,
                         StoppedRun {
@@ -4423,7 +4975,8 @@ async fn run_route(
                 notes.push(format!("{}: {error}", candidate.name));
                 if failure.tools_ran {
                     let now = now_ms();
-                    let usage = priced_usage(&state, &candidate, &entry.model, failure.usage.map(|usage| *usage)).await;
+                    let usage = priced_usage(&state, &candidate, &entry.model, failure.usage.map(|usage| *usage),
+                    ).await;
                     let assistant = StoredMessage {
                         id: Uuid::new_v4().to_string(),
                         role: "assistant".into(),
@@ -4519,6 +5072,7 @@ fn emit(sender: &UnboundedSender<String>, event: Value) {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::process::{Child, Command};
 
     use axum::{
         body::{Body, to_bytes},
@@ -4547,6 +5101,365 @@ mod tests {
         assert!(route_provider(&providers, "cli:claude").is_some());
     }
 
+    #[test]
+    fn models_dev_fixture_prefers_exact_id_then_final_path_segment() {
+        let providers: BTreeMap<String, ModelsDevProvider> = serde_json::from_value(json!({
+            "one": {"models": {
+                "org/model": {"limit": {"context": 8192}, "cost": {"input": 1.0, "output": 2.0}}
+            }},
+            "two": {"models": {
+                "model": {"limit": {"context": 4096}, "cost": {"input": 3.0, "output": 4.0}}
+            }},
+            "three": {"models": {
+                "ambiguous": {"id": "ambiguous", "limit": {"context": 8192}, "cost": {"input": 5.0, "output": 6.0}},
+                "identical": {"canonical_model_id": "identical", "limit": {"context": 16384}, "cost": {"input": 7.0, "output": 8.0}}
+            }},
+            "four": {"models": {
+                "ambiguous": {"id": "ambiguous", "limit": {"context": 4096}, "cost": {"input": 9.0, "output": 10.0}},
+                "identical": {"canonical_model_id": "identical", "limit": {"context": 16384}, "cost": {"input": 7.0, "output": 8.0}}
+            }}
+        }))
+        .expect("models.dev fixture");
+        let catalog = models_dev_catalog(providers);
+        assert_eq!(
+            models_dev_match(&catalog, "org/model").and_then(|metadata| metadata.context_length),
+            Some(8192)
+        );
+        assert_eq!(
+            models_dev_match(&catalog, "provider/model").and_then(|metadata| metadata.context_length),
+            Some(4096)
+        );
+        assert!(models_dev_match(&catalog, "ambiguous").is_none());
+        assert_eq!(
+            models_dev_match(&catalog, "identical").and_then(|metadata| metadata.context_length),
+            Some(16384)
+        );
+    }
+
+    #[tokio::test]
+    async fn local_provider_detection_reads_lmstudio_and_vllm_node_fakes() {
+        use std::io::BufRead;
+        use std::net::TcpListener;
+
+        for port in [1234, 8000] {
+            if TcpListener::bind(("127.0.0.1", port)).is_err() {
+                eprintln!("skipping Node fake-server test: port {port} is already in use");
+                return;
+            }
+        }
+        let script = r#"const http=require('node:http');const port=Number(process.argv[1]);http.createServer((_,res)=>{res.setHeader('content-type','application/json');res.end(JSON.stringify({data:[{id:`fake-${port}`}]}))}).listen(port,()=>process.stdout.write('ready\n'))"#;
+        let mut servers = NodeFakeServers(Vec::new());
+        for port in [1234, 8000] {
+            let mut child = Command::new("node")
+                .arg("-e")
+                .arg(script)
+                .arg(port.to_string())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("start Node fake server");
+            let stdout = child.stdout.take().expect("Node fake server stdout");
+            servers.0.push(child);
+            let readiness = tokio::task::spawn_blocking(move || {
+                let mut ready = String::new();
+                std::io::BufReader::new(stdout)
+                    .read_line(&mut ready)
+                    .map(|_| ready)
+            });
+            let ready = tokio::time::timeout(Duration::from_secs(5), readiness)
+                .await
+                .expect("Node fake server did not become ready")
+                .expect("Node fake server readiness task failed")
+                .expect("read Node fake server readiness");
+            assert_eq!(ready.trim_end(), "ready");
+        }
+        let directory = tempfile::tempdir().expect("data directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let detected = local_providers(State(AppState::test(store))).await.0;
+        for (id, expected) in [("lmstudio", "fake-1234"), ("vllm", "fake-8000")] {
+            let provider = detected.iter().find(|provider| provider.id == id).expect("provider");
+            assert!(provider.running, "{id} was not detected");
+            assert_eq!(provider.models, vec![expected.to_owned()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn project_scripts_round_trip_for_the_canonical_project_path() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let store = Store::open(data.path()).await.expect("store");
+        let app = router(store, vec!["localhost".into()]).expect("API router");
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("project", &project.path().to_string_lossy())
+            .finish();
+        let path = format!("/api/projects/scripts?{query}");
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(&path)
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"setup":"npm install","run":"npm run dev"}).to_string()))
+                    .expect("save project scripts"),
+            )
+            .await
+            .expect("save response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("load project scripts"),
+            )
+            .await
+            .expect("load response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("project scripts body");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).expect("project scripts JSON"),
+            json!({"setup":"npm install","run":"npm run dev"})
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_commands_receive_the_thread_port_environment() {
+        let directory = tempfile::tempdir().expect("project directory");
+        let output = run_project_command_with_timeout(
+            directory.path().to_str().expect("project path"),
+            "printf '%s:%s' \"$CAPRI_PORT\" \"$PORT\"",
+            Some(43123),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("project command");
+        assert_eq!(output, "43123:43123");
+    }
+
+    struct NodeFakeServers(Vec<Child>);
+
+    impl Drop for NodeFakeServers {
+        fn drop(&mut self) {
+            for child in &mut self.0 {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_preview_serves_project_files_and_rejects_escape_paths() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        tokio::fs::write(project.path().join("index.html"), "<h1>preview</h1>")
+            .await
+            .expect("file");
+        let store = Store::open(data.path()).await.expect("store");
+        let thread = Thread::new(
+            "preview".into(),
+            Some(project.path().to_string_lossy().into_owned()),
+            Vec::new(),
+        );
+        store.state.lock().await.threads.push(thread.clone());
+        let app = router(store, vec!["localhost".into()]).expect("API router");
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/threads/{}/raw?path=index.html", thread.id))
+                    .header(axum::http::header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("preview request"),
+            )
+            .await
+            .expect("preview response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/html; charset=utf-8"
+        );
+        let etag = response.headers()[header::ETAG].to_str().expect("etag");
+        assert_eq!(etag, format!("{:x}", Sha256::digest(b"<h1>preview</h1>")));
+        assert_eq!(
+            response.headers()["content-security-policy"],
+            "sandbox allow-scripts"
+        );
+        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        assert_eq!(&body[..], b"<h1>preview</h1>");
+        let escaped = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/threads/{}/raw?path=../outside", thread.id))
+                    .header(axum::http::header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("escape request"),
+            )
+            .await
+            .expect("escape response");
+        assert_eq!(escaped.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn raw_preview_rejects_stale_writes_with_conflict() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        tokio::fs::write(project.path().join("note.txt"), "current")
+            .await
+            .expect("file");
+        let store = Store::open(data.path()).await.expect("store");
+        let thread = Thread::new(
+            "preview".into(),
+            Some(project.path().to_string_lossy().into_owned()),
+            Vec::new(),
+        );
+        store.state.lock().await.threads.push(thread.clone());
+        let app = router(store, vec!["localhost".into()]).expect("API router");
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/threads/{}/raw?path=note.txt", thread.id))
+                    .header(axum::http::header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"content":"stale","expected_etag":"wrong"}).to_string()))
+                    .expect("stale write"),
+            )
+            .await
+            .expect("stale response");
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("conflict body");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).expect("conflict JSON")["error"],
+            "This file changed since you opened it. Reload to see the new version."
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(project.path().join("note.txt"))
+                .await
+                .expect("unchanged file"),
+            "current"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn raw_preview_rejects_symlink_escapes() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let outside = tempfile::tempdir().expect("outside directory");
+        tokio::fs::write(outside.path().join("secret.txt"), "outside")
+            .await
+            .expect("file");
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            project.path().join("escape.txt"),
+        )
+        .expect("symlink");
+        let store = Store::open(data.path()).await.expect("store");
+        let thread = Thread::new(
+            "preview".into(),
+            Some(project.path().to_string_lossy().into_owned()),
+            Vec::new(),
+        );
+        store.state.lock().await.threads.push(thread.clone());
+        let app = router(store, vec!["localhost".into()]).expect("API router");
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/threads/{}/raw?path=escape.txt", thread.id))
+                    .header(axum::http::header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("symlink request"),
+            )
+            .await
+            .expect("symlink response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn raw_preview_put_writes_under_project_and_rejects_escape() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        tokio::fs::write(project.path().join("page.html"), "old")
+            .await
+            .expect("existing file");
+        let store = Store::open(data.path()).await.expect("store");
+        let thread = Thread::new(
+            "preview".into(),
+            Some(project.path().to_string_lossy().into_owned()),
+            Vec::new(),
+        );
+        store.state.lock().await.threads.push(thread.clone());
+        let app = router(store, vec!["localhost".into()]).expect("API router");
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/threads/{}/raw?path=page.html", thread.id))
+                    .header(axum::http::header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "content": "<h1>saved</h1>",
+                            "expected_etag": format!("{:x}", Sha256::digest(b"old"))
+                        })
+                        .to_string(),
+                    ))
+                    .expect("write request"),
+            )
+            .await
+            .expect("write response");
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            tokio::fs::read_to_string(project.path().join("page.html"))
+                .await
+                .expect("saved file"),
+            "<h1>saved</h1>"
+        );
+        let escaped = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!(
+                        "/api/threads/{}/raw?path=../outside.html",
+                        thread.id
+                    ))
+                    .header(axum::http::header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"content":"outside","expected_etag":"stale"}"#,
+                    ))
+                    .expect("escape write request"),
+            )
+            .await
+            .expect("escape write response");
+        assert_eq!(escaped.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn project_url_finds_first_loopback_link_and_normalizes_wildcard_bind() {
+        assert_eq!(
+            first_project_url("listening at http://0.0.0.0:3000/ then http://localhost:4000"),
+            Some("http://localhost:3000/".into()),
+        );
+        assert_eq!(
+            first_project_url("ready https://[::1]:5173/"),
+            Some("https://[::1]:5173/".into()),
+        );
+        assert_eq!(first_project_url("http://example.com:3000"), None);
+        assert_eq!(first_project_url("no server URL"), None);
+    }
+
     #[tokio::test]
     async fn fallback_usage_uses_the_provider_that_answered() {
         let directory = tempfile::tempdir().expect("data directory");
@@ -4555,7 +5468,8 @@ mod tests {
             "backup".into(),
             BTreeMap::from([(
                 "model".into(),
-                ModelPrice { input_per_mtok: 10.0, output_per_mtok: 20.0 },
+                ModelPrice { input_per_mtok: 10.0, output_per_mtok: 20.0,
+                },
             )]),
         );
         let provider = Provider {
@@ -4573,7 +5487,8 @@ mod tests {
             &AppState::test(store),
             &provider,
             "model",
-            Some(Usage { input: 1_000, output: 500, cost: None, billed_input: None }),
+            Some(Usage { input: 1_000, output: 500, cost: None, billed_input: None,
+            }),
         )
         .await
         .expect("priced usage");
@@ -4588,7 +5503,8 @@ mod tests {
             "provider".into(),
             BTreeMap::from([(
                 "model".into(),
-                ModelPrice { input_per_mtok: 1.0, output_per_mtok: 0.0 },
+                ModelPrice { input_per_mtok: 1.0, output_per_mtok: 0.0,
+                },
             )]),
         );
         let provider = Provider {
@@ -4656,6 +5572,7 @@ mod tests {
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            ..AppState::test(store.clone())
         };
 
         assert!(!thread_auto_approve(&state, "thread").await);
@@ -4912,6 +5829,7 @@ mod tests {
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                ..AppState::test(store.clone())
             });
         let response = app
             .oneshot(
@@ -4977,6 +5895,7 @@ mod tests {
             BuiltinTool::ReadFile,
             &serde_json::json!({"path":"../secret.txt"}),
             project.to_str().expect("project path"),
+            None,
         )
         .await;
         assert!(!result.ok);
@@ -5018,6 +5937,7 @@ mod tests {
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                ..AppState::test(store.clone())
             });
         let response = app
             .oneshot(
@@ -5182,6 +6102,7 @@ mod tests {
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                ..AppState::test(store.clone())
             },
             thread,
             vec![RouteEntry {
@@ -5315,6 +6236,7 @@ data: [DONE]
                 approvals: Arc::clone(&approvals),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                ..AppState::test(store.clone())
             },
             thread,
             route,
@@ -5458,6 +6380,7 @@ data: [DONE]
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                ..AppState::test(store.clone())
             },
             thread,
             vec![RouteEntry {
@@ -6053,7 +6976,8 @@ data: [DONE]
         let lock = team_thread_lock(&state, "thread").await;
         let guard = lock.lock().await;
         let mut unshare = tokio::spawn(async move {
-            api_request(app, "PUT", "/api/threads/thread/share", Some(json!({"shared":false})))
+            api_request(app, "PUT", "/api/threads/thread/share", Some(json!({"shared":false})),
+            )
                 .await
         });
         assert!(
@@ -6565,7 +7489,7 @@ data: [DONE]
         let directory = tempfile::tempdir().expect("temporary directory");
         let store = Store::open(directory.path()).await.expect("store");
         let state = AppState {
-            store,
+            store: store.clone(),
             client: reqwest::Client::new(),
             team_client: reqwest::Client::new(),
             team_locks: new_team_thread_locks(),
@@ -6573,6 +7497,7 @@ data: [DONE]
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            ..AppState::test(store.clone())
         };
         let mut notes = Vec::new();
         let tools = agent_toolset(&state, None, Mode::Plan, &mut notes).await;
@@ -6655,6 +7580,7 @@ data: [DONE]
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            ..AppState::test(store.clone())
         };
 
         rewind_bridge_thread(&state, "thread")
@@ -6880,6 +7806,7 @@ data: [DONE]
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            ..AppState::test(store.clone())
         };
         let project = tempfile::tempdir().expect("project directory");
         let project_dir = project.path().to_string_lossy().into_owned();
@@ -7044,6 +7971,7 @@ data: [DONE]
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            ..AppState::test(store.clone())
         };
         let provider = Provider {
             id: "provider".into(),
@@ -7194,6 +8122,7 @@ data: [DONE]
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            ..AppState::test(store.clone())
         };
         let mut notes = Vec::new();
         let toolset = agent_toolset(
@@ -7375,6 +8304,7 @@ data: [DONE]
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            ..AppState::test(store.clone())
         };
         let (sender, _receiver) = mpsc::unbounded_channel();
         run_route(state, thread, route, sender, CancellationToken::new()).await;
@@ -7444,6 +8374,7 @@ data: [DONE]
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            ..AppState::test(store.clone())
         };
         let provider = Provider {
             id: "provider".into(),

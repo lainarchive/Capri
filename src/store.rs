@@ -31,6 +31,8 @@ pub struct State {
     #[serde(default)]
     pub model_prices: BTreeMap<String, BTreeMap<String, ModelPrice>>,
     #[serde(default)]
+    pub project_scripts: BTreeMap<String, ProjectScripts>,
+    #[serde(default)]
     pub voice: VoiceSettings,
     #[serde(default)]
     pub devin: Option<DevinSettings>,
@@ -193,6 +195,18 @@ pub struct ThreadWorktree {
     pub base: String,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ProjectScripts {
+    pub setup: String,
+    pub run: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SetupNotice {
+    pub status: String,
+    pub output: String,
+}
+
 fn enabled_by_default() -> bool {
     true
 }
@@ -264,6 +278,10 @@ pub struct Thread {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<ThreadWorktree>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_notice: Option<SetupNotice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compare_group: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub todos: Vec<TodoItem>,
@@ -288,6 +306,8 @@ impl Thread {
             automation_id: None,
             parent_thread_id: None,
             worktree: None,
+            port: None,
+            setup_notice: None,
             compare_group: None,
             todos: Vec::new(),
             route,
@@ -431,6 +451,28 @@ mod tests {
         let json = serde_json::to_value(view).expect("serialize provider view");
         assert_eq!(json["has_key"], true);
         assert!(json.get("api_key").is_none());
+    }
+
+    #[tokio::test]
+    async fn thread_port_and_project_scripts_persist() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = Store::open(directory.path()).await.expect("open store");
+        let mut thread = Thread::new("worktree".into(), Some("/project/worktree".into()), Vec::new());
+        thread.port = Some(43123);
+        {
+            let mut state = store.state.lock().await;
+            state.project_scripts.insert(
+                "/project".into(),
+                ProjectScripts { setup: "npm install".into(), run: "npm run dev".into() },
+            );
+            state.threads.push(thread);
+            store.save(&state).await.expect("save state");
+        }
+        let reopened = Store::open(directory.path()).await.expect("reopen store");
+        let state = reopened.state.lock().await;
+        assert_eq!(state.threads[0].port, Some(43123));
+        assert_eq!(state.project_scripts["/project"].setup, "npm install");
+        assert_eq!(state.project_scripts["/project"].run, "npm run dev");
     }
 
     #[test]

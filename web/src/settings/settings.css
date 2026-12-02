@@ -188,6 +188,11 @@
 .st-btn:disabled {
   opacity: 0.5;
 }
+.ap-theme-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 /* a button beside a segmented control (Sounds: Play, On/Off) */
 .st-pair {
   display: flex;

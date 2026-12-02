@@ -28,6 +28,7 @@ import {
 import { useNow } from "./useNow";
 import { RunsTab } from "../runs/RunsTab";
 import { NeedsTab, useNeedsCount } from "../needs/NeedsTab";
+import { PreviewTab } from "./PreviewTab";
 import { markTabPicked } from "../chat/parts/PanelButton";
 import "./elsewhere.css";
 import { t as tr } from "../i18n";
@@ -92,6 +93,7 @@ export default function DetailsPanel({ bot, open, onClose }: SlotProps["detailsP
           {open && tab === "schedule" && <ScheduleTab bot={bot} />}
           {open && tab === "worktrees" && <WorktreesTab bot={bot} onOpenDiff={openDiff} />}
           {open && tab === "diff" && <DiffTab bot={bot} path={diffPath} onPick={setDiffPath} />}
+          {open && tab === "preview" && <PreviewTab bot={bot} />}
           {open && tab === "runs" && <RunsTab bot={bot} />}
           {open && tab === "needs" && <NeedsTab bot={bot} />}
         </div>

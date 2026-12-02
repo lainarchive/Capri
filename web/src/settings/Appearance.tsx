@@ -1,12 +1,14 @@
 // Settings > General > Appearance: theme, colour set, bubble style and text size, with a live preview.
 // The choices only change how Capri looks on this computer (saved in localStorage).
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { BACKGROUNDS, importBackground, readCustomBackground } from "../theme/backgrounds";
+import { importVSCodeThemeText, readVSCodeTheme, resetVSCodeTheme, saveVSCodeTheme } from "../theme/vscodeTheme";
 import { useStore, PALETTES, BUBBLE_STYLES, type BubbleStyle, type Layout, type Palette, type TextSize, type Theme } from "../state/store";
 import { Seg } from "../chat/model/Seg";
 import { t, tx, type Key } from "../i18n";
 import { Toggle } from "../pages/kit";
 import { isMacPlatform } from "../lib/power";
+import { usePrefersReducedTransparency } from "../app/theme";
 
 const PALETTE_NAME: Record<Exclude<Palette, "omh" | "tahoe">, Key> = {
   graphite: "look.graphite",
@@ -39,8 +41,12 @@ export function Appearance() {
   const s = useStore();
   const look = s.ui.look;
   const shortcut = isMacPlatform();
+  const systemReduceTransparency = usePrefersReducedTransparency();
+  const themeFile = useRef<HTMLInputElement>(null);
   const [custom, setCustom] = useState(readCustomBackground);
   const [importFailed, setImportFailed] = useState(false);
+  const [themeImported, setThemeImported] = useState(() => !!readVSCodeTheme());
+  const [themeImportError, setThemeImportError] = useState("");
   const tiles = [
     { id: "default", name: t("look.bgDefault"), thumb: null as string | null },
     ...BACKGROUNDS.map((background) => ({ id: background.id, name: t(background.name), thumb: background.thumb as string | null })),
@@ -53,6 +59,16 @@ export function Appearance() {
     if (!ok) return;
     setCustom(readCustomBackground());
     s.setLook({ background: "custom" });
+  };
+  const onThemeImport = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      const ok = importVSCodeThemeText(await file.text(), saveVSCodeTheme);
+      setThemeImportError(ok ? "" : t("look.vscodeThemeError"));
+      if (ok) setThemeImported(!!readVSCodeTheme());
+    } catch {
+      setThemeImportError(t("look.vscodeThemeError"));
+    }
   };
   return (
     <div className="ap" data-testid="appearance">
@@ -111,6 +127,25 @@ export function Appearance() {
             <div className="st-v"><Toggle on={look[key]} label={t(label)} onChange={(on) => s.setLook({ [key]: on })} testId={`look-${key}`} /></div>
           </div>
         ))}
+        <div className="st-row">
+          <div className="st-k">
+            <b>{t("look.reduceTransparency")}</b>
+            <span>{t("look.reduceTransparencyHint")}</span>
+          </div>
+          <div className="st-v"><Toggle on={look.reduceTransparency ?? systemReduceTransparency} label={t("look.reduceTransparency")} onChange={(on) => s.setLook({ reduceTransparency: on })} testId="look-reduceTransparency" /></div>
+        </div>
+        <div className="st-row ap-row-col">
+          <div className="st-k">
+            <b>{t("look.vscodeTheme")}</b>
+            <span>{t("look.vscodeThemeHint")}</span>
+          </div>
+          <div className="ap-theme-actions">
+            <button type="button" className="st-btn" onClick={() => themeFile.current?.click()}>{t("look.vscodeImport")}</button>
+            <button type="button" className="st-btn" disabled={!themeImported} onClick={() => { resetVSCodeTheme(); setThemeImported(false); setThemeImportError(""); }}>{t("look.vscodeReset")}</button>
+            <input ref={themeFile} type="file" accept=".json,application/json" hidden onChange={(event) => { void onThemeImport(event.target.files?.[0]); event.target.value = ""; }} />
+          </div>
+          {themeImportError && <span className="ap-bg-err" role="alert">{themeImportError}</span>}
+        </div>
         <div className="st-row ap-row-col">
           <div className="st-k">
             <b>{t("look.colour")}</b>

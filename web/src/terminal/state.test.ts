@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { addTerminalTab, closePane, closeTerminalTab, getTermPanel, leafName, movePaneFocus, pickTerminalTab, resetTermPanel, ringPane, setPaneCwd, setTerminalCwd, splitPane, toggleTerminal } from "./state";
+import { addTerminalTab, closePane, closeTerminalTab, getTermPanel, leafName, movePaneFocus, pickTerminalTab, resetTermPanel, ringPane, runTerminalCommand, setPaneCwd, setTerminalCwd, splitPane, toggleTerminal } from "./state";
 import { clampPanelH, PANEL_H_DEFAULT, PANEL_H_MIN } from "./Panel";
 
 beforeEach(() => resetTermPanel());
@@ -32,6 +32,15 @@ describe("the terminal panel's state", () => {
     expect(getTermPanel().tabs.map((t) => t.want)).toEqual([null, "/srv/app", null]);
     setTerminalCwd("   ");
     expect(getTermPanel().cwd).toBeNull();
+  });
+
+  it("opens a thread shell at its worktree with its port and one-use saved command", () => {
+    runTerminalCommand("npm run dev", "/srv/app/.worktrees/thread-1", 5178);
+    expect(getTermPanel()).toMatchObject({
+      open: true,
+      mounted: true,
+      tabs: [{ want: "/srv/app/.worktrees/thread-1", port: 5178, panes: [{ want: "/srv/app/.worktrees/thread-1", port: 5178, runLine: "npm run dev" }] }],
+    });
   });
 
   it("closing a tab picks its neighbour; closing the last hides the panel", () => {

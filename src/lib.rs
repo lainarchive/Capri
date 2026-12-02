@@ -26,6 +26,8 @@ pub enum Error {
     #[error("{0}")]
     Busy(String),
     #[error("{0}")]
+    StaleFile(String),
+    #[error("{0}")]
     Upstream(String),
     #[error("Capri's conversation changed — paste the new session ID in Settings > Devin.")]
     ConversationChanged,

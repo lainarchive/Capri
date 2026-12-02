@@ -19,7 +19,7 @@ import { SettingsView } from "./SettingsView";
 import { LocalPluginsPage } from "../pages/LocalPluginsPage";
 import { AutomationsPage } from "../pages/Automations";
 import { AppsPage } from "../apps/AppsPage";
-import { useLookAttributes, useBackground, useThemeAttribute } from "./theme";
+import { useLookAttributes, useBackground, useReducedTransparencyAttribute, useThemeAttribute, useVSCodeTheme } from "./theme";
 import { useShortcuts } from "./shortcuts";
 import { useAsksBadge } from "./badge";
 import { startPower } from "../lib/power";
@@ -44,6 +44,8 @@ export function App() {
   useThemeAttribute(s.ui.theme);
   useLookAttributes(s.ui.look);
   useBackground(s.ui.look.background);
+  useReducedTransparencyAttribute(s.ui.look.reduceTransparency);
+  useVSCodeTheme();
   useShortcuts();
   useAsksBadge();
   const term = useTermPanel();
@@ -60,7 +62,8 @@ export function App() {
   // a new question of this bot turns an open panel to Needs you (a closed one stays closed)
   // the terminal panel's next tab starts in the open thread's folder (the bot's main chat: home)
   const threadCwd = s.ui.view === "chat" && bot && s.ui.thread ? ((s.threads[bot.name] ?? []).find((r) => r.thread === s.ui.thread)?.cwd ?? null) : null;
-  useEffect(() => setTerminalCwd(threadCwd), [threadCwd]);
+  const threadPort = s.ui.view === "chat" && bot && s.ui.thread ? ((s.threads[bot.name] ?? []).find((r) => r.thread === s.ui.thread)?.port ?? null) : null;
+  useEffect(() => setTerminalCwd(threadCwd, threadPort), [threadCwd, threadPort]);
   // `@name` in any chat text opens that bot's chat; the open chat's own bot is not a link
   const current = s.ui.view === "chat" ? s.selectedBot : null;
   const mentions = useMemo<Mentions>(() => {
