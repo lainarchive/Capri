@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useReducer, useState } from "react";
 import { getStore, useStore } from "../state/store";
 import { capriApi } from "../lib/capriApi";
 import { Toggle } from "../pages/kit";
 import { t, type Key } from "../i18n";
 import { refreshBotsAfterProviderMutation } from "../settings/providers/ProvidersPage";
-import { markSetupDone, SETUP_DONE_KEY, SETUP_OPEN_EVENT, shouldAutoShowSetup, type SetupProvider } from "./setup";
+import { markSetupDone, SETUP_DONE_KEY, SETUP_LAST_STEP, SETUP_OPEN_EVENT, setupWizardReducer, shouldAutoShowSetup, type SetupProvider } from "./setup";
 import capriMark from "../assets/capri-mark.png";
 import "./setup.css";
 
@@ -60,8 +60,8 @@ const doneValue = () => {
 
 export function SetupWizard() {
   const s = useStore();
-  const [open, setOpen] = useState(false);
-  const [step, setStep] = useState(0);
+  const [wizard, dispatchWizard] = useReducer(setupWizardReducer, { open: false, step: 0 });
+  const { open, step } = wizard;
   const [providers, setProviders] = useState<SetupProvider[]>([]);
   const [ollama, setOllama] = useState<OllamaStatus | null>(null);
   const [preset, setPreset] = useState("openrouter");
@@ -83,7 +83,6 @@ export function SetupWizard() {
 
   const reloadProviders = async () => setProviders(await capriApi<SetupProvider[]>("GET", "/api/providers"));
   const reset = () => {
-    setStep(0);
     setPreset("openrouter");
     setDraft({
       name: PRESETS[0].name,
@@ -109,13 +108,13 @@ export function SetupWizard() {
       if (!live) return;
       if (providerResult.status === "fulfilled") {
         setProviders(providerResult.value);
-        if (autoOpen && shouldAutoShowSetup(doneValue(), providerResult.value)) setOpen(true);
+        if (autoOpen && shouldAutoShowSetup(doneValue(), providerResult.value)) dispatchWizard("open");
       }
       if (ollamaResult.status === "fulfilled") setOllama(ollamaResult.value);
     };
     const show = () => {
       reset();
-      setOpen(true);
+      dispatchWizard("open");
       void load(false);
     };
     window.addEventListener(SETUP_OPEN_EVENT, show);
@@ -136,7 +135,7 @@ export function SetupWizard() {
 
   const finish = () => {
     markSetupDone();
-    setOpen(false);
+    dispatchWizard("finish");
   };
 
   const choosePreset = (id: string) => {
@@ -342,13 +341,13 @@ export function SetupWizard() {
           )}
         </div>
         <footer className="setup-foot">
-          <button className="setup-secondary" type="button" disabled={step === 0} onClick={() => setStep((current) => Math.max(0, current - 1))}>{t("setup.back")}</button>
-          {step < 4 ? (
+          <button className="setup-secondary" type="button" disabled={step === 0} onClick={() => dispatchWizard("back")}>{t("setup.back")}</button>
+          {step < SETUP_LAST_STEP ? (
             <button
               className="setup-primary"
               type="button"
               disabled={step === 1 && !providerId}
-              onClick={() => setStep((current) => Math.min(4, current + 1))}
+              onClick={() => dispatchWizard("next")}
             >
               {t("setup.next")}
             </button>

@@ -1,5 +1,22 @@
 export const SETUP_DONE_KEY = "capri.setup.done";
 export const SETUP_OPEN_EVENT = "capri:open-setup";
+export const SETUP_LAST_STEP = 4;
+
+export type SetupWizardState = { open: boolean; step: number };
+export type SetupWizardAction = "open" | "finish" | "next" | "back";
+
+export function setupWizardReducer(state: SetupWizardState, action: SetupWizardAction): SetupWizardState {
+  switch (action) {
+    case "open":
+      return { open: true, step: 0 };
+    case "finish":
+      return { ...state, open: false };
+    case "next":
+      return state.step < SETUP_LAST_STEP ? { ...state, step: state.step + 1 } : state;
+    case "back":
+      return { ...state, step: Math.max(0, state.step - 1) };
+  }
+}
 
 export type SetupProvider = {
   id: string;

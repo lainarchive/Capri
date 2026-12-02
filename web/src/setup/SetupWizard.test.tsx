@@ -6,7 +6,7 @@ vi.mock("../lib/capriApi", () => ({ capriApi }));
 vi.mock("../state/store", () => ({ getStore: () => ({ actions: { reloadBots } }) }));
 
 import { connectProviderWithModels } from "./SetupWizard";
-import { markSetupDone, shouldAutoShowSetup } from "./setup";
+import { markSetupDone, setupWizardReducer, shouldAutoShowSetup, type SetupWizardState } from "./setup";
 
 describe("first-run setup", () => {
   beforeEach(() => {
@@ -28,6 +28,16 @@ describe("first-run setup", () => {
     const setItem = vi.fn();
     markSetupDone({ setItem });
     expect(setItem).toHaveBeenCalledWith("capri.setup.done", "1");
+  });
+
+  it("keeps the wizard open from Agents through Done until Finish", () => {
+    const agents: SetupWizardState = { open: true, step: 3 };
+    const done = setupWizardReducer(agents, "next");
+
+    expect(done).toEqual({ open: true, step: 4 });
+    expect(t("setup.done")).toBe("You're set");
+    expect(t("setup.finish")).toBe("Finish");
+    expect(setupWizardReducer(done, "finish")).toEqual({ open: false, step: 4 });
   });
 
   it("creates the provider, refreshes its models and reports the count", async () => {

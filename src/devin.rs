@@ -112,11 +112,33 @@ fn client() -> Result<Client> {
     Ok(Client::builder().timeout(REQUEST_TIMEOUT).build()?)
 }
 
+// Dev builds can target a local fake for UI testing; release builds stay pinned to Devin.
+fn select_api_base(debug_build: bool, env_base: Option<&str>) -> &str {
+    match (debug_build, env_base) {
+        (true, Some(base)) => match reqwest::Url::parse(base) {
+            Ok(url) if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() => base,
+            _ => API_BASE,
+        },
+        _ => API_BASE,
+    }
+}
+
+fn configured_api_base() -> String {
+    let env_base = if cfg!(debug_assertions) {
+        std::env::var("CAPRI_DEVIN_API_BASE").ok()
+    } else {
+        None
+    };
+    select_api_base(cfg!(debug_assertions), env_base.as_deref()).to_owned()
+}
+
 pub async fn list_messages(
     settings: &DevinSettings,
     after: Option<&str>,
 ) -> Result<Messages> {
-    list_messages_at(&client()?, API_BASE, settings, after).await
+    let client = client()?;
+    let base_url = configured_api_base();
+    list_messages_at(&client, &base_url, settings, after).await
 }
 
 async fn list_messages_at(
@@ -157,7 +179,9 @@ async fn list_messages_at(
 }
 
 pub async fn send_message(settings: &DevinSettings, message: &str) -> Result<()> {
-    send_message_at(&client()?, API_BASE, settings, message).await
+    let client = client()?;
+    let base_url = configured_api_base();
+    send_message_at(&client, &base_url, settings, message).await
 }
 
 async fn send_message_at(
@@ -210,6 +234,24 @@ mod tests {
             bot_id: "bot-abc".into(),
             session_id: "devin-xyz".into(),
         }
+    }
+
+    #[test]
+    fn only_debug_builds_select_an_http_devin_api_override() {
+        assert_eq!(
+            select_api_base(true, Some("http://127.0.0.1:8911")),
+            "http://127.0.0.1:8911"
+        );
+        assert_eq!(
+            select_api_base(true, Some("https://devin.test")),
+            "https://devin.test"
+        );
+        assert_eq!(
+            select_api_base(false, Some("http://127.0.0.1:8911")),
+            API_BASE
+        );
+        assert_eq!(select_api_base(true, Some("ftp://127.0.0.1:8911")), API_BASE);
+        assert_eq!(select_api_base(true, None), API_BASE);
     }
 
     fn test_client() -> Client {

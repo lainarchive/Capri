@@ -5,8 +5,9 @@
   display: grid;
   place-items: center;
   padding: 28px;
-  background: rgba(5, 6, 10, 0.48);
-  backdrop-filter: blur(10px);
+  background: rgba(5, 6, 10, 0.18);
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
 }
 
 .setup-card {
@@ -15,12 +16,13 @@
   width: min(560px, 100%);
   max-height: min(760px, calc(100dvh - 56px));
   overflow: hidden;
-  border: 1px solid color-mix(in srgb, var(--line-strong) 70%, transparent);
+  border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 20px;
-  background: color-mix(in srgb, var(--side) 82%, var(--bg) 18%);
+  background: color-mix(in srgb, var(--side) 62%, transparent);
   color: var(--ink);
-  box-shadow: 0 30px 90px rgba(0, 0, 0, 0.48);
-  backdrop-filter: blur(28px) saturate(145%);
+  box-shadow: 0 30px 90px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+  backdrop-filter: blur(28px) saturate(160%);
+  -webkit-backdrop-filter: blur(28px) saturate(160%);
 }
 
 .setup-head,
@@ -80,7 +82,7 @@
 
 .setup-skip,
 .setup-secondary {
-  background: var(--raise);
+  background: color-mix(in srgb, var(--side) 58%, transparent);
 }
 
 .setup-skip:hover,
@@ -166,7 +168,7 @@
   padding: 8px 10px;
   border: 1px solid var(--line);
   border-radius: var(--r-sm);
-  background: color-mix(in srgb, var(--raise) 75%, transparent);
+  background: color-mix(in srgb, var(--side) 58%, transparent);
   color: var(--body);
   font: inherit;
   font-size: 12.5px;
@@ -175,14 +177,14 @@
 
 .setup-layouts button:hover,
 .setup-presets button:hover {
-  background: var(--raise2);
+  background: color-mix(in srgb, var(--raise2) 78%, transparent);
   color: var(--ink);
 }
 
 .setup-layouts button.on,
 .setup-presets button.on {
-  border-color: color-mix(in srgb, var(--accent) 65%, var(--line));
-  background: color-mix(in srgb, var(--accent) 12%, var(--raise));
+  border-color: color-mix(in srgb, var(--accent) 70%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--side));
   color: var(--ink);
 }
 
@@ -231,7 +233,7 @@
   padding: 11px 12px;
   border: 1px solid var(--line-soft);
   border-radius: var(--r-sm);
-  background: var(--raise);
+  background: color-mix(in srgb, var(--side) 58%, transparent);
 }
 
 .setup-connect {
@@ -275,10 +277,15 @@
   cursor: pointer;
 }
 
-.setup-models > button:hover,
-.setup-models > button.on {
+.setup-models > button:hover {
   border-color: var(--line-strong);
-  background: var(--raise2);
+  background: color-mix(in srgb, var(--raise2) 78%, transparent);
+  color: var(--ink);
+}
+
+.setup-models > button.on {
+  border-color: color-mix(in srgb, var(--accent) 70%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--side));
   color: var(--ink);
 }
 
@@ -302,7 +309,7 @@
   padding: 10px 12px;
   border: 1px solid var(--line-soft);
   border-radius: var(--r-sm);
-  background: var(--raise);
+  background: color-mix(in srgb, var(--side) 58%, transparent);
 }
 
 .setup-agent > div {
