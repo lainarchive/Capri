@@ -64,6 +64,15 @@ describe("activityText", () => {
   });
 });
 
+describe("Team thread navigation", () => {
+  it("keeps the first non-team return destination while moving between team threads", () => {
+    let state = reduce(initialState(), { type: "ui.team-thread", id: "A" });
+    state = reduce(state, { type: "ui.team-thread", id: "B" });
+    state = reduce(state, { type: "ui.closeSettings" });
+    expect(state.ui.view).toBe("chat");
+  });
+});
+
 describe("reducer: a full turn", () => {
   it.each(["Tests passed.", ""])("settles a final that Hermes already previewed (%j)", (text) => {
     const bot = "kami";

@@ -2410,7 +2410,7 @@ export function reduce(state: AppState, a: Action): AppState {
     case "ui.devin":
       return { ...state, ui: { ...state.ui, view: "devin", back: backOf(state.ui) } };
     case "ui.team-thread":
-      return { ...state, ui: { ...state.ui, view: "team-thread", teamThread: a.id, back: backOf(state.ui) } };
+      return { ...state, ui: { ...state.ui, view: "team-thread", teamThread: a.id, back: state.ui.view === "team-thread" ? state.ui.back : backOf(state.ui) } };
     case "ui.closeSettings":
       // back to the session the page was opened from, when it is still open; otherwise the chat
       return { ...state, ui: { ...state.ui, view: state.ui.back === "session" && state.ui.session ? "session" : state.ui.back === "devin" ? "devin" : state.ui.back === "team-thread" ? "team-thread" : "chat", back: "chat" } };
