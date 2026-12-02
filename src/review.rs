@@ -116,6 +116,11 @@ struct Hunk {
     new_remaining: u64,
 }
 
+struct ReviewClients<'a> {
+    github: &'a Client,
+    provider: &'a Client,
+}
+
 pub async fn run(args: &[String]) -> Result<()> {
     let args = parse_args(args)?;
     let pull_request = parse_reference(&args.reference)?;
@@ -136,9 +141,12 @@ pub async fn run(args: &[String]) -> Result<()> {
         .timeout(Duration::from_secs(5 * 60))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
+    let clients = ReviewClients {
+        github: &github_client,
+        provider: &provider_client,
+    };
     let review = review_pull(
-        &github_client,
-        &provider_client,
+        &clients,
         github_api_url,
         github_token,
         &pull_request,
@@ -365,8 +373,7 @@ fn valid_repository_part(value: &str) -> bool {
 }
 
 async fn review_pull(
-    github_client: &Client,
-    provider_client: &Client,
+    clients: &ReviewClients<'_>,
     github_api_url: &str,
     github_token: &str,
     pull_request_ref: &PullRequestRef,
@@ -375,14 +382,14 @@ async fn review_pull(
     dry_run: bool,
 ) -> Result<Value> {
     let pull_request = fetch_pull_request(
-        github_client,
+        clients.github,
         github_api_url,
         github_token,
         pull_request_ref,
     )
     .await?;
     let diff = fetch_pull_diff(
-        github_client,
+        clients.github,
         github_api_url,
         github_token,
         pull_request_ref,
@@ -390,7 +397,7 @@ async fn review_pull(
     .await?;
     let messages = review_messages(&pull_request, &diff);
     let reply =
-        provider::stream_chat(provider_client, provider, model, &messages, None, |_| {}).await?;
+        provider::stream_chat(clients.provider, provider, model, &messages, None, |_| {}).await?;
     let review = parse_model_review(&reply)?;
     let (comments, dropped) = validate_comments(review.comments, &diff.files);
     let body = review_body(
@@ -421,7 +428,7 @@ async fn review_pull(
                 pull_request_ref.owner, pull_request_ref.repo, pull_request_ref.number
             ),
         )?;
-        let response = with_github_headers(github_client.post(url), github_token)
+        let response = with_github_headers(clients.github.post(url), github_token)
             .json(&payload)
             .send()
             .await?;
@@ -1039,9 +1046,12 @@ mod tests {
         let (model_url, model, model_server) = mock_model(reply).await;
         let github_client = client();
         let provider_client = client();
+        let clients = ReviewClients {
+            github: &github_client,
+            provider: &provider_client,
+        };
         let review = review_pull(
-            &github_client,
-            &provider_client,
+            &clients,
             &github_url,
             "github-token",
             &parse_reference("owner/repo#42").expect("reference"),
@@ -1107,9 +1117,12 @@ mod tests {
         let (model_url, _, model_server) = mock_model(reply).await;
         let github_client = client();
         let provider_client = client();
+        let clients = ReviewClients {
+            github: &github_client,
+            provider: &provider_client,
+        };
         review_pull(
-            &github_client,
-            &provider_client,
+            &clients,
             &github_url,
             "github-token",
             &parse_reference("owner/repo#42").expect("reference"),
@@ -1139,9 +1152,12 @@ mod tests {
         let (model_url, _, model_server) = mock_model(reply).await;
         let github_client = client();
         let provider_client = client();
+        let clients = ReviewClients {
+            github: &github_client,
+            provider: &provider_client,
+        };
         let review = review_pull(
-            &github_client,
-            &provider_client,
+            &clients,
             &github_url,
             "github-token",
             &parse_reference("owner/repo#42").expect("reference"),
