@@ -6592,32 +6592,29 @@ async fn wrote_files_from_tools(tools: &[ToolRun], project_dir: Option<&str>) ->
             files.push(path);
         }
     }
-    if tools.iter().any(|tool| tool.name == "run_command") {
-        if let Some(project_dir) = project_dir {
-            if let Ok(output) = Command::new("git")
-                .args(["status", "--porcelain=v1", "--untracked-files=all", "-z"])
-                .current_dir(project_dir)
-                .output()
-                .await
+    if tools.iter().any(|tool| tool.name == "run_command")
+        && let Some(project_dir) = project_dir
+        && let Ok(output) = Command::new("git")
+            .args(["status", "--porcelain=v1", "--untracked-files=all", "-z"])
+            .current_dir(project_dir)
+            .output()
+            .await
+        && output.status.success()
+    {
+        let mut records = output.stdout.split(|byte| *byte == 0);
+        while let Some(record) = records.next() {
+            let Some(path) = record.get(3..) else {
+                continue;
+            };
+            let path = String::from_utf8_lossy(path).replace('\\', "/");
+            if !path.is_empty() && !files.contains(&path) {
+                files.push(path);
+            }
+            if record
+                .get(..2)
+                .is_some_and(|status| status.contains(&b'R') || status.contains(&b'C'))
             {
-                if output.status.success() {
-                    let mut records = output.stdout.split(|byte| *byte == 0);
-                    while let Some(record) = records.next() {
-                        let Some(path) = record.get(3..) else {
-                            continue;
-                        };
-                        let path = String::from_utf8_lossy(path).replace('\\', "/");
-                        if !path.is_empty() && !files.contains(&path) {
-                            files.push(path);
-                        }
-                        if record
-                            .get(..2)
-                            .is_some_and(|status| status.contains(&b'R') || status.contains(&b'C'))
-                        {
-                            let _ = records.next();
-                        }
-                    }
-                }
+                let _ = records.next();
             }
         }
     }
