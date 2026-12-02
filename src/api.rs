@@ -6604,18 +6604,33 @@ enum PostTurnResult {
 }
 
 struct GitStatusSnapshot {
+    prefix: Vec<u8>,
     records: Vec<Vec<u8>>,
 }
 
 async fn git_status_snapshot(project_dir: &str) -> Option<GitStatusSnapshot> {
-    let output = Command::new("git")
-        .args(["status", "--porcelain=v1", "--untracked-files=all", "-z"])
-        .current_dir(project_dir)
-        .output()
-        .await
-        .ok()?;
-    output.status.success().then(|| GitStatusSnapshot {
-        records: porcelain_records(&output.stdout),
+    let (prefix, status) = tokio::join!(
+        Command::new("git")
+            .args(["rev-parse", "--show-prefix"])
+            .current_dir(project_dir)
+            .output(),
+        Command::new("git")
+            .args(["status", "--porcelain=v1", "--untracked-files=all", "-z"])
+            .current_dir(project_dir)
+            .output()
+    );
+    let prefix = prefix.ok()?;
+    let status = status.ok()?;
+    if !prefix.status.success() || !status.status.success() {
+        return None;
+    }
+    let mut prefix = prefix.stdout;
+    while prefix.last().is_some_and(|byte| matches!(byte, b'\n' | b'\r')) {
+        prefix.pop();
+    }
+    Some(GitStatusSnapshot {
+        prefix,
+        records: porcelain_records(&status.stdout),
     })
 }
 
@@ -6669,12 +6684,16 @@ async fn wrote_files_from_tools(
         && let Some(project_dir) = project_dir
         && let Some(git_status_at_start) = git_status_at_start
         && let Some(git_status_at_end) = git_status_snapshot(project_dir).await
+        && git_status_at_start.prefix == git_status_at_end.prefix
     {
         for record in git_status_at_end.records {
             if git_status_at_start.records.contains(&record) {
                 continue;
             }
             let Some(path) = record.get(3..) else {
+                continue;
+            };
+            let Some(path) = path.strip_prefix(git_status_at_start.prefix.as_slice()) else {
                 continue;
             };
             let path = String::from_utf8_lossy(path).replace('\\', "/");
@@ -7212,6 +7231,43 @@ mod tests {
         );
         assert!(files.contains(&"created by command.ts".to_owned()));
         assert!(!files.contains(&"pre-dirty.ts".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn run_command_git_paths_are_project_relative_and_inside_nested_projects() {
+        let repository = tempfile::tempdir().expect("repository");
+        let project = repository.path().join("nested/project");
+        std::fs::create_dir_all(&project).expect("nested project");
+        let init = Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(repository.path())
+            .output()
+            .expect("git init");
+        assert!(init.status.success());
+        let project_dir = project.to_string_lossy().into_owned();
+        let git_status_at_start =
+            git_status_snapshot(&project_dir).await.expect("initial git status");
+
+        std::fs::create_dir(project.join("src")).expect("src directory");
+        std::fs::write(project.join("src/inside.ts"), "const inside = true;")
+            .expect("project file");
+        std::fs::write(repository.path().join("outside.ts"), "const outside = true;")
+            .expect("outside file");
+        let tools = vec![ToolRun {
+            id: "run".into(),
+            name: "run_command".into(),
+            args: json!({"command":"generate files"}),
+            ok: true,
+            output: String::new(),
+        }];
+
+        let files = wrote_files_from_tools(
+            &tools,
+            Some(&project_dir),
+            Some(&git_status_at_start),
+        )
+        .await;
+        assert_eq!(files, vec!["src/inside.ts"]);
     }
 
     #[test]
