@@ -376,6 +376,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn raw_route_requires_authentication() {
+        let (app, _directory) = token_test_app().await;
+        let raw_get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/threads/thread-id/raw?path=index.html")
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("raw file request"),
+            )
+            .await
+            .expect("raw file response");
+        assert_eq!(raw_get.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
     async fn bridge_requires_the_launch_token() {
         let (app, _directory) = token_test_app().await;
         let response = app
