@@ -39,12 +39,15 @@ const isLetter = (e: { key: string; code?: string }, letter: string) =>
 export function shortcutFor(
   e: { key: string; code?: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean; isComposing?: boolean; keyCode?: number },
   mac: boolean,
-): { kind: "bot"; index: number } | { kind: "session"; step: 1 | -1 } | { kind: "search" | "details" | "settings" | "stop" | "next-ask" | "graph" | "new-session" | "terminal" } | null {
+  palette = false,
+  missionControl = true,
+): { kind: "bot"; index: number } | { kind: "session"; step: 1 | -1 } | { kind: "search" | "palette" | "mission" | "details" | "settings" | "stop" | "next-ask" | "graph" | "new-session" | "terminal" } | null {
   if (composing(e)) return null;
   // Ctrl+` on every OS: the key left of 1 by where it stands (a Korean or German layout prints another character there)
   if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && (e.code === "Backquote" || (!e.code && e.key === "`"))) return { kind: "terminal" };
   const mod = mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
   if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "g") return { kind: "graph" };
+  if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "m") return missionControl ? { kind: "mission" } : null;
   // ⇧ turns ] into } on US layouts: the physical key decides, else the character
   if (mod && e.shiftKey && !e.altKey) {
     if (e.code === "BracketRight" || e.key === "]" || e.key === "}") return { kind: "session", step: 1 };
@@ -52,7 +55,7 @@ export function shortcutFor(
   }
   if (mod && !e.altKey && !e.shiftKey) {
     if (/^[1-9]$/.test(e.key)) return { kind: "bot", index: Number(e.key) - 1 };
-    if (e.key.toLowerCase() === "k") return { kind: "search" };
+    if (e.key.toLowerCase() === "k") return { kind: palette ? "palette" : "search" };
     if (e.key === ".") return { kind: "details" };
     if (e.key === ",") return { kind: "settings" };
     if (e.key.toLowerCase() === "j") return { kind: "next-ask" };
@@ -139,7 +142,8 @@ export function useShortcuts(): void {
     };
     const onKey = (e: KeyboardEvent) => {
       if (!composing(e) && (isMac() ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) && e.shiftKey && !e.altKey && isLetter(e, "n")) return void (e.preventDefault(), openNewSessionMenu());
-      const hit = shortcutFor(e, isMac());
+      const look = getStore().getState().ui.look;
+      const hit = shortcutFor(e, isMac(), look.commandPalette, look.missionControl);
       if (!hit || hit.kind === "terminal") return;
       if (!SESSIONS_ENTRY && (hit.kind === "new-session" || hit.kind === "session")) return;
       // In a terminal session, Ctrl+<key> belongs to the program (Ctrl+K kills a line); ⌘ on macOS stays ours.
@@ -203,9 +207,13 @@ export function useShortcuts(): void {
         const n = nextAsk(all, s.ui.focusAsk);
         if (n) void a.jumpToAsk(n.bot, n.item.id);
       } else if (hit.kind === "search") {
-        const el = document.querySelector<HTMLInputElement>('[data-testid="bot-search"]');
+        const el = document.querySelector<HTMLInputElement>('[data-testid="bot-search"], [data-testid="codex-search"]');
         el?.focus();
         el?.select();
+      } else if (hit.kind === "palette") {
+        a.setPaletteOpen(true);
+      } else if (hit.kind === "mission") {
+        if (s.ui.look.missionControl) a.openMission();
       } else if (hit.kind === "details") {
         toggleDetails();
       } else if (hit.kind === "settings") {

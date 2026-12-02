@@ -11,7 +11,10 @@ use similar::TextDiff;
 use tokio::fs;
 use uuid::Uuid;
 
-use crate::{Error, Result, store::Store};
+use crate::{
+    Error, Result,
+    store::{ChatMessage, Store},
+};
 
 const DIFF_LINES_MAX: usize = 1200;
 
@@ -166,6 +169,40 @@ pub async fn turn_diff(data_dir: &Path, thread: &str, turn: &str) -> Result<Vec<
         files.push(diff_file(entry, &before, &after));
     }
     Ok(files)
+}
+
+pub async fn transcript_diffs(
+    data_dir: &Path,
+    thread: &str,
+    messages: &[ChatMessage],
+) -> Result<Vec<Vec<serde_json::Value>>> {
+    let mut turns = Vec::new();
+    let mut user = None;
+    let mut assistant = None;
+    for (index, message) in messages.iter().enumerate() {
+        if message.kind.is_some() {
+            continue;
+        }
+        match message.role.as_str() {
+            "user" => {
+                if let (Some(turn), Some(answer)) = (user.take(), assistant.take()) {
+                    turns.push((answer, turn));
+                }
+                user = Some(message.id.clone());
+            }
+            "assistant" => assistant = Some(index),
+            _ => {}
+        }
+    }
+    if let (Some(turn), Some(answer)) = (user, assistant) {
+        turns.push((answer, turn));
+    }
+
+    let mut diffs = vec![Vec::new(); messages.len()];
+    for (answer, turn) in turns {
+        diffs[answer] = turn_diff(data_dir, thread, &turn).await?;
+    }
+    Ok(diffs)
 }
 
 pub async fn undo_turn(
@@ -493,5 +530,69 @@ mod tests {
         .await
         .expect("forced undo");
         assert_eq!(fs::read(project.path().join("file.txt")).await.expect("restored"), b"before");
+    }
+
+    #[tokio::test]
+    async fn transcript_diffs_restore_the_checkpoint_on_the_final_assistant_row() {
+        use crate::store::{ChatMessage, ToolRun};
+
+        let data = tempdir().expect("data directory");
+        let project = tempdir().expect("project directory");
+        let file = project.path().join("menu.js");
+        fs::write(&file, "before\n").await.expect("initial file");
+        let store = Store::open(data.path()).await.expect("store");
+        let snapshot = begin(
+            &store,
+            "thread",
+            "user-turn",
+            Some(&project.path().to_string_lossy()),
+        )
+        .await
+        .expect("checkpoint")
+        .expect("snapshot");
+        fs::write(&file, "after\n").await.expect("changed file");
+        finish(snapshot).await.expect("finish checkpoint");
+
+        let message = |id: &str, role: &str, tools: Vec<ToolRun>| ChatMessage {
+            id: id.into(),
+            role: role.into(),
+            content: String::new(),
+            provider_id: None,
+            provider_name: None,
+            model: None,
+            duration_ms: None,
+            notes: Vec::new(),
+            tools,
+            usage: None,
+            attachments: Vec::new(),
+            images: Vec::new(),
+            changes: Vec::new(),
+            kind: None,
+            created_at: 0,
+        };
+        let messages = vec![
+            message("user-turn", "user", Vec::new()),
+            message(
+                "intermediate",
+                "assistant",
+                vec![ToolRun {
+                    id: "read".into(),
+                    name: "read_file".into(),
+                    args: serde_json::json!({"path":"menu.js"}),
+                    ok: true,
+                    output: String::new(),
+                }],
+            ),
+            message("answer", "assistant", Vec::new()),
+        ];
+
+        let diffs = transcript_diffs(data.path(), "thread", &messages)
+            .await
+            .expect("transcript diffs");
+        assert!(diffs[1].is_empty());
+        assert_eq!(diffs[2].len(), 1);
+        assert_eq!(diffs[2][0]["path"], "menu.js");
+        assert_eq!(diffs[2][0]["added"], 1);
+        assert_eq!(diffs[2][0]["removed"], 1);
     }
 }

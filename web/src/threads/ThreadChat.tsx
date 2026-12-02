@@ -14,8 +14,11 @@ import { threadKey } from "./types";
 import { parseCommands, type AgentCommand } from "../chat/parts/commands";
 import { rowStatus } from "./ThreadTree";
 import { StatusGlyph } from "./StatusGlyph";
+import { TerminalToggle } from "../chat/parts/TerminalToggle";
+import { slots } from "../features";
+import { ThreadReview } from "./ThreadReview";
 
-export function ThreadChat({ bot, thread }: { bot: Bot; thread: string }) {
+export function ThreadChat({ bot, thread, hideHeader = false }: { bot: Bot; thread: string; hideHeader?: boolean }) {
   const s = useStore();
   const key = threadKey(bot.name, thread);
   const chat = s.chats[key];
@@ -35,9 +38,11 @@ export function ThreadChat({ bot, thread }: { bot: Bot; thread: string }) {
   // the thread's chat stands in for a bot in the timeline and composer (its key, the bot's own picture and model)
   const as: Bot = { ...bot, name: key, model: chat?.model || bot.model, running: !!chat?.turn };
   const botCommands = commands?.bot === bot.name ? commands.rows : undefined;
+  const reviewMode = s.ui.look.reviewMode && !!s.ui.reviewMode[key];
+  const Picker = slots.modelPicker;
   return (
     <>
-      <header className="head th-head" data-testid="thread-header">
+      {!hideHeader && <header className="head th-head" data-testid="thread-header">
         <button type="button" className="who-btn" onClick={() => void s.openThread(bot.name, null)} title={bot.display_name} data-testid="thread-back">
           <Avatar bot={bot.name} size={26} />
           <span className="head-title th-head-bot">{bot.display_name}</span>
@@ -49,11 +54,17 @@ export function ThreadChat({ bot, thread }: { bot: Bot; thread: string }) {
         <span className="head-title th-head-title" data-testid="thread-title" title={title}>
           {title}
         </span>
+        {row?.cwd && s.ui.look.reviewMode && <div role="group" aria-label={t("review.mode")} className="thread-mode">
+          <button type="button" aria-pressed={!reviewMode} onClick={() => s.setReviewMode(bot.name, thread, false)}>{t("review.chat")}</button>
+          <button type="button" aria-pressed={reviewMode} onClick={() => s.setReviewMode(bot.name, thread, true)}>{t("review.review")}</button>
+        </div>}
         <div className="head-right">
           <ContextMeter bot={bot} compact />
+          {s.ui.look.layout === "codex" && <TerminalToggle />}
         </div>
-      </header>
+      </header>}
       <div className="pane" data-pane={key} data-testid="thread-chat" data-thread={thread}>
+        {reviewMode && row?.cwd ? <ThreadReview bot={bot.name} thread={thread} /> : <>
         <Timeline
           bot={as}
           face={<Avatar bot={bot.name} size={28} />}
@@ -67,10 +78,16 @@ export function ThreadChat({ bot, thread }: { bot: Bot; thread: string }) {
           }
         />
         <LostTurnBlock bot={bot.name} session={thread} name={bot.display_name} chat={chat} offline={bot.status === "offline"} />
+        </>}
         <Composer
           key={key}
           bot={as}
           voice={bot}
+          modelPicker={Picker ? <Picker bot={bot} chat={chat} session={thread} /> : undefined}
+          threadAccess={{ bot: bot.name, thread }}
+          showModes
+          modeBot={bot.name}
+          modeSession={thread}
           commands={botCommands}
           running={!!chat?.turn}
           asking={selectAsks(s).some((a) => a.bot === key)}
@@ -79,6 +96,12 @@ export function ThreadChat({ bot, thread }: { bot: Bot; thread: string }) {
           offlineText={away ? t("chat.connecting") : undefined}
           onSend={(text) => void s.threadSend(bot.name, thread, text)}
           onSendFiles={(text, files) => s.threadSendWithFiles(bot.name, thread, text, files)}
+          onCompare={(text, routes) => s.compareThreads({
+            bot: bot.name,
+            text,
+            routes,
+            from_thread: thread,
+          })}
           onStop={() => void s.threadInterrupt(bot.name, thread)}
           // `./thread` here opens a sibling thread under the same bot, as it does in the bot's main chat
           onNewThread={bot.status === "offline" ? undefined : (first) => s.newThreadWith(bot.name, first)}

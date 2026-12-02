@@ -46,6 +46,20 @@ describe("a session turn's work", () => {
     expect(t.steps[0].diff).toEqual([file]);
   });
 
+  it("keeps an approval as a visible timeline item beside the folded tool activity", () => {
+    const s = at([
+      { event: "turn.start" },
+      { event: "tool.start", tool_id: "read-1", name: "read_file", detail: "src/main.rs" },
+      { event: "tool.end", tool_id: "read-1", name: "read_file", ok: true, ms: 12 },
+      { event: "approval.request", request_id: "approval-1", title: "Run command?", command: "cargo test", choices: ["once", "deny"] },
+    ]);
+    const items = s.chats[key].items;
+
+    expect(items.map((item) => item.kind)).toEqual(["activity", "approval"]);
+    expect(items[0].kind === "activity" && items[0].turn.steps).toHaveLength(1);
+    expect(items[1]).toMatchObject({ kind: "approval", request_id: "approval-1", command: "cargo test" });
+  });
+
   it("keeps one todo list per turn that each plan event replaces", () => {
     const s = at([
       { event: "turn.start" },

@@ -75,6 +75,12 @@ describe("Settings search: matching and ranking", () => {
     expect(titles("main model")).toEqual(["Main chat model · Kami"]);
     expect(titles("persona", ctx({ bots: [] }))).toEqual([]);
   });
+
+  it("finds the new layout features by their names and aliases", () => {
+    expect(titles("mission control")).toContain("Mission Control · General");
+    expect(titles("review mode")).toContain("Review mode · General");
+    expect(titles("command palette")).toContain("Command palette · General");
+  });
 });
 
 describe("Settings search: only what is shown is offered", () => {
@@ -175,6 +181,8 @@ function labels(text: string): Found[] {
   }
   // a row written out: <div className="st-k"><b>{t("key")}</b>
   add(/className="st-k[^"]*">\s*<b[^>]*>\{t\("([\w.-]+)"\)\}/g);
+  // Appearance switches label the rows through a key/translation-key tuple.
+  add(/\["(?:missionControl|reviewMode|commandPalette)",\s*"([\w.-]+)"\]/g);
   for (const m of text.matchAll(/className="st-k[^"]*">\s*<b[^>]*>\{[^}]*?\?\s*t\("([\w.-]+)"\)\s*:\s*t\("([\w.-]+)"\)\}/g)) {
     out.push({ key: m[1], at: m.index ?? 0, text }, { key: m[2], at: m.index ?? 0, text });
   }

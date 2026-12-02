@@ -1,5 +1,5 @@
 // Header right: the ONE control. `● <Model> | <Reasoning> ⌄` opens a popover with the providers' models
-// and a reasoning control. Changes go to `chat.set_model` for the bot's main chat; when the bridge refuses
+// and a reasoning control. Changes go to `chat.set_model` for this chat; when the bridge refuses
 // (e.g. `unsupported`) the old value stays and a one-line note says to change it in Hermes.
 // The list has a search field (focused on open; Up/Down/Enter pick, Esc closes) and one chip per vendor.
 // A bot Hermes says cannot answer (ready.ts, the chat's connect block) has a gray dot, not the green one.
@@ -20,12 +20,13 @@ import { modelName } from "../../runs/format";
 import { t, tx } from "../../i18n";
 import { composing } from "../../lib/ime";
 import { OPEN_MODEL_PICKER } from "../../lib/modelPickerEvent";
+import { threadKey } from "../../threads/types";
 
 export const slot = "modelPicker";
 
 type Change = { model?: string; provider?: string; reasoning?: string };
 
-export default function ModelPicker({ bot, chat }: SlotProps["modelPicker"]) {
+export default function ModelPicker({ bot, chat, session }: SlotProps["modelPicker"]) {
   const s = useStore();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -115,9 +116,9 @@ export default function ModelPicker({ bot, chat }: SlotProps["modelPicker"]) {
     setNote(null);
     // The store reports a failed request only through lastError: clear it, then look after the call.
     store.dispatch({ type: "error", message: null });
-    await s.setModel(change);
+    await s.setModel(change, bot.name, session);
     const after = store.getState();
-    const c = after.chats[bot.name];
+    const c = after.chats[session ? threadKey(bot.name, session) : bot.name];
     const got: Change = { model: c?.model, provider: c?.provider, reasoning: c?.reasoning };
     const applied = (Object.keys(change) as (keyof Change)[]).every((k) => got[k] === change[k]);
     if (!applied && after.lastError !== null) setNote(after.lastError);
@@ -190,6 +191,7 @@ export default function ModelPicker({ bot, chat }: SlotProps["modelPicker"]) {
         }}
         label={t("mp.title")}
         width={320}
+        side="auto"
         className="mp-pop"
       >
         <div data-testid="model-pop" aria-busy={busy} data-empty={empty || undefined}>

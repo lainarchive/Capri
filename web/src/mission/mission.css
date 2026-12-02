@@ -1,0 +1,17 @@
+.mission { overflow: auto; padding: 24px; color: var(--ink); }
+.mission > header { display: flex; align-items: center; justify-content: space-between; }
+.mission h1 { margin: 0; font-size: 20px; }
+.mission p { color: var(--muted); }
+.mission-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
+.mission-card { min-width: 0; padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--raise); }
+.mission-open { width: 100%; text-align: left; border: 0; background: none; color: inherit; }
+.mission-title,.mission-meta { display: flex; align-items: center; gap: 8px; }
+.mission-title > b { display: -webkit-box; min-width: 0; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-height: 1.35; }
+.mission-meta { margin-top: 8px; color: var(--muted); font-size: 12px; }
+.mission-card p { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.mission-status { flex: none; margin-left: auto; padding: 3px 7px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 10px; line-height: 1.2; }
+.mission-status.running { border-color: var(--accent); color: var(--accent); }
+.mission-status.needs-you { border-color: var(--w4); color: var(--w4); }
+.mission-status.error { border-color: var(--danger); color: var(--danger); }
+.mission-usage { display: flex; align-items: center; gap: 6px; margin-top: 12px; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.mission-usage span:last-child { color: var(--ink); }

@@ -6,8 +6,9 @@ import { Avatar, Pill } from "../../ui";
 import { isMac } from "../../app/shortcuts";
 import { reasoningLabel, reasoningPill } from "../model/levels";
 import { t } from "../../i18n";
-import { PanelButton } from "./PanelButton";
+import { PanelButton, tabPicked } from "./PanelButton";
 import { ContextMeter } from "../ContextMeter";
+import { TerminalToggle } from "./TerminalToggle";
 
 export { reasoningLabel };
 
@@ -23,7 +24,10 @@ export function Header({ bot, chat }: { bot: Bot; chat: Chat | undefined }) {
       <button
         type="button"
         className="who-btn"
-        onClick={() => s.togglePanel()}
+        onClick={() => {
+          if (!s.ui.panelOpen && s.ui.look.layout === "codex" && !tabPicked("codex")) s.setPanelTab("diff");
+          else s.togglePanel();
+        }}
         aria-expanded={s.ui.panelOpen}
         title={t("head.details", { key: isMac() ? "⌘." : "Ctrl+." })}
         data-testid="who"
@@ -33,7 +37,7 @@ export function Header({ bot, chat }: { bot: Bot; chat: Chat | undefined }) {
       </button>
       <div className="head-right" data-testid="head-right">
         <ContextMeter bot={bot} compact />
-        {Picker ? (
+        {s.ui.look.layout === "codex" ? null : Picker ? (
           <Picker bot={bot} chat={chat} />
         ) : (
           <Pill as="span" className="model-pill">
@@ -48,6 +52,7 @@ export function Header({ bot, chat }: { bot: Bot; chat: Chat | undefined }) {
             )}
           </Pill>
         )}
+        {s.ui.look.layout === "codex" && <TerminalToggle />}
         <PanelButton bot={bot} />
       </div>
     </header>

@@ -5,7 +5,7 @@ const {togglePanel, kitty} = vi.hoisted(() => ({togglePanel:vi.fn(), kitty:{on:f
 vi.mock('../sessions/term/engine-input', () => ({programReadsKeys: () => kitty.on}));
 vi.mock('react', async (load) => ({...(await load<typeof import('react')>()), useEffect: (cb: () => unknown) => cb()}));
 vi.mock('./menuClose', () => ({listenMenuClose: () => {}}));
-vi.mock('../state/store', async (load) => ({...(await load<typeof import('../state/store')>()), getStore: () => ({actions:{togglePanel},getState:() => ({ui:{view:'session',session:'s1'}})})}));
+vi.mock('../state/store', async (load) => ({...(await load<typeof import('../state/store')>()), getStore: () => ({actions:{togglePanel},getState:() => ({ui:{view:'session',session:'s1',look:{commandPalette:true,missionControl:true}}})})}));
 afterEach(() => { vi.unstubAllGlobals(); togglePanel.mockClear(); kitty.on = false; });
 
 function key(platform: string, inTerminal: boolean, stopPropagation = vi.fn()) {

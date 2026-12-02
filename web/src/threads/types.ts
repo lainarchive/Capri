@@ -1,6 +1,6 @@
 // Bridge ops and events of threads under a bot (bridge `thread.*`). Kept here, not in lib/protocol.ts, so this lane
 // merges cleanly beside the others; the shapes are the bridge's (omher_bridge.py op_thread_*).
-import type { LostTurn } from "../lib/protocol";
+import type { DiffFile, LostTurn } from "../lib/protocol";
 
 /** One thread as `thread.list` / `thread.create` give it. `thread` is Hermes' stored session id (stable across
  *  restarts); its events arrive tagged `session: <thread>` and land in the store under `fold:<bot>:<thread>`. */
@@ -15,10 +15,15 @@ export interface ThreadRow {
   running: boolean;
   /** An approval or question of it waits (as the bridge saw it). */
   needs: boolean;
+  auto_approve?: boolean;
+  provider?: string;
+  model?: string;
   message_count: number;
   preview?: string;
   /** seconds since epoch of the last thing that happened in it (set by the app as events arrive) */
   last?: number;
+  compare_group?: string | null;
+  worktree?: { repo: string; branch: string; path: string; base: string } | null;
 }
 
 export interface ThreadOpenResult {
@@ -26,7 +31,17 @@ export interface ThreadOpenResult {
   session_id: string;
   title: string;
   cwd: string;
-  messages: { id: string; role: "user" | "assistant"; text: string; ts: number; queued?: boolean }[];
+  messages: {
+    id: string;
+    role: "user" | "assistant";
+    text: string;
+    ts: number;
+    queued?: boolean;
+    duration_ms?: number | null;
+    tools?: { id: string; name: string; args: unknown; ok: boolean; output: string }[];
+    changes?: { path: string; before?: string | null; after: string }[];
+    turn_diffs?: DiffFile[];
+  }[];
   running: boolean;
   /** Turns of this thread Hermes lost in a restart (as `chat.open`'s). */
   lost?: LostTurn[];
@@ -35,13 +50,30 @@ export interface ThreadOpenResult {
   reasoning: string;
   todos?: import("../lib/protocol").PlanItem[];
   mode?: import("../lib/protocol").ChatMode;
+  auto_approve?: boolean;
+  compare_group?: string | null;
+  worktree?: { repo: string; branch: string; path: string; base: string } | null;
+}
+
+export interface GitStatus {
+  branch: string;
+  ahead: number;
+  files: { path: string; status: string; added: number; removed: number }[];
 }
 
 export interface ThreadOps {
-  "thread.create": { params: { bot: string; title?: string; cwd?: string; key?: string }; result: ThreadRow & { model: string; provider: string; reasoning: string } };
+  "thread.create": { params: { bot: string; title?: string; cwd?: string; key?: string; worktree?: boolean }; result: ThreadRow & { model: string; provider: string; reasoning: string } };
   "thread.list": { params: { bot: string }; result: { threads: ThreadRow[] } };
   "thread.open": { params: { bot: string; thread: string }; result: ThreadOpenResult };
-  "thread.remove": { params: { bot: string; thread: string }; result: { thread: string; archived: boolean } };
+  "thread.set_auto_approve": { params: { bot: string; thread: string; auto_approve: boolean }; result: { auto_approve: boolean } };
+  "thread.remove": { params: { bot: string; thread: string }; result: { thread: string; archived: boolean; kept_worktree?: string } };
+  "git.status": { params: { bot: string; thread: string }; result: GitStatus };
+  "git.diff": { params: { bot: string; thread: string; path?: string }; result: { diff: string } };
+  "git.revert": { params: { bot: string; thread: string; path: string }; result: { ok: boolean } };
+  "git.commit": { params: { bot: string; thread: string; message: string }; result: { ok: boolean } };
+  "git.push": { params: { bot: string; thread: string }; result: { compare_url: string | null } };
+  "chat.compare": { params: { bot: string; text: string; project_dir?: string; from_thread?: string; worktree?: boolean; mode?: string; routes: [{ provider: string; model: string }, { provider: string; model: string }] }; result: { threads: ThreadRow[] } };
+  "chat.compare.keep": { params: { bot: string; thread: string }; result: { thread: string; removed: unknown[] } };
   /** The PRs the bot named in its answers in this thread, newest first (at most three), with GitHub's word on each
    *  through the person's own `gh` (BOUNDARY rules 21 and 40). `fresh`: the person pressed Refresh. */
   "thread.prs": { params: { bot: string; thread: string; fresh?: boolean }; result: { prs: unknown[] } };

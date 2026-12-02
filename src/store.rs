@@ -29,6 +29,8 @@ pub struct State {
     #[serde(default)]
     pub model_context_lengths: BTreeMap<String, BTreeMap<String, u64>>,
     #[serde(default)]
+    pub model_prices: BTreeMap<String, BTreeMap<String, ModelPrice>>,
+    #[serde(default)]
     pub voice: VoiceSettings,
 }
 
@@ -93,10 +95,20 @@ pub enum Effort {
     High,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct ModelPrice {
+    pub input_per_mtok: f64,
+    pub output_per_mtok: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Usage {
     pub input: u64,
     pub output: u64,
+    #[serde(default)]
+    pub cost: Option<f64>,
+    #[serde(skip)]
+    pub billed_input: Option<std::num::NonZeroU64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -147,7 +159,17 @@ pub struct Provider {
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub models: Vec<String>,
+    #[serde(default)]
+    pub prices: BTreeMap<String, ModelPrice>,
     pub cli: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ThreadWorktree {
+    pub repo: String,
+    pub branch: String,
+    pub path: String,
+    pub base: String,
 }
 
 fn enabled_by_default() -> bool {
@@ -216,6 +238,10 @@ pub struct Thread {
     pub automation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<ThreadWorktree>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_group: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub todos: Vec<TodoItem>,
     pub route: Vec<RouteEntry>,
@@ -237,6 +263,8 @@ impl Thread {
             agent_id: None,
             automation_id: None,
             parent_thread_id: None,
+            worktree: None,
+            compare_group: None,
             todos: Vec::new(),
             route,
             messages: Vec::new(),
@@ -348,6 +376,7 @@ mod tests {
             base_url: Some("https://example.test/v1".into()),
             api_key: Some("private-key".into()),
             models: vec!["model-a".into()],
+            prices: Default::default(),
             cli: None,
         };
         {

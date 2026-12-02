@@ -127,6 +127,17 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.th-compare-count {
+  flex: none;
+  margin-left: 4px;
+  padding: 1px 5px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--text-muted);
+  font-size: 9px;
+  line-height: 1.4;
+}
 .th-time {
   grid-column: 3;
   grid-row: 1;
@@ -371,6 +382,21 @@
   font-size: 12px;
   color: var(--quiet);
   text-align: center;
+}
+.thread-review {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+}
+.thread-review-error {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  color: var(--quiet);
+  font-size: 12px;
 }
 /* a new thread's one empty line, in the timeline where "Say hi to <bot>" stands in a main chat (it used to sit above
    the composer while "Say hi" stayed at the top: two different empty lines in one view) */

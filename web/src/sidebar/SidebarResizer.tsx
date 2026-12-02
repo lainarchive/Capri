@@ -11,23 +11,25 @@ const el = (id: string) => document.querySelector<HTMLElement>(`[data-testid=${i
 /** A drag handle on the sidebar's right edge. Dragging (or ←/→ with it focused) sets `--side-w` on the window,
  *  which every rule that sizes the sidebar already reads, within [SIDE_MIN, min(SIDE_MAX, window - panel - CHAT_MIN)];
  *  a double click (or Enter) goes back to the usual width (248px). */
-export function SidebarResizer() {
+export function SidebarResizer({ rail = false }: { rail?: boolean }) {
   const [saved, setSaved] = useState<number | null>(readSideWidth);
   const [drag, setDrag] = useState<number | null>(null);
   const [winW, setWinW] = useState(() => window.innerWidth);
   const panel = useSyncExternalStore(onPanelLayout, getLivePanel, getLivePanel);
   const stopDrag = useRef<(() => void) | null>(null);
 
+  const railWidth = rail ? 56 : 0;
+  const defaultWidth = rail ? 220 : SIDE_DEFAULT;
   const panelW = panel.open && !panel.max ? panel.width : 0;
-  const maxW = sideMax(winW, panelW, panel.max);
+  const maxW = sideMax(winW - railWidth, panelW, panel.max);
   const fit = (w: number) => {
     const p = getLivePanel();
-    return clampSide(w, window.innerWidth, p.open && !p.max ? p.width : 0, p.max);
+    return clampSide(w, window.innerWidth - railWidth, p.open && !p.max ? p.width : 0, p.max);
   };
 
-  const width = drag ?? shownSideWidth(saved, winW, panelW, panel.max);
+  const width = drag ?? shownSideWidth(saved, winW - railWidth, panelW, panel.max);
   // Target width (never a mid-transition DOM rect): used for keyboard stepping, aria-valuenow, and PanelResizer sync.
-  const current = width ?? SIDE_DEFAULT;
+  const current = width ?? defaultWidth;
 
   useEffect(() => {
     const on = () => setWinW(window.innerWidth);
@@ -76,7 +78,7 @@ export function SidebarResizer() {
         // the terminals follow the edge on screen; their programs hear the size once, when it is let go
         beginResizeDrag();
         const x0 = e.clientX;
-        const w0 = el("sidebar")?.getBoundingClientRect().width ?? current;
+        const w0 = (el("sidebar") ?? el("codex-sidebar"))?.getBoundingClientRect().width ?? current;
         let last = Math.round(w0);
         let moved = false;
         setDrag(last);

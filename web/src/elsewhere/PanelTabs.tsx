@@ -1,8 +1,10 @@
 // Right panel tabs next to Details: Terminal, Schedule, Worktrees, Diff. Everything here is read-only:
 // the bot runs things, omher shows what it ran and what it changed.
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement } from "react";
-import type { Bot, Routine, TerminalRun, Worktree, WorktreeDiff } from "../lib/protocol";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
+import type { Bot, DiffFile, Routine, TerminalRun, Worktree, WorktreeDiff } from "../lib/protocol";
 import { getStore, useStore } from "../state/store";
+import { changedFiles } from "../chat/changedFiles";
+import { DiffView } from "../chat/activity/Work";
 import { shortTime } from "../app/time";
 import { t, tx, type Key } from "../i18n";
 import { SourceIcon, Spinner } from "../ui";
@@ -12,7 +14,7 @@ import { loadTrees } from "./trees";
 import { HandoverCard, handBots, type HandoverFrom } from "../handover/HandoverCard";
 import { SessionMenu, MENU_W_PX, menuHeight } from "../sessions/SessionsSection";
 import { NEEDS_ICON } from "../needs/NeedsTab";
-import { threadKey } from "../threads/types";
+import { threadKey, type GitStatus } from "../threads/types";
 import "./panel.css";
 
 export type PanelTab = "details" | "terminal" | "schedule" | "worktrees" | "diff" | "runs" | "needs";
@@ -310,6 +312,26 @@ export function shouldWaitForWorktrees(data: { worktrees: Worktree[] } | null, s
   return !data && !session;
 }
 
+export function usesGitWorkspace(layout: string): boolean {
+  return layout === "codex" || layout === "rail";
+}
+
+export function preferStoredTurnFiles<T>(reviewFiles: T[], storedFiles?: T[]): T[] {
+  return reviewFiles.length ? reviewFiles : storedFiles ?? [];
+}
+
+export function gitStatusRefreshToken(chat?: {
+  turn?: { id: string; steps: { diff?: unknown[] }[] } | null;
+  lastTurn?: { id: string } | null;
+}): string {
+  const diffEvents = chat?.turn?.steps.filter((step) => !!step.diff?.length).length ?? 0;
+  return `${diffEvents}:${chat?.turn?.id ?? ""}:${chat?.lastTurn?.id ?? ""}`;
+}
+
+export function ReviewEmptyState() {
+  return <div className="pn-empty">{t("pn.noChangesYet")}</div>;
+}
+
 function Refresh({ onClick }: { onClick: () => void }) {
   return (
     <button type="button" className="pn-ref" onClick={onClick} title={t("pn.refresh")} aria-label={t("pn.refresh")}>
@@ -517,9 +539,24 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
   const target = path ?? trees.data?.worktrees[0]?.path ?? null;
   const session = store.ui.thread;
   const chat = store.chats[session ? threadKey(bot.name, session) : bot.name];
+  const review = store.ui.reviewTurn
+    ? [chat?.turn, chat?.lastTurn, ...(chat?.items ?? []).flatMap((item) => item.kind === "activity" ? [item.turn] : [])]
+        .find((turn) => turn?.id === store.ui.reviewTurn)
+    : undefined;
+  const reviewFiles = review ? changedFiles(review) : [];
+  const gitWorkspace = usesGitWorkspace(store.ui.look.layout);
+  const git = useLoad(`git:${gitWorkspace ? "codex" : "off"}:${bot.name}:${chat?.sessionId ?? ""}:${gitStatusRefreshToken(chat)}`, () =>
+    gitWorkspace
+      ? chat?.sessionId
+        ? store.threadGitStatus(bot.name, chat.sessionId)
+        : Promise.reject(new Error("No open thread"))
+      : Promise.resolve(null),
+  );
+  const [compareUrl, setCompareUrl] = useState<string | null>(null);
   const diff = useLoad(`d:${bot.name}:${target ?? ""}:${chat?.sessionId ?? ""}`, () =>
     act().panelDiff(bot.name, target ?? undefined, chat?.sessionId ?? undefined),
   );
+  const turnFiles = preferStoredTurnFiles(reviewFiles, diff.data?.turn_files);
   const lines = useMemo(() => (diff.data?.patch ?? "").split("\n"), [diff.data]);
   const fresh = useMemo(() => (diff.data?.files ?? []).filter((f) => f.untracked), [diff.data]);
   const [undoError, setUndoError] = useState("");
@@ -543,6 +580,44 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
       }
     }
   };
+  if (gitWorkspace) {
+    if (!chat?.sessionId) return <div className="pn-body" data-testid="panel-diff"><ReviewEmptyState /></div>;
+    return (
+      <div className="pn-body" data-testid="panel-diff">
+        {turnFiles.length > 0 && (
+          <section className="pn-turn-diff" data-testid="turn-diff" data-turn={review?.id ?? diff.data?.turn_id}>
+            <div className="pn-sec">
+              {t("pn.turnChanges")}
+              <span>{turnFiles.length === 1 ? t("pn.file1") : t("pn.files", { n: turnFiles.length })}</span>
+            </div>
+            <DiffView files={turnFiles} />
+          </section>
+        )}
+        {git.data ? (
+          <GitWorkspace
+            status={git.data}
+            compareUrl={compareUrl}
+            onRevert={async (file) => {
+              if (!chat.sessionId || !window.confirm(t("pn.confirmRevert", { file }))) return;
+              await act().threadGitRevert(bot.name, chat.sessionId, file);
+              git.reload();
+            }}
+            onCommit={async (message) => {
+              if (!chat.sessionId) return;
+              await act().threadGitCommit(bot.name, chat.sessionId, message);
+              git.reload();
+            }}
+            onPush={async () => {
+              if (!chat.sessionId) return;
+              const result = await act().threadGitPush(bot.name, chat.sessionId);
+              setCompareUrl(result.compare_url);
+            }}
+          />
+        ) : <Loading error={git.error} />}
+        <div className="pn-foot">{t("pn.foot", { bot: bot.display_name })}</div>
+      </div>
+    );
+  }
   if (shouldWaitForWorktrees(trees.data, chat?.sessionId)) return <Loading error={trees.error} />;
   if (!target && !chat?.sessionId) return <div className="pn-empty">{t("pn.noTrees", { bot: bot.display_name })}</div>;
   const d = diff.data;
@@ -564,7 +639,15 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
         <Loading error={diff.error} />
       ) : (
         <>
-          {d.turn_files && (
+          {reviewFiles.length > 0 ? (
+            <section className="pn-turn-diff" data-testid="turn-diff" data-turn={review?.id}>
+              <div className="pn-sec">
+                {t("pn.turnChanges")}
+                <span>{reviewFiles.length === 1 ? t("pn.file1") : t("pn.files", { n: reviewFiles.length })}</span>
+              </div>
+              <DiffView files={reviewFiles} />
+            </section>
+          ) : d.turn_files && (
             <section className="pn-turn-diff" data-testid="turn-diff">
               <div className="pn-sec">
                 {t("pn.turnChanges")}
@@ -593,8 +676,8 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
               {d.files.reduce((a, f) => a + f.del, 0)}
             </span>
           </div>
-          {d.files.length === 0 && <div className="pn-empty">{t("pn.nothing")}</div>}
-          {fresh.length > 0 && (
+          {d.files.length === 0 && <div className="pn-empty">{d.scope === "turn" ? t("pn.noChangesYet") : t("pn.nothing")}</div>}
+          {!gitWorkspace && fresh.length > 0 && (
             <div className="pn-new" data-testid="panel-diff-untracked">
               <div className="df-f">
                 {t("pn.untracked")}
@@ -607,7 +690,7 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
               ))}
             </div>
           )}
-          <div className="pn-diff" data-testid="panel-diff-patch">
+          {!gitWorkspace && <div className="pn-diff" data-testid="panel-diff-patch">
             {lines.map((l, i) => {
               const file = /^diff --git (?:"a\/.*"|a\/.+?) (?:"b\/(.*)"|b\/(.+))$/.exec(l);
               if (file) {
@@ -632,11 +715,132 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
                 </div>
               );
             })}
-          </div>
+          </div>}
           {d.truncated && <div className="pn-empty">{t("pn.truncated")}</div>}
           <div className="pn-foot">{t("pn.foot", { bot: bot.display_name })}</div>
         </>
       )}
     </div>
+  );
+}
+
+export function GitWorkspace({
+  status,
+  compareUrl,
+  onRevert,
+  onCommit,
+  onPush,
+  selectedPath,
+  fileDiff,
+  onSelectFile,
+  reviewLayout = false,
+}: {
+  status: GitStatus;
+  compareUrl: string | null;
+  onRevert: (path: string) => void | Promise<void>;
+  onCommit: (message: string) => void | Promise<void>;
+  onPush: () => void | Promise<void>;
+  selectedPath?: string | null;
+  fileDiff?: DiffFile | null;
+  onSelectFile?: (path: string) => void;
+  reviewLayout?: boolean;
+}) {
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const run = async (action: () => void | Promise<void>) => {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try { await action(); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
+    finally { setBusy(false); }
+  };
+  const totals = status.files.reduce((sum, file) => ({ added: sum.added + file.added, removed: sum.removed + file.removed }), { added: 0, removed: 0 });
+  const statusCode = (value: string) => value.includes("?") ? "?" : value.includes("A") ? "A" : value.includes("D") ? "D" : value.includes("M") ? "M" : value.trim().slice(0, 1) || "M";
+  const actions = (compact = false) => <>
+    <input
+      className={`git-commit-message${compact ? " compact" : ""}`}
+      value={message}
+      placeholder={t("pn.commitMessage")}
+      aria-label={t("pn.commitMessage")}
+      onChange={(event) => setMessage(event.target.value)}
+      data-testid="git-commit-message"
+    />
+    <button type="button" className="codex-chip" disabled={!message.trim() || busy || !status.files.length} onClick={() => void run(async () => { await onCommit(message.trim()); setMessage(""); })} data-testid="git-commit">
+      {t("pn.commit")}
+    </button>
+    <button type="button" className="codex-chip" disabled={busy} onClick={() => void run(onPush)} data-testid="git-push">{t("pn.push")}</button>
+    {compareUrl && <a className="git-compare-link" href={compareUrl} target="_blank" rel="noreferrer">{t("pn.compareGitHub")}</a>}
+  </>;
+  const renderFiles = (files: GitStatus["files"]) => files.map((file) => (
+    <div key={file.path} className={`git-file${selectedPath === file.path ? " selected" : ""}`} data-testid="git-workspace-file">
+      <button type="button" className="git-file-select" disabled={!onSelectFile} aria-expanded={selectedPath === file.path} onClick={() => onSelectFile?.(file.path)} title={file.path}>
+        <span className={`git-status git-status-${statusCode(file.status)}`}>{statusCode(file.status)}</span>
+        <span className="git-file-path">{file.path.split("/").at(-1)}</span>
+        <span className="git-file-counts"><i>+{file.added}</i> <i>−{file.removed}</i></span>
+      </button>
+      <button type="button" className="git-revert" title={t("pn.revert")} aria-label={`${t("pn.revert")} ${file.path}`} disabled={busy} onClick={() => void run(() => onRevert(file.path))}>
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 5.5H9a3.5 3.5 0 0 1 0 7H7" /><path d="m6.5 2.5-3 3 3 3" /></svg>
+      </button>
+      {!reviewLayout && selectedPath === file.path && fileDiff && <DiffView files={[fileDiff]} />}
+    </div>
+  ));
+  type Directory = { folders: Map<string, Directory>; files: GitStatus["files"] };
+  const tree: Directory = { folders: new Map(), files: [] };
+  for (const file of status.files) {
+    const parts = file.path.split("/");
+    let directory = tree;
+    for (const folder of parts.slice(0, -1)) {
+      let child = directory.folders.get(folder);
+      if (!child) {
+        child = { folders: new Map(), files: [] };
+        directory.folders.set(folder, child);
+      }
+      directory = child;
+    }
+    directory.files.push(file);
+  }
+  const renderTree = (directory: Directory, parent = ""): ReactNode => <>
+    {Array.from(directory.folders.entries()).map(([folder, child]) => {
+      const path = parent ? `${parent}/${folder}` : folder;
+      return <details key={path} open={!!selectedPath && (selectedPath === path || selectedPath.startsWith(`${path}/`))}>
+        <summary>{folder}</summary><div className="pn-tree-indent">{renderTree(child, path)}</div>
+      </details>;
+    })}
+    {renderFiles(directory.files)}
+  </>;
+  const files = onSelectFile ? renderTree(tree) : renderFiles(status.files);
+  if (reviewLayout) return (
+    <section className="git-review" data-testid="git-workspace">
+      <header className="git-review-head">
+        <span className="codex-chip git-branch">{status.branch}</span>
+        <span>{t("pn.files", { n: status.files.length })} <i>+{totals.added}</i> <i>−{totals.removed}</i></span>
+        {actions(true)}
+      </header>
+      {error && <div className="git-error" role="alert">{error}</div>}
+      <div className="git-review-grid">
+        <nav className="git-review-tree" aria-label={t("pn.workspaceChanges")}>{files}</nav>
+        <div className="git-review-diff" data-testid="review-file-diff">
+          {fileDiff ? <DiffView files={[fileDiff]} /> : <div className="pn-empty">{t("pn.noChangesYet")}</div>}
+        </div>
+      </div>
+    </section>
+  );
+  return (
+    <section className="git-workspace" data-testid="git-workspace">
+      <div className="pn-sec">
+        {t("pn.workspaceChanges")}
+        <span>
+          {status.files.length === 1 ? t("pn.file1") : t("pn.files", { n: status.files.length })} · <i>+{totals.added}</i> <i>−{totals.removed}</i>
+        </span>
+      </div>
+      {status.files.length === 0 ? <div className="pn-empty">{t("pn.noChangesYet")}</div> : files}
+      {error && <div className="git-error" role="alert">{error}</div>}
+      <footer className="git-workspace-footer">
+        <span className="codex-chip git-branch">{status.branch}</span>
+        {actions()}
+      </footer>
+    </section>
   );
 }

@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import { RestartAction, RestartLine } from "../../sidebar/RestartLine";
 import type { Bot } from "../../lib/protocol";
-import { answerSlot, answerSoFar, askOpen, selectTimeline, turnHasActivity, useStore, type TimelineItem } from "../../state/store";
+import { answerSlot, answerSoFar, askOpen, selectTimeline, turnHasActivity, useStore, type TimelineItem, type Turn } from "../../state/store";
 import { slots } from "../../features";
 import { dayLabel, hhmm, sameDay } from "../../app/time";
 import { Bubble } from "./Bubble";
@@ -26,6 +26,8 @@ import { t } from "../../i18n";
 import { Avatar } from "../../ui";
 import { isMac } from "../../app/shortcuts";
 import { JumpPill, PinnedOwn, useTimelineNav } from "./TimelineJump";
+import { changedFileCounts, changedFiles } from "../changedFiles";
+import { DiffView } from "../activity/Work";
 
 /** A time label goes in when the day changes, or after a quiet gap within the same day. */
 const GAP = 30 * 60;
@@ -38,6 +40,51 @@ function divider(prev: TimelineItem | undefined, cur: TimelineItem): string | nu
 
 /** A bot bubble right above: the next bot bubble keeps the indent but not the face (one face per run). */
 const botSpoke = (it?: TimelineItem) => it?.kind === "progress" || (it?.kind === "assistant" && !it.command);
+
+function changedTurnForAnswer(items: TimelineItem[], answer: MessageItem, at: number): Turn | undefined {
+  const before = items.slice(0, at);
+  const lastUserAt = answer.turnId
+    ? -1
+    : before.reduce((last, item, index) => item.kind === "user" ? index : last, -1);
+  const activity = before.slice(lastUserAt + 1).filter((item) => item.kind === "activity");
+  const turn = answer.turnId
+    ? activity.find((item) => item.turn.id === answer.turnId)?.turn
+    : activity.at(-1)?.turn;
+  if (!turn?.endedAt || changedFiles(turn).length === 0) return undefined;
+  if (answer.turnId) {
+    const answers = items.filter((item) => item.kind === "assistant" && item.turnId === turn.id && !item.previewOnly);
+    if (answers.at(-1)?.id !== answer.id) return undefined;
+  }
+  return turn;
+}
+
+export function ChangedFilesCard({ turn }: { turn: Turn }) {
+  const s = useStore();
+  const files = changedFiles(turn);
+  const counts = changedFileCounts(files);
+  return (
+    <section className="codex-changed-files" data-testid="changed-files-card">
+      <div className="codex-changed-head">
+        <div className="codex-changed-counts">
+          <strong>{t(counts.files === 1 ? "codex.changedFileOne" : "codex.changedFiles", { n: counts.files })}</strong>
+          <span className="codex-added">+{counts.added}</span>
+          <span className="codex-removed">−{counts.removed}</span>
+        </div>
+        <button type="button" onClick={() => s.setPanelTab("diff", turn.id)}>{t("codex.review")}</button>
+      </div>
+      {files.map((file) => (
+        <details key={file.path} className="codex-file">
+          <summary title={file.path}>
+            <span>{file.path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || file.path}</span>
+            <span className="codex-added">+{file.added ?? 0}</span>
+            <span className="codex-removed">−{file.removed ?? 0}</span>
+          </summary>
+          <DiffView files={[file]} />
+        </details>
+      ))}
+    </section>
+  );
+}
 
 /** `face` stands in for the bot's picture beside its bubbles and the typing bubble (a SESSIONS chat: its
  *  agent's mark). Pass a stable element (useMemo): the bubbles are memoized on it. */
@@ -177,10 +224,12 @@ export function Timeline({
               {!it.previewOnly && afterAnswer?.(it)}
             </>
           );
+        const changedTurn = s.ui.look.layout === "codex" && !it.previewOnly ? changedTurnForAnswer(items, it, at) : undefined;
         return (
           <>
             <Bubble item={it} bot={bot.name} face={!botSpoke(prev)} faceEl={face} quote={quoteFor(items, at)} onQuote={showMessage} speak={speak} passive={it.previewOnly} />
             {!it.previewOnly && afterAnswer?.(it)}
+            {changedTurn && <ChangedFilesCard turn={changedTurn} />}
           </>
         );
       case "activity": {

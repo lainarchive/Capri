@@ -22,14 +22,18 @@ export function useResolvedTheme(theme: Theme): "dark" | "light" {
   return resolveTheme(theme);
 }
 
-/** Writes the look (colour set, bubble style, text size) to <html data-palette|data-bubbles|data-text>. */
+/** Writes the look to the matching <html> data attributes. */
+export function applyLookAttributes(root: { dataset: DOMStringMap }, look: Look) {
+  root.dataset.palette = look.palette;
+  root.dataset.bubbles = look.bubbles;
+  root.dataset.text = look.text;
+  root.dataset.layout = look.layout;
+}
+
 export function useLookAttributes(look: Look) {
   useEffect(() => {
-    const d = document.documentElement.dataset;
-    d.palette = look.palette;
-    d.bubbles = look.bubbles;
-    d.text = look.text;
-  }, [look.palette, look.bubbles, look.text]);
+    applyLookAttributes(document.documentElement, look);
+  }, [look.palette, look.bubbles, look.text, look.layout]);
 }
 
 /** Writes the resolved theme to <html data-theme>; "system" follows the OS live. */

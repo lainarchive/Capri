@@ -11,7 +11,7 @@ use serde_json::Value;
 use tokio::{io::AsyncReadExt, process::Command};
 use url::Url;
 
-use crate::store::{Effort, Image, Provider, Usage};
+use crate::store::{Effort, Image, ModelPrice, Provider, Usage};
 use crate::{Error, Result, command_path::resolve_executable};
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -30,6 +30,7 @@ pub struct ProviderView {
     pub base_url: Option<String>,
     pub has_key: bool,
     pub models: Vec<String>,
+    pub prices: BTreeMap<String, ModelPrice>,
     pub cli: Option<String>,
     pub available: bool,
 }
@@ -44,6 +45,7 @@ impl ProviderView {
             base_url: provider.base_url.clone(),
             has_key: provider.api_key.is_some(),
             models: provider.models.clone(),
+            prices: provider.prices.clone(),
             cli: provider.cli.clone(),
             available,
         }
@@ -191,6 +193,7 @@ pub fn cli_providers() -> Vec<(Provider, bool)> {
                     base_url: None,
                     api_key: None,
                     models: vec!["default".into()],
+                    prices: Default::default(),
                     cli: Some(preset.id.into()),
                 },
                 available,
@@ -221,13 +224,13 @@ pub fn view(provider: &Provider) -> ProviderView {
 pub async fn fetch_models(client: &reqwest::Client, provider: &Provider) -> Result<Vec<String>> {
     fetch_models_with_context(client, provider)
         .await
-        .map(|(models, _)| models)
+        .map(|(models, _, _)| models)
 }
 
 pub async fn fetch_models_with_context(
     client: &reqwest::Client,
     provider: &Provider,
-) -> Result<(Vec<String>, std::collections::BTreeMap<String, u64>)> {
+) -> Result<(Vec<String>, BTreeMap<String, u64>, BTreeMap<String, ModelPrice>)> {
     let base = provider
         .base_url
         .as_deref()
@@ -235,7 +238,7 @@ pub async fn fetch_models_with_context(
     let path = match provider.kind {
         ProviderKind::Openai => "models",
         ProviderKind::Anthropic => "v1/models",
-        ProviderKind::Cli => return Ok((vec!["default".into()], BTreeMap::new())),
+        ProviderKind::Cli => return Ok((vec!["default".into()], BTreeMap::new(), BTreeMap::new())),
     };
     let url = endpoint(base, path)?;
     let mut request = client.get(url);
@@ -275,11 +278,15 @@ pub async fn fetch_models_with_context(
         .ok_or_else(|| Error::Upstream("Provider returned an invalid models response.".into()))?;
     let mut models = Vec::new();
     let mut context_lengths = std::collections::BTreeMap::new();
+    let mut prices = BTreeMap::new();
     for model in data {
         let Some(id) = model.get("id").and_then(Value::as_str) else {
             continue;
         };
         models.push(id.to_owned());
+        if let Some(price) = parse_model_price(model) {
+            prices.insert(id.to_owned(), price);
+        }
         if let Some(length) = model
             .get("context_length")
             .and_then(Value::as_u64)
@@ -292,7 +299,31 @@ pub async fn fetch_models_with_context(
             context_lengths.insert(id.to_owned(), length);
         }
     }
-    Ok((models, context_lengths))
+    Ok((models, context_lengths, prices))
+}
+
+pub fn parse_model_price(model: &Value) -> Option<ModelPrice> {
+    let parse = |path: &str| {
+        model.pointer(path).and_then(Value::as_str)?.parse::<f64>().ok()
+            .filter(|price| price.is_finite() && *price >= 0.0)
+            .map(|price| price * 1_000_000.0)
+    };
+    Some(ModelPrice {
+        input_per_mtok: parse("/pricing/prompt")?,
+        output_per_mtok: parse("/pricing/completion")?,
+    })
+}
+
+pub fn model_price(
+    provider: &Provider,
+    model: &str,
+    fetched: Option<&BTreeMap<String, ModelPrice>>,
+) -> Option<ModelPrice> {
+    provider
+        .prices
+        .get(model)
+        .copied()
+        .or_else(|| fetched.and_then(|prices| prices.get(model).copied()))
 }
 
 pub async fn stream_chat(
@@ -613,6 +644,8 @@ impl UsageAccumulator {
         (self.input.is_some() || self.output.is_some()).then_some(Usage {
             input: self.input.unwrap_or_default(),
             output: self.output.unwrap_or_default(),
+            cost: None,
+            billed_input: None,
         })
     }
 }
@@ -1681,6 +1714,39 @@ fn parse_anthropic_sse_chunks(chunks: &[&[u8]]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn openrouter_prices_parse_strings_missing_values_and_free_models() {
+        let parsed = parse_model_price(&json!({"pricing":{"prompt":"0.000001","completion":"0.0000042"}}))
+            .expect("complete pricing");
+        assert!((parsed.input_per_mtok - 1.0).abs() < f64::EPSILON);
+        assert!((parsed.output_per_mtok - 4.2).abs() < 1e-12);
+        assert_eq!(
+            parse_model_price(&json!({"pricing":{"prompt":"0","completion":"0"}})),
+            Some(ModelPrice { input_per_mtok: 0.0, output_per_mtok: 0.0 })
+        );
+        assert_eq!(parse_model_price(&json!({"pricing":{"prompt":"0.1"}})), None);
+        assert_eq!(parse_model_price(&json!({"pricing":{"prompt":0.1,"completion":"0.1"}})), None);
+    }
+
+    #[test]
+    fn manual_model_price_overrides_the_fetched_price() {
+        let provider = Provider {
+            id: "openrouter".into(),
+            kind: ProviderKind::Openai,
+            name: "OpenRouter".into(),
+            enabled: true,
+            base_url: None,
+            api_key: None,
+            models: Vec::new(),
+            prices: BTreeMap::from([("model".into(), ModelPrice { input_per_mtok: 4.0, output_per_mtok: 8.0 })]),
+            cli: None,
+        };
+        let fetched = BTreeMap::from([("model".into(), ModelPrice { input_per_mtok: 1.0, output_per_mtok: 2.0 })]);
+        assert_eq!(model_price(&provider, "model", Some(&fetched)), provider.prices.get("model").copied());
+    }
+
     #[test]
     fn custom_endpoint_prefixes_are_preserved() {
         assert_eq!(

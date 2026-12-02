@@ -9,7 +9,7 @@ import { threadKey, THREADS_SHOWN, type ThreadRow } from "./types";
 
 let current: AppState = initialState();
 vi.mock("../state/store", async (orig) => ({ ...(await orig<typeof import("../state/store")>()), useStore: () => current }));
-const { hiddenThreadUnread, shownThreads, ThreadTree } = await import("./ThreadTree");
+const { collapseCompareGroups, hiddenThreadUnread, shownThreads, ThreadTree } = await import("./ThreadTree");
 
 const T0 = 1_800_000_000_000;
 const ev = (s: AppState, e: BridgeEvent) => reduce(s, { type: "event", ev: e, now: T0 } as Action);
@@ -89,5 +89,18 @@ describe("delegated child threads", () => {
     const state = reduce(initialState(), { type: "threads", bot: "kami", threads: [child, other, parent] } as Action);
     expect(rowHtml(tree(state, true), "child")).toContain('class="th-row th-child');
     expect(rowHtml(tree(state, true), "child")).toContain('aria-level="3"');
+  });
+});
+
+describe("comparison threads", () => {
+  it("shows one row with a two-model badge and keeps the currently open member", () => {
+    const first = { ...row("compare-a"), compare_group: "compare" };
+    const second = { ...row("compare-b"), compare_group: "compare" };
+    expect(collapseCompareGroups([first, second], null).map((item) => item.thread)).toEqual(["compare-a"]);
+    expect(collapseCompareGroups([first, second], "compare-b").map((item) => item.thread)).toEqual(["compare-b"]);
+    const state = reduce(initialState(), { type: "threads", bot: "kami", threads: [first, second] } as Action);
+    const markup = tree(state);
+    expect(markup).toContain("2 models");
+    expect(markup.match(/data-testid="thread-open"/g)).toHaveLength(1);
   });
 });

@@ -630,3 +630,12 @@
   border-top: 1px solid var(--line);
   padding-top: 8px;
 }
+[data-layout="codex"] .act-h {
+  color: var(--muted);
+  font-size: 12px;
+}
+[data-layout="codex"] .act-sum.codex {
+  min-width: 0;
+  color: var(--muted);
+  white-space: normal;
+}

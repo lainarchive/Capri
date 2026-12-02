@@ -16,6 +16,9 @@ import { composing as imeComposing } from "../../lib/ime";
 import { newer, older, onFirstLine, onLastLine, type Recall, type Step } from "./promptHistory";
 import { useVoiceMic } from "../voice/useVoiceMic";
 import { insertTranscript } from "../voice/voice";
+import { ThreadAccess } from "./ThreadAccess";
+import { compareRouteFor } from "./compareRoute";
+import { compareRouteLabel } from "../../threads/compareLabels";
 
 const MAX_H = 200;
 
@@ -58,6 +61,12 @@ export function Composer({
   onNewThread,
   history,
   voice,
+  modelPicker,
+  threadAccess,
+  onCompare,
+  showModes = false,
+  modeBot,
+  modeSession,
 }: {
   bot: Bot;
   running: boolean;
@@ -94,6 +103,12 @@ export function Composer({
   history?: string[];
   /** The bot whose own Hermes turns the composer's recordings into text (a bot's main chat or one of its threads). */
   voice?: Bot;
+  modelPicker?: ReactNode;
+  threadAccess?: { bot: string; thread: string };
+  onCompare?: (text: string, routes: [{ provider: string; model: string }, { provider: string; model: string }]) => Promise<unknown>;
+  showModes?: boolean;
+  modeBot?: string;
+  modeSession?: string;
 }) {
   // unsent text survives switching chats and restarts (drafts.ts; the composer is keyed by its chat)
   const [text, setText] = useState(() => getDraft(bot.name));
@@ -109,7 +124,45 @@ export function Composer({
   const good = chips.filter((c) => !c.reason);
   const has = text.trim().length > 0 || good.length > 0;
   const store = useStore();
+  const codex = store.ui.look.layout === "codex";
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [compareText, setCompareText] = useState("");
+  const [secondRoute, setSecondRoute] = useState<{ provider: string; model: string } | null>(null);
+  const modelBot = threadAccess?.bot ?? bot.name;
+  const modelOptions = store.models[modelBot];
+  const currentRoute = compareRouteFor(bot.name, store.chats, modelOptions, bot);
+  const compareRoutes = modelOptions?.providers.flatMap((provider) =>
+    provider.models.map((model) => ({ provider: provider.slug, model })),
+  ) ?? [];
+  const routeKey = (route: { provider: string; model: string }) => `${route.provider}\u0000${route.model}`;
+  const openCompare = (initialText = text) => {
+    const second = compareRoutes.find((route) => routeKey(route) !== routeKey(currentRoute)) ?? currentRoute;
+    setSecondRoute(modelOptions ? second : null);
+    setCompareText(initialText);
+    setCompareOpen(true);
+    if (!modelOptions) void store.loadModels(modelBot);
+  };
+  useEffect(() => {
+    if (compareOpen && modelOptions && !secondRoute) {
+      setSecondRoute(compareRoutes.find((route) => routeKey(route) !== routeKey(currentRoute)) ?? currentRoute);
+    }
+  }, [compareOpen, modelOptions, secondRoute, currentRoute.provider, currentRoute.model]);
   const chatMode = store.chats[bot.name]?.mode ?? "build";
+  const modeButtons = (className: string) => (
+    <div className={className} role="group" aria-label={t("cmp.chatMode")}>
+      {(["plan", "build", "creator"] as const).map((mode) => (
+        <button
+          key={mode}
+          type="button"
+          aria-pressed={chatMode === mode}
+          disabled={offline || running}
+          onClick={() => void store.setChatMode(modeBot ?? bot.name, mode, modeSession)}
+        >
+          {mode === "creator" ? t("cmp.creator") : mode === "build" ? t("cmp.build") : t("cmp.plan")}
+        </button>
+      ))}
+    </div>
+  );
   // where an ArrowUp/ArrowDown walk through `history` stands (promptHistory.ts)
   const recall = useRef<Recall>(null);
   // leaving this chat mid-walk keeps the text typed before the walk as the draft, not the prompt on show
@@ -374,6 +427,13 @@ export function Composer({
 
   const send = async () => {
     if (!has || offline || sending) return;
+    if (onCompare && /^\/compare(?:\s|$)/i.test(text.trimStart())) {
+      const task = text.trimStart().replace(/^\/compare\b\s*/i, "");
+      if (good.length) return setErr(t("compare.noFiles"));
+      edit(task);
+      openCompare(task);
+      return;
+    }
     if (threadCmd && onNewThread) {
       if (good.length) return setErr(t("thread.cmdFiles"));
       const typed = text;
@@ -396,6 +456,21 @@ export function Composer({
       setChips((cur) => cur.filter((c) => c.reason)); // red chips stay: they were never sent
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const submitCompare = async () => {
+    if (!onCompare || !secondRoute || !compareText.trim() || good.length) return;
+    setSending(true);
+    setErr(null);
+    try {
+      await onCompare(compareText.trim(), [currentRoute, secondRoute]);
+      edit("");
+      setCompareOpen(false);
+    } catch (reason) {
+      setErr(reason instanceof Error ? reason.message : String(reason));
     } finally {
       setSending(false);
     }
@@ -472,21 +547,7 @@ export function Composer({
             </button>
           </span>
       )}
-      {skillsOn && (
-        <div className="cmp-mode" role="group" aria-label={t("cmp.chatMode")}>
-          {(["plan", "build", "creator"] as const).map((mode) => (
-            <button
-              key={mode}
-              type="button"
-              aria-pressed={chatMode === mode}
-              disabled={offline || running}
-              onClick={() => void store.setChatMode(bot.name, mode)}
-            >
-              {mode === "creator" ? t("cmp.creator") : mode === "build" ? t("cmp.build") : t("cmp.plan")}
-            </button>
-          ))}
-        </div>
-      )}
+      {skillsOn && !codex && modeButtons("cmp-mode")}
       <div className="composer-row">
           {onSendFiles && (
             <AttachButton
@@ -647,6 +708,43 @@ export function Composer({
           )}
         </div>
       </div>
+      {codex && (modelPicker || skillsOn || showModes || threadAccess || onCompare) && (
+        <div className="codex-composer-chips" data-testid="codex-composer-chips">
+          {modelPicker}
+          {(skillsOn || showModes) && modeButtons("codex-mode")}
+          {threadAccess && <ThreadAccess bot={threadAccess.bot} thread={threadAccess.thread} />}
+          {onCompare && <button type="button" className="codex-chip" onClick={() => openCompare()}>{t("compare.chip")}</button>}
+        </div>
+      )}
+      {compareOpen && onCompare && (
+        <div className="compare-picker-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && setCompareOpen(false)}>
+          <section className="compare-picker" role="dialog" aria-modal="true" aria-labelledby="compare-picker-title" data-testid="compare-picker">
+            <h2 id="compare-picker-title">{t("compare.title")}</h2>
+            <div className="compare-route-current">{t("compare.first")}: {compareRouteLabel(currentRoute, modelOptions?.providers ?? [])}</div>
+            <label>
+              <span>{t("compare.prompt")}</span>
+              <textarea aria-label={t("compare.prompt")} value={compareText} onChange={(event) => setCompareText(event.target.value)} />
+            </label>
+            <label>
+              <span>{t("compare.second")}</span>
+              <select
+                aria-label={t("compare.second")}
+                value={secondRoute ? routeKey(secondRoute) : ""}
+                onChange={(event) => setSecondRoute(compareRoutes.find((route) => routeKey(route) === event.target.value) ?? null)}
+              >
+                {compareRoutes.map((route) => (
+                  <option key={routeKey(route)} value={routeKey(route)}>{compareRouteLabel(route, modelOptions?.providers ?? [])}</option>
+                ))}
+              </select>
+            </label>
+            {!compareRoutes.length && <p>{t("compare.loadingModels")}</p>}
+            <div className="compare-picker-actions">
+              <button type="button" onClick={() => setCompareOpen(false)}>{t("compare.cancel")}</button>
+              <button type="button" disabled={sending || !compareText.trim() || !secondRoute || !compareRoutes.length} onClick={() => void submitCompare()}>{t("compare.start")}</button>
+            </div>
+          </section>
+        </div>
+      )}
       {heldNote && has && (
         <div className="cmp-held" role="note" data-testid="composer-held">
           {heldNote}

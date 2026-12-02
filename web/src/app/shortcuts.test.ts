@@ -44,6 +44,19 @@ describe("Ctrl+` opens the terminal panel", () => {
   });
 });
 
+describe("palette and Mission Control shortcuts", () => {
+  it("switches Cmd/Ctrl+K between the palette and the existing search", () => {
+    expect(shortcutFor(k("k", "KeyK", { metaKey: true }), true)).toEqual({ kind: "search" });
+    expect(shortcutFor(k("k", "KeyK", { metaKey: true }), true, true)).toEqual({ kind: "palette" });
+  });
+
+  it("opens Mission Control with Cmd/Ctrl+Shift+M", () => {
+    expect(shortcutFor(k("m", "KeyM", { metaKey: true, shiftKey: true }), true)).toEqual({ kind: "mission" });
+    expect(shortcutFor(k("m", "KeyM", { ctrlKey: true, shiftKey: true }), false)).toEqual({ kind: "mission" });
+    expect(shortcutFor(k("m", "KeyM", { ctrlKey: true, shiftKey: true }), false, true, false)).toBeNull();
+  });
+});
+
 describe("⌘⇧[ ] step order", () => {
   it("follows the sidebar: one folder spelled with and without a trailing slash is one group", async () => {
     const { terminalOrder } = await import("./shortcuts");

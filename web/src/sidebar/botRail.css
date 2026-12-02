@@ -1,0 +1,21 @@
+.bot-rail-layout { display: flex; min-width: 0; height: 100%; }
+.bot-rail-icons { width: 56px; flex: 0 0 56px; display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 10px 0; border-right: 1px solid var(--line); }
+.bot-rail-icons button { position: relative; width: 40px; height: 40px; display: grid; place-items: center; border: 0; border-radius: 12px; color: var(--body); background: transparent; }
+.bot-rail-icons button > svg { width: 16px; height: 16px; }
+.bot-rail-lights { display: flex; gap: 5px; align-items: center; height: 14px; margin: 1px 0 5px; }
+.bot-rail-lights i { width: 8px; height: 8px; border-radius: 50%; background: var(--danger); }
+.bot-rail-lights i:nth-child(2) { background: var(--w4); }
+.bot-rail-lights i:nth-child(3) { background: var(--ok); }
+.bot-rail-icons button:hover, .bot-rail-icons button.on { background: var(--hover); }
+.bot-rail-icons button::before { content: ""; position: absolute; left: -8px; top: 50%; width: 4px; height: 8px; transform: translateY(-50%); border-radius: 0 4px 4px 0; background: var(--accent); opacity: 0; }
+.bot-rail-icons button:hover::before { height: 16px; opacity: 1; }
+.bot-rail-icons button.on::before { height: 28px; opacity: 1; }
+.bot-rail-icons i { position: absolute; width: 8px; height: 8px; right: -2px; bottom: 2px; border-radius: 50%; background: var(--w4); }
+.bot-rail-icons i.running { background: var(--accent); }
+.bot-rail-icons .needs-count { position: absolute; top: -3px; right: -6px; min-width: 16px; height: 16px; display: grid; place-items: center; padding: 0 3px; border-radius: 9px; background: var(--w4); color: var(--bg); font-size: 10px; font-weight: 700; }
+.bot-rail-add { position: relative; }
+.bot-rail-add > button { width: 40px; height: 40px; display: grid; place-items: center; border: 0; border-radius: 12px; color: var(--body); background: transparent; }
+.bot-rail-add > button:hover { background: var(--hover); }
+.bot-rail-spacer { flex: 1; }
+html[data-layout="rail"] { --side-w: 220px; }
+[data-layout="rail"] .codex-sidebar { width: var(--side-w); flex: 0 0 var(--side-w); }

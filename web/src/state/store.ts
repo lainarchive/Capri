@@ -127,6 +127,8 @@ export interface Turn {
   plan?: PlanItem[];
   /** What the agent thought, when it sends the text (SESSIONS agents); at most THINKING_MAX characters. */
   thinking?: string;
+  thinkingStartedAt?: number;
+  thinkingDurationMs?: number;
   /** The words written between the last tool call and a `clarify` ask: the question's context, which the cut below
    *  would otherwise drop. Held until the ask arrives, then kept as its own row above the card. */
   askNote?: string;
@@ -175,6 +177,8 @@ export type MessageItem = {
   id: string;
   ts: number;
   text: string;
+  /** Assistant row's turn, for Codex's changed-files card. */
+  turnId?: string;
   /** assistant rows only: the answer to an automation's delivered result, drawn under a "Watch · <name>" line. */
   watch?: { name: string; ts: number };
   /** Finalized with only interim text; keep the note's passive rendering. */
@@ -535,6 +539,7 @@ export interface Chat {
   model: string;
   provider: string;
   reasoning: string;
+  auto_approve?: boolean;
   /** What the route sends for `reasoning` when Hermes says so (`reasoning_wire`); "" when it does not. */
   reasoningWire: string;
   mode?: ChatMode;
@@ -587,15 +592,26 @@ export type Palette = "omh" | "graphite" | "ocean" | "forest" | "sunset" | "rose
 export type BubbleStyle = "soft" | "solid" | "open";
 export const BUBBLE_STYLES: BubbleStyle[] = ["soft", "solid", "open"];
 export type TextSize = "small" | "medium" | "large";
+export type Layout = "omher" | "codex" | "rail";
 export interface Look {
   palette: Palette;
   bubbles: BubbleStyle;
   text: TextSize;
+  layout: Layout;
+  missionControl: boolean;
+  reviewMode: boolean;
+  commandPalette: boolean;
 }
 export const PALETTES: Palette[] = ["omh", "graphite", "ocean", "forest", "sunset", "rose", "tahoe"];
 export interface Ui {
   panelOpen: boolean;
+  missionPanelOpen: boolean | null;
+  missionPanelMax: boolean;
+  missionPanelTab: PanelTabId | null;
   panelTab: PanelTabId;
+  reviewClosed: string[];
+  reviewSeen: Record<string, string>;
+  reviewTurn: string | null;
   /** The run the Runs tab shows (a full id, or a dag run name from a chat line); null = the first in its list. */
   runId: string | null;
   /** The side panel is maximised in place: it takes every pixel right of the sidebar and the chat column folds to 0
@@ -605,9 +621,11 @@ export interface Ui {
   draft: { bot: string; text: string; n: number } | null;
   theme: Theme;
   look: Look;
+  reviewMode: Record<string, boolean>;
+  paletteOpen: boolean;
   /** "session" = a terminal session (SESSIONS in the sidebar) fills the main column; `session` names it.
    *  "automations", "plugins" and "apps" are the pages of the sidebar's foot. */
-  view: "chat" | "settings" | "session" | "automations" | "plugins" | "apps" | "tasks";
+  view: "chat" | "settings" | "session" | "automations" | "plugins" | "apps" | "tasks" | "mission";
   /** Where a page's back arrow (and Settings' ×) returns: the chat or the session the page was opened from. */
   back: "chat" | "session";
   /** Automations: the job the detail panel shows (`<bot>:<id>`); Plugins: the bot whose plugins the page shows. */
@@ -807,7 +825,7 @@ const emptyChat = (): Chat => ({
   turnSeq: 0,
 });
 
-const DEFAULT_LOOK: Look = { palette: "tahoe", bubbles: "soft", text: "small" };
+const DEFAULT_LOOK: Look = { palette: "tahoe", bubbles: "soft", text: "small", layout: "omher", missionControl: true, reviewMode: true, commandPalette: true };
 
 function readStoreItem(key: string): string | null {
   try {
@@ -842,10 +860,27 @@ function readLook(): Look {
       palette: PALETTES.includes(v.palette as Palette) ? (v.palette as Palette) : DEFAULT_LOOK.palette,
       bubbles: BUBBLE_STYLES.includes(v.bubbles as BubbleStyle) ? (v.bubbles as BubbleStyle) : "soft",
       text: v.text === "medium" || v.text === "large" ? v.text : "small",
+      layout: v.layout === "codex" || v.layout === "rail" ? v.layout : DEFAULT_LOOK.layout,
+      missionControl: v.missionControl !== false,
+      reviewMode: v.reviewMode !== false,
+      commandPalette: v.commandPalette !== false,
     };
   } catch {
     return { ...DEFAULT_LOOK };
   }
+}
+
+export function readReviewMode(): Record<string, boolean> {
+  try {
+    const raw = readStoreItem("capri.reviewMode");
+    return raw ? JSON.parse(raw) as Record<string, boolean> : {};
+  } catch {
+    return {};
+  }
+}
+
+export function persistReviewMode(value: Record<string, boolean>): void {
+  writeStoreItem("capri.reviewMode", JSON.stringify(value));
 }
 
 function readList(key: string): string[] {
@@ -906,12 +941,20 @@ export function initialState(): AppState {
     threads: {},
     ui: {
       panelOpen: false,
+      missionPanelOpen: null,
+      missionPanelMax: false,
+      missionPanelTab: null,
       panelTab: "details",
+      reviewClosed: [],
+      reviewSeen: {},
+      reviewTurn: null,
       runId: null,
       panelMax: false,
       draft: null,
       theme: readTheme(),
       look: readLook(),
+      reviewMode: readReviewMode(),
+      paletteOpen: false,
       view: "chat",
       back: "chat",
       settingsPage: "general",
@@ -1073,13 +1116,22 @@ function endTurn(chat: Chat, now: number, outcome: NonNullable<Turn["outcome"]>,
   if (!chat.turn) return chat;
   const stop = outcome === "interrupted";
   const patched = patchTurn(chat, (t) => ({
-    ...t,
+    ...finishThinking(t, now),
     endedAt: now,
     outcome,
     ...(error ? { error } : {}),
     steps: t.steps.map((s) => (s.endedAt ? s : { ...s, endedAt: now, ...(stop ? { ok: false, stopped: true } : {}) })),
   }));
   return { ...patched, lastTurn: patched.turn, turn: null };
+}
+
+function finishThinking(turn: Turn, now: number): Turn {
+  if (turn.thinkingStartedAt === undefined) return turn;
+  return {
+    ...turn,
+    thinkingStartedAt: undefined,
+    thinkingDurationMs: (turn.thinkingDurationMs ?? 0) + Math.max(0, now - turn.thinkingStartedAt),
+  };
 }
 
 /** The end of a step the person stopped, reported after its turn was over (Codex's command ran on): the stopped
@@ -1177,6 +1229,73 @@ export function replyChipFor(a: Away): ReplyChip | null {
 }
 const SOURCE_NAMES: Record<string, string> = { slack: "Slack", discord: "Discord", telegram: "Telegram" };
 
+function transcriptActivity(message: Msg): ActivityItem | null {
+  if (message.role !== "assistant" || (!message.tools?.length && !message.changes?.length && !message.turn_diffs?.length)) return null;
+  const at = message.ts * 1000;
+  const startedAt = at - (message.duration_ms ?? 0);
+  const steps: Step[] = (message.tools ?? []).map((tool, i) => {
+    const args = tool.args && typeof tool.args === "object" ? tool.args as Record<string, unknown> : {};
+    const detail = [args.path, args.command, args.query, args.pattern].find((value) => typeof value === "string");
+    return {
+      id: tool.id || `transcript:${message.id}:${i}`,
+      name: tool.name,
+      detail: typeof detail === "string" ? detail : "",
+      startedAt,
+      endedAt: at,
+      ok: tool.ok,
+      ...(!tool.ok && tool.output ? { error: tool.output } : {}),
+    };
+  });
+  const toLines = (text: string) => {
+    const lines = text.split(/\r?\n/);
+    if (lines.at(-1) === "") lines.pop();
+    return lines;
+  };
+  const diffs = message.turn_diffs?.length ? message.turn_diffs : (message.changes ?? []).map((change) => {
+    const before = toLines(change.before ?? "");
+    const after = toLines(change.after ?? "");
+    return {
+      path: change.path,
+      kind: before.length ? (after.length ? "update" as const : "delete" as const) : "add" as const,
+      lines: [...after.map((line) => `+${line}`), ...before.map((line) => `-${line}`)],
+      added: after.length,
+      removed: before.length,
+    };
+  });
+  if (diffs.length) {
+    const writers = steps.filter((step) => /^(write_file|patch|edit_file|delete_file|apply_patch)$/.test(step.name));
+    if (writers.length) {
+      const remaining = [...diffs];
+      for (const writer of writers) {
+        const matched = remaining.filter((file) => writer.detail === file.path || writer.detail.includes(file.path));
+        if (matched.length) {
+          writer.diff = [...(writer.diff ?? []), ...matched];
+          for (const file of matched) remaining.splice(remaining.indexOf(file), 1);
+        }
+      }
+      if (remaining.length) {
+        const lastWriter = writers[writers.length - 1]!;
+        lastWriter.diff = [...(lastWriter.diff ?? []), ...remaining];
+      }
+    } else steps.push({
+      id: `transcript:changes:${message.id}`,
+      name: "write_file",
+      detail: diffs.map((file) => file.path).join(", "),
+      startedAt,
+      endedAt: at,
+      ok: true,
+      diff: diffs,
+    });
+  }
+  const id = `transcript:${message.id}`;
+  return {
+    kind: "activity",
+    id,
+    ts: message.ts,
+    turn: { id, startedAt, endedAt: at, outcome: "done", status: "", steps, skills: [], streaming: "" },
+  };
+}
+
 /** `since`: when the chat.open request went out. A turn that started or ended after that is newer than the reply's
  *  `running`, which then changes nothing: the live events are the truth for it. */
 function applyOpened(chat: Chat, opened: ChatOpenResult, now: number, bot: string, since = Infinity): Chat {
@@ -1211,7 +1330,11 @@ function applyOpened(chat: Chat, opened: ChatOpenResult, now: number, bot: strin
   }
   let k = 0;
   const serverAll: ChatItem[] = opened.messages.flatMap((m): ChatItem[] => {
-    if (!m.kind) return [server[k++]];
+    if (!m.kind) {
+      const item = server[k++];
+      const activity = transcriptActivity(m);
+      return activity ? [activity, item] : [item];
+    }
     const it = teammates.get(m.id);
     return it ? [it] : [];
   });
@@ -1262,6 +1385,7 @@ function applyOpened(chat: Chat, opened: ChatOpenResult, now: number, bot: strin
     model: res.model,
     provider: res.provider,
     reasoning: res.reasoning,
+    auto_approve: res.auto_approve ?? chat.auto_approve ?? false,
     reasoningWire: res.reasoning_wire ?? "",
     mode: res.mode ?? chat.mode ?? "build",
     todos: res.todos ?? chat.todos ?? [],
@@ -1349,11 +1473,15 @@ export type Action =
   | { type: "ui.plugins"; bot?: string | null }
   | { type: "ui.apps"; bot?: string | null }
   | { type: "ui.tasks" }
+  | { type: "ui.mission" }
+  | { type: "ui.mission.restore" }
+  | { type: "ui.palette"; open: boolean }
+  | { type: "ui.reviewMode"; key: string; open: boolean }
   | { type: "ui.lang"; lang: Lang }
   | { type: "models"; bot: string; options: ModelOptions }
   | { type: "model.set"; bot: string; current: ModelCurrent & { reasoning_levels?: string[] } }
   | { type: "ui.panel"; open?: boolean }
-  | { type: "ui.panelTab"; tab: PanelTabId }
+  | { type: "ui.panelTab"; tab: PanelTabId; turn?: string }
   | { type: "ui.run"; run: string | null }
   | { type: "ui.panelMax"; open: boolean; tab?: PanelTabId }
   | { type: "ui.draft"; bot: string; text: string }
@@ -1377,6 +1505,7 @@ export type Action =
   | { type: "turn.reasonMoved"; bot: string; error: string }
   /** A bot's threads as `thread.list` read them (rows the app already holds keep their live title and time). */
   | { type: "threads"; bot: string; threads: ThreadRow[] }
+  | { type: "thread.autoApprove"; bot: string; thread: string; autoApprove: boolean }
   /** One thread joined (made here, or the bot opened one) or changed (named, active). */
   | { type: "thread.upsert"; bot: string; row: ThreadRow }
   /** A thread was archived: its row, its chat and the asks in it go. */
@@ -1505,17 +1634,45 @@ function reduceEvent(state: AppState, ev: BridgeEvent, now: number): AppState {
         const text = typeof ev.text === "string" ? ev.text : "";
         const had = c.turn.thinking ?? "";
         const kept = text && had.length < THINKING_MAX ? (had + text).slice(0, THINKING_MAX) : had;
-        if (c.turn.status && kept === had) return c;
-        return patchTurn(c, (t) => ({ ...t, ...(t.status ? {} : { status: THINKING }), ...(kept ? { thinking: kept } : {}) }));
+        const startsThought = !!text && c.turn.thinkingStartedAt === undefined;
+        if (c.turn.status && kept === had && !startsThought) return c;
+        return patchTurn(c, (t) => ({
+          ...t,
+          ...(startsThought ? { thinkingStartedAt: now } : {}),
+          ...(t.status ? {} : { status: THINKING }),
+          ...(kept ? { thinking: kept } : {}),
+        }));
       });
     case "tool.diff": {
       const files = Array.isArray(ev.files) ? ev.files.filter((f) => f && typeof f.path === "string" && Array.isArray(f.lines)) : [];
       if (!files.length) return state;
       // the step's line says the same counts as its change (`calc.py +4`, `a.ts +3 -1, b.ts +1`)
       const detail = files.map((f) => `${f.path}${f.added ? ` +${f.added}` : ""}${f.removed ? ` -${f.removed}` : ""}`).join(", ");
-      return touchChat(state, bot, (c) =>
+      const next = touchChat(state, bot, (c) =>
         patchTurn(c, (t) => ({ ...t, steps: t.steps.map((s) => (s.id === ev.tool_id ? { ...s, diff: files, detail } : s)) })),
       );
+      const current = state.ui.thread && state.selectedBot ? threadKey(state.selectedBot, state.ui.thread) : state.selectedBot;
+      const turn = next.chats[bot]?.turn;
+      if (
+        state.ui.look.layout !== "codex" ||
+        state.ui.view !== "chat" ||
+        !current ||
+        current !== bot ||
+        !turn?.steps.some((step) => step.id === ev.tool_id && step.diff?.length) ||
+        state.ui.reviewClosed.includes(current) ||
+        state.ui.reviewSeen[current] === turn.id
+      )
+        return next;
+      return {
+        ...next,
+        ui: {
+          ...next.ui,
+          panelOpen: true,
+          panelTab: "diff",
+          reviewTurn: turn.id,
+          reviewSeen: { ...state.ui.reviewSeen, [current]: turn.id },
+        },
+      };
     }
     case "plan":
       return touchChat(state, bot, (c) => {
@@ -1550,7 +1707,7 @@ function reduceEvent(state: AppState, ev: BridgeEvent, now: number): AppState {
         const context = ask && !preface && c.turn?.lastProgress;
         const base = context ? withItems(c, c.items.map((i) => i.kind === "progress" && i.id === context ? { ...i, clarifyContext: true } : i)) : c;
         const stepped = patchTurn(base, (t) => ({
-          ...t,
+          ...finishThinking(t, now),
           status: activityText(ev.name, ev.detail, ev.action),
           ...(ask ? { askNote: preface || undefined } : {}),
           lastProgress: undefined,
@@ -1697,8 +1854,13 @@ function reduceEvent(state: AppState, ev: BridgeEvent, now: number): AppState {
         // a steer read before this answer, with no note since: the answer is the bot's first word on it
         const acked = read.steerAck ? ackSteer(read, text) : read;
         const withoutPreview = preview ? withItems(acked, acked.items.filter((i) => i !== preview)) : acked;
-        const cleared = patchTurn({ ...withoutPreview, steeredUnread: undefined, steerAck: null }, (t) => ({ ...t, streaming: "", cut: undefined, lastProgress: undefined }));
-        const msg: MessageItem = { kind: "assistant", id: ev.id, ts: now / 1000, text, ...(!hasFinal ? { previewOnly: true } : {}), ...(ev.watch ? { watch: ev.watch } : {}) };
+        const cleared = patchTurn({ ...withoutPreview, steeredUnread: undefined, steerAck: null }, (t) => ({
+          ...finishThinking(t, now),
+          streaming: "",
+          cut: undefined,
+          lastProgress: undefined,
+        }));
+        const msg: MessageItem = { kind: "assistant", id: ev.id, ts: now / 1000, text, ...(t ? { turnId: t.id } : {}), ...(!hasFinal ? { previewOnly: true } : {}), ...(ev.watch ? { watch: ev.watch } : {}) };
         const exists = cleared.items.some((i) => i.kind === "assistant" && i.id === ev.id);
         added = !exists;
         const slot = answerSlot(cleared);
@@ -1780,7 +1942,7 @@ function reduceEvent(state: AppState, ev: BridgeEvent, now: number): AppState {
         if (ev.outcome === "done" && c.turn && said) {
           const text = said;
           const slot = answerSlot(c);
-          base = withItems(c, [...c.items.slice(0, slot), { kind: "assistant", id: `${c.turn.id}-a`, ts: now / 1000, text }, ...c.items.slice(slot)]);
+          base = withItems(c, [...c.items.slice(0, slot), { kind: "assistant", id: `${c.turn.id}-a`, ts: now / 1000, text, turnId: c.turn.id }, ...c.items.slice(slot)]);
           base = patchTurn(base, (t) => ({ ...t, streaming: "", cut: undefined }));
         }
         // a steer read with no note before the end: what the turn said last is the bot's word on it
@@ -1952,6 +2114,19 @@ export function reduce(state: AppState, a: Action): AppState {
       });
       return { ...state, threads: { ...state.threads, [a.bot]: rows } };
     }
+    case "thread.autoApprove":
+      return {
+        ...state,
+        chats: state.chats[a.bot]?.sessionId === a.thread
+          ? { ...state.chats, [a.bot]: { ...state.chats[a.bot]!, auto_approve: a.autoApprove } }
+          : state.chats,
+        threads: {
+          ...state.threads,
+          [a.bot]: (state.threads[a.bot] ?? []).map((row) =>
+            row.thread === a.thread ? { ...row, auto_approve: a.autoApprove } : row,
+          ),
+        },
+      };
     case "thread.upsert": {
       const list = state.threads[a.bot] ?? [];
       const i = list.findIndex((r) => r.thread === a.row.thread);
@@ -2120,6 +2295,39 @@ export function reduce(state: AppState, a: Action): AppState {
       return { ...state, ui: { ...state.ui, view: "apps", back: backOf(state.ui), ...(a.bot ? { appsBot: a.bot } : {}) } };
     case "ui.tasks":
       return { ...state, ui: { ...state.ui, view: "tasks", back: backOf(state.ui) } };
+    case "ui.mission":
+      return state.ui.view === "mission" ? state : {
+        ...state,
+        ui: {
+          ...state.ui,
+          view: "mission",
+          back: backOf(state.ui),
+          missionPanelOpen: state.ui.panelOpen,
+          missionPanelMax: state.ui.panelMax,
+          missionPanelTab: state.ui.panelTab,
+          panelOpen: false,
+          panelMax: false,
+        },
+      };
+    case "ui.mission.restore":
+      return state.ui.missionPanelOpen === null
+        ? state
+        : {
+            ...state,
+            ui: {
+              ...state.ui,
+              panelOpen: state.ui.missionPanelOpen,
+              panelMax: state.ui.missionPanelMax,
+              ...(state.ui.missionPanelTab ? { panelTab: state.ui.missionPanelTab } : {}),
+              missionPanelOpen: null,
+              missionPanelMax: false,
+              missionPanelTab: null,
+            },
+          };
+    case "ui.palette":
+      return { ...state, ui: { ...state.ui, paletteOpen: a.open } };
+    case "ui.reviewMode":
+      return { ...state, ui: { ...state.ui, reviewMode: { ...state.ui.reviewMode, [a.key]: a.open } } };
     case "ui.lang":
       return { ...state, ui: { ...state.ui, lang: a.lang } };
     case "models":
@@ -2152,11 +2360,30 @@ export function reduce(state: AppState, a: Action): AppState {
     }
     case "ui.panel": {
       const open = a.open ?? !state.ui.panelOpen;
+      const key = state.ui.thread && state.selectedBot ? threadKey(state.selectedBot, state.ui.thread) : state.selectedBot;
+      const reviewClosed = key && state.ui.look.layout === "codex"
+        ? open
+          ? state.ui.reviewClosed.filter((thread) => thread !== key)
+          : [...new Set([...state.ui.reviewClosed, key])]
+        : state.ui.reviewClosed;
       // closing the panel also restores it: it opens again at its own width
-      return { ...state, ui: { ...state.ui, panelOpen: open, ...(open ? {} : { panelMax: false }) } };
+      return { ...state, ui: { ...state.ui, panelOpen: open, reviewClosed, ...(open ? {} : { panelMax: false }) } };
     }
     case "ui.panelTab":
-      return { ...state, ui: { ...state.ui, panelOpen: true, panelTab: a.tab } };
+      return {
+        ...state,
+        ui: {
+          ...state.ui,
+          panelOpen: true,
+          panelTab: a.tab,
+          ...(a.tab === "diff" ? { reviewTurn: a.turn ?? null } : {}),
+          ...(state.ui.thread && state.selectedBot
+            ? { reviewClosed: state.ui.reviewClosed.filter((thread) => thread !== threadKey(state.selectedBot!, state.ui.thread!)) }
+            : state.selectedBot
+              ? { reviewClosed: state.ui.reviewClosed.filter((thread) => thread !== state.selectedBot) }
+              : {}),
+        },
+      };
     case "ui.run":
       return { ...state, ui: { ...state.ui, panelOpen: true, panelTab: "runs", runId: a.run } };
     case "ui.panelMax":
@@ -2623,13 +2850,13 @@ export interface Actions {
   setLanguage(lang: Lang): void;
   loadModels(bot?: string): Promise<void>;
   /** Change the main chat's model (the selected bot's, or `bot`'s). */
-  setModel(change: { model?: string; provider?: string; reasoning?: string }, bot?: string): Promise<void>;
-  setChatMode(bot: string, mode: ChatMode): Promise<void>;
+  setModel(change: { model?: string; provider?: string; reasoning?: string }, bot?: string, session?: string): Promise<void>;
+  setChatMode(bot: string, mode: ChatMode, session?: string): Promise<void>;
   /** Hermes' own readiness probe for a bot (`bots.ready`); never cached in the store (chat/connect/ready.ts keeps it). */
   botReady(bot: string, provider?: string): Promise<BotReady>;
   togglePanel(open?: boolean): void;
   /** Open the side panel on one tab (Details, Terminal, Schedule, Worktrees, Diff). */
-  setPanelTab(tab: PanelTabId): void;
+  setPanelTab(tab: PanelTabId, turnId?: string): void;
   /** Open the Runs tab on one run (null: the first in the list). */
   openRun(run: string | null): void;
   /** Maximise the side panel in place (every pixel right of the sidebar) or restore it to its own width; `tab`
@@ -2642,6 +2869,11 @@ export interface Actions {
   draftTo(bot: string, text: string): Promise<void>;
   setTheme(theme: Theme): void;
   setLook(look: Partial<Look>): void;
+  openMission(): void;
+  restoreMissionPanel(): void;
+  setReviewMode(bot: string, thread: string, open: boolean): void;
+  setPaletteOpen(open: boolean): void;
+  prefillChat(chatKey: string, text: string): void;
   openSettings(page?: string): void;
   closeSettings(): void;
   /** Sidebar row menu: pin to top (saved on this computer). */
@@ -2698,6 +2930,13 @@ export interface Actions {
   runsPrs(bot: string, run: string): Promise<{ prs: Record<string, NodePr> }>;
   /** The PRs a thread's bot named and GitHub's state and checks for each (the bridge's `thread.prs`, rule 40). */
   threadPrs(bot: string, thread: string, fresh: boolean): Promise<ThreadOps["thread.prs"]["result"]>;
+  threadGitStatus(bot: string, thread: string): Promise<ThreadOps["git.status"]["result"]>;
+  threadGitDiff(bot: string, thread: string, path?: string): Promise<ThreadOps["git.diff"]["result"]>;
+  threadGitRevert(bot: string, thread: string, path: string): Promise<ThreadOps["git.revert"]["result"]>;
+  threadGitCommit(bot: string, thread: string, message: string): Promise<ThreadOps["git.commit"]["result"]>;
+  threadGitPush(bot: string, thread: string): Promise<ThreadOps["git.push"]["result"]>;
+  compareThreads(params: ThreadOps["chat.compare"]["params"]): Promise<ThreadOps["chat.compare"]["result"]>;
+  keepCompare(bot: string, thread: string): Promise<ThreadOps["chat.compare.keep"]["result"]>;
   runsCli(params?: { agent?: CliAgent; cwd?: string; since?: number }): Promise<{ runs: AgentRunSummary[] }>;
   /** A SESSIONS chat's title from the agent's own session files (`cli.title`). */
   cliTitle(agent: "claude" | "codex", session: string, cwd?: string): Promise<{ title: string; model?: string; started?: number }>;
@@ -2726,13 +2965,16 @@ export interface Actions {
   reloadPlugins(bot: string, name?: string): Promise<OpMap["plugins.reload"]["result"]>;
   /** Re-read a bot's threads (`thread.list`). */
   loadThreads(bot: string): Promise<void>;
+  setThreadAutoApprove(bot: string, thread: string, autoApprove: boolean): Promise<void>;
   /** A new, empty thread under `bot`, opened in the main column (the composer takes focus). */
-  newThread(bot: string): Promise<string | null>;
+  newThread(bot: string, cwd?: string): Promise<string | null>;
   /** `./thread <text>`: a new thread under `bot`, opened, with `first` sent as its first message (it names the
    *  thread); an empty `first` is the same as newThread. Nothing goes to the bot's main chat. */
   newThreadWith(bot: string, first: string): Promise<string | null>;
   /** Show thread `thread` of `bot` (reads its messages the first time); null = the bot's main chat. */
   openThread(bot: string, thread: string | null): Promise<void>;
+  /** Read a thread without selecting it in the main view. */
+  ensureThreadLoaded(bot: string, thread: string): Promise<void>;
   /** Send in a thread; the first message names it. */
   threadSend(bot: string, thread: string, text: string): Promise<void>;
   /** Send in a thread with files (paste, +, drop): each is attached in that thread (`chat.attach` with its session),
@@ -3409,9 +3651,24 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       const res = await threadReq("thread.open", { bot, thread });
       if (!current()) return;
       dispatch({ type: "chat.opened", bot: key, res: { ...res, session_id: res.thread }, now: now(), since });
-      // the folder the open thread runs in (a restored row may have listed none): the terminal's next tab starts there
-      const row = (state.threads[bot] ?? []).find((r) => r.thread === thread);
-      if (row && res.cwd && res.cwd !== row.cwd) dispatch({ type: "thread.upsert", bot, row: { ...row, cwd: res.cwd } });
+      const old = (state.threads[bot] ?? []).find((r) => r.thread === thread);
+      dispatch({
+        type: "thread.upsert",
+        bot,
+        row: old
+          ? { ...old, cwd: res.cwd || old.cwd, running: res.running, ...(res.auto_approve === undefined ? {} : { auto_approve: res.auto_approve }) }
+          : {
+              thread,
+              title: res.title,
+              cwd: res.cwd,
+              started_at: now() / 1000,
+              running: res.running,
+              needs: false,
+              auto_approve: res.auto_approve ?? false,
+              message_count: res.messages.length,
+              last: now() / 1000,
+            },
+      });
     } catch (e) {
       if (current()) dispatch({ type: "chat.failed", bot: key, message: errText(e) });
     }
@@ -3421,10 +3678,10 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
   let threadSeq = 0;
   // One thread.create, its row and chat opened; null (and a line where the person acted) when it is refused. A
   // `title` (a task's) names the thread until Hermes gives it one.
-  const createThread = async (bot: string, title?: string): Promise<string | null> => {
+  const createThread = async (bot: string, title?: string, cwd?: string): Promise<string | null> => {
     try {
       const key = `t${Date.now().toString(36)}${(threadSeq += 1)}`;
-      const r = await threadReq("thread.create", title === undefined ? { bot, key } : { bot, key, title });
+      const r = await threadReq("thread.create", { bot, key, ...(title === undefined ? {} : { title }), ...(cwd ? { cwd } : {}) });
       const { model, provider, reasoning, ...row } = r;
       dispatch({ type: "thread.upsert", bot, row: { ...row, ...(title === undefined ? {} : { title: row.title || title }), last: now() / 1000 } });
       const ck = threadRoute(bot, row.thread);
@@ -3743,6 +4000,16 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       void loadAutomations();
     },
     openTasks: () => dispatch({ type: "ui.tasks" }),
+    openMission: () => dispatch({ type: "ui.mission" }),
+    restoreMissionPanel: () => dispatch({ type: "ui.mission.restore" }),
+    setReviewMode(bot, thread, open) {
+      const key = threadKey(bot, thread);
+      const next = { ...state.ui.reviewMode, [key]: open };
+      persistReviewMode(next);
+      dispatch({ type: "ui.reviewMode", key, open });
+    },
+    setPaletteOpen: (open) => dispatch({ type: "ui.palette", open }),
+    prefillChat: (chatKey, text) => dispatch({ type: "ui.draft", bot: chatKey, text }),
     tasksLinear: (bot) => bridge.request("tasks.linear", { bot }),
     async startTaskThread(bot, title, text) {
       const thread = await createThread(bot, title);
@@ -3828,27 +4095,27 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       setLang(lang);
       dispatch({ type: "ui.lang", lang });
     },
-    async setModel(change, which) {
+    async setModel(change, which, session) {
       const bot = which ?? state.selectedBot;
       if (!bot) return;
       try {
-        const current = await bridge.request("chat.set_model", { bot, ...change });
-        dispatch({ type: "model.set", bot, current });
+        const current = await bridge.request("chat.set_model", { bot, ...change, ...(session ? { session } : {}) });
+        dispatch({ type: "model.set", bot: session ? threadKey(bot, session) : bot, current });
       } catch (e) {
         fail(e);
       }
     },
-    async setChatMode(bot, mode) {
+    async setChatMode(bot, mode, session) {
       try {
-        await bridge.request("chat.command", { bot, text: `/${mode}` });
-        dispatch({ type: "chat.mode", bot, mode });
+        await bridge.request("chat.command", { bot, text: `/${mode}`, ...(session ? { session } : {}) });
+        dispatch({ type: "chat.mode", bot: session ? threadKey(bot, session) : bot, mode });
       } catch (e) {
         fail(e);
       }
     },
     botReady: (bot, provider) => bridge.request("bots.ready", provider ? { bot, provider } : { bot }),
     togglePanel: (open) => dispatch({ type: "ui.panel", open }),
-    setPanelTab: (tab) => dispatch({ type: "ui.panelTab", tab }),
+    setPanelTab: (tab, turn) => dispatch({ type: "ui.panelTab", tab, turn }),
     openRun: (run) => dispatch({ type: "ui.run", run }),
     setPanelMax: (open, tab) => dispatch({ type: "ui.panelMax", open, tab }),
     async draftTo(bot, text) {
@@ -3988,6 +4255,24 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
     runsGet: (bot, run) => bridge.request("runs.get", { bot, run }),
     runsPrs: (bot, run) => bridge.request("runs.prs", { bot, run }),
     threadPrs: (bot, thread, fresh) => threadReq("thread.prs", { bot, thread, ...(fresh ? { fresh } : {}) }),
+    threadGitStatus: (bot, thread) => threadReq("git.status", { bot, thread }),
+    threadGitDiff: (bot, thread, path) => threadReq("git.diff", { bot, thread, ...(path ? { path } : {}) }),
+    threadGitRevert: (bot, thread, path) => threadReq("git.revert", { bot, thread, path }),
+    threadGitCommit: (bot, thread, message) => threadReq("git.commit", { bot, thread, message }),
+    threadGitPush: (bot, thread) => threadReq("git.push", { bot, thread }),
+    async compareThreads(params) {
+      const result = await threadReq("chat.compare", params);
+      await loadThreads(params.bot);
+      const first = result.threads[0]?.thread;
+      if (first) await actions.openThread(params.bot, first);
+      return result;
+    },
+    async keepCompare(bot, thread) {
+      const result = await threadReq("chat.compare.keep", { bot, thread });
+      await loadThreads(bot);
+      await actions.openThread(bot, thread);
+      return result;
+    },
     runsCli: (params = {}) => bridge.request("runs.cli", params),
     cliTitle: (agent, session, cwd) => bridge.request("cli.title", { agent, session, ...(cwd ? { cwd } : {}) }),
     usage: (bot, session) => bridge.request("usage.read", { ...(bot ? { bot } : {}), ...(session ? { session } : {}) }),
@@ -4019,12 +4304,17 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
     restartScope: (bot) => bridge.request("bots.restart_scope", { bot }),
     reloadPlugins: (bot, name) => bridge.request("plugins.reload", name ? { bot, name } : { bot }),
     loadThreads,
-    newThread(bot) {
+    async setThreadAutoApprove(bot, thread, auto_approve) {
+      const result = await threadReq("thread.set_auto_approve", { bot, thread, auto_approve });
+      dispatch({ type: "thread.autoApprove", bot, thread, autoApprove: result.auto_approve });
+    },
+    newThread(bot, cwd) {
       // one press = one thread: a second press while the create is out reuses it (a fresh key would make a second thread)
-      const out = newThreads.get(bot);
+      const key = `${bot}\n${cwd ?? ""}`;
+      const out = newThreads.get(key);
       if (out) return out;
-      const made = createThread(bot).finally(() => newThreads.delete(bot));
-      newThreads.set(bot, made);
+      const made = createThread(bot, undefined, cwd).finally(() => newThreads.delete(key));
+      newThreads.set(key, made);
       return made;
     },
     async newThreadWith(bot, first) {
@@ -4037,6 +4327,10 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       if (!thread) return selectBot(bot);
       dispatch({ type: "ui.thread", bot, thread });
       // a thread whose open failed (an automatic open refused by the 48-open cap, a gateway timeout) opens again
+      const c = state.chats[threadKey(bot, thread)];
+      if (!c?.loaded || c.openError) await openOnce(bot, thread);
+    },
+    async ensureThreadLoaded(bot, thread) {
       const c = state.chats[threadKey(bot, thread)];
       if (!c?.loaded || c.openError) await openOnce(bot, thread);
     },

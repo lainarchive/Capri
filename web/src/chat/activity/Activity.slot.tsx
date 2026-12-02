@@ -44,6 +44,36 @@ const DAG_STATUS: Record<string, Key> = { failed: "act.dag.failed", working: "ac
 /** Code-like details (commands, paths, URLs) render in mono; prose (a subagent's goal) stays text. */
 const isCode = (name: string) => !["delegate_task", "web_search"].includes(name);
 
+export function codexActivitySummary(turn: Turn, live: boolean, now: number, fallback = ""): string {
+  const category = (step: Step) => {
+    const name = step.name.toLowerCase();
+    if (/^(read_file|search_files|list_files|list_dir|glob|grep|find|web_search|web_extract|browser_navigate|browser_cdp)$/.test(name)) return "explore";
+    if (/^(terminal|shell|bash|run_command|execute_command)$/.test(name)) return "shell";
+    if (step.diff?.length || /^(write_file|patch|edit_file|delete_file|apply_patch)$/.test(name)) return "write";
+    return "other";
+  };
+  const groups: { category: string; count: number }[] = [];
+  for (const step of turn.steps) {
+    const kind = category(step);
+    const count = kind === "write" && step.diff?.length ? step.diff.length : 1;
+    const last = groups[groups.length - 1];
+    if (last?.category === kind) last.count += count;
+    else groups.push({ category: kind, count });
+  }
+  const keys: Record<string, [Key, Key]> = {
+    explore: ["codex.explored", "codex.exploredOne"],
+    shell: ["codex.ran", "codex.ranOne"],
+    write: ["codex.edited", "codex.editedOne"],
+    other: ["codex.used", "codex.usedOne"],
+  };
+  const parts = groups.map(({ category: kind, count }) => tr(keys[kind][count === 1 ? 1 : 0], { n: count }));
+  if (turn.thinking && (turn.thinkingDurationMs !== undefined || turn.thinkingStartedAt !== undefined)) {
+    const ms = (turn.thinkingDurationMs ?? 0) + (live && turn.thinkingStartedAt !== undefined ? Math.max(0, now - turn.thinkingStartedAt) : 0);
+    parts.push(tr("codex.thoughtFor", { seconds: Math.round(ms / 1000) }));
+  }
+  return parts.join(" · ") || fallback;
+}
+
 /** Step duration: "0.4s" under a second, else "38s" / "2m 41s". */
 function stepTime(ms: number): string {
   return ms < 1000 ? `${(Math.max(0, ms) / 1000).toFixed(1)}s` : elapsed(ms);
@@ -304,10 +334,12 @@ export default function Activity({ bot, item, live }: SlotProps["activity"]) {
   // what the details show: a delegate_task that handed out dag parts is one row per part
   const n = t.steps.reduce((k, st) => k + (st.name === "delegate_task" && st.dag?.length ? st.dag.length : 1), 0);
   const state = live ? "live" : t.outcome === "interrupted" || t.outcome === "ended" || t.outcome === "error" ? t.outcome : "done";
-  const canOpen = n > 0;
+  const store = useStore();
+  const codex = store.ui.look.layout === "codex";
+  const canOpen = n > 0 || (codex && !!t.thinking);
   // the turn waits on the person (an approval or a question of this chat is open): the needs dot, as the bot's
   // sidebar row shows, never the working spinner (a blocked turn is not busy)
-  const chat = useStore().chats[bot];
+  const chat = store.chats[bot];
   const items = chat?.items;
   const waits = live && !!items?.some((i) => (i.kind === "approval" || i.kind === "clarify") && askOpen(items, i));
 
@@ -342,7 +374,11 @@ export default function Activity({ bot, item, live }: SlotProps["activity"]) {
               /{s}
             </span>
           ))}
-        {live ? (
+        {codex ? (
+          <span className="act-sum codex" data-testid="codex-activity-summary">
+            {codexActivitySummary(t, live, now, live ? tr("act.working") : summary)}
+          </span>
+        ) : live ? (
           <span className="act-live" title={labelText(shownLabel(liveLabel(t)))}>
             <Ticker label={clipCode(shownLabel(liveLabel(t)))} />
           </span>
@@ -362,7 +398,7 @@ export default function Activity({ bot, item, live }: SlotProps["activity"]) {
           </span>
         )}
       </button>
-      {t.thinking && <ThinkingText text={t.thinking} />}
+      {t.thinking && (!codex || open) && <ThinkingText text={t.thinking} />}
       {t.fanouts?.map((f) => (
         <FanoutCard key={f.key} fan={f} live={live || now - f.updatedAt < FANOUT_QUIET_MS} bot={bot} />
       ))}

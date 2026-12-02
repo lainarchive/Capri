@@ -49,8 +49,9 @@ export interface HeaderPlacesSlotProps {
 /** Header right: the ONE control (model | reasoning pill + popover). Render a single root element. */
 export interface ModelPickerSlotProps {
   bot: Bot;
-  /** The bot's main chat (model/provider/reasoning come from `chat.open` and `chat.set_model`). */
+  /** The current chat (model/provider/reasoning come from its open and set-model responses). */
   chat: Chat | undefined;
+  session?: string;
 }
 /** Main column when `ui.view === "settings"`, below the "Settings" header. */
 export interface SettingsSlotProps {
