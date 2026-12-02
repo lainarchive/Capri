@@ -306,6 +306,11 @@ async fn put_thread(
     validate_id(&id)?;
     validate_label(&input.title, "title")?;
     validate_label(&input.owner, "owner")?;
+    if input.messages.len() > MESSAGE_LIMIT {
+        return Err(TeamApiError::bad_request(
+            "A team thread supports at most 2000 messages.",
+        ));
+    }
     for message in &input.messages {
         validate_message(message, false)?;
     }
@@ -340,12 +345,10 @@ async fn put_thread(
         .into_values()
         .chain(teammate_messages)
         .collect::<Vec<_>>();
-    if messages.len() > MESSAGE_LIMIT {
-        return Err(TeamApiError::bad_request(
-            "A team thread supports at most 2000 messages.",
-        ));
-    }
     messages.sort_by_key(|message| message.created_at);
+    if messages.len() > MESSAGE_LIMIT {
+        messages.drain(..messages.len() - MESSAGE_LIMIT);
+    }
     let updated_at = crate::store::now_ms();
     let thread = TeamThread {
         id,
@@ -634,6 +637,71 @@ mod tests {
             pair[0]["created_at"].as_u64().expect("timestamp")
                 <= pair[1]["created_at"].as_u64().expect("timestamp")
         }));
+    }
+
+    #[tokio::test]
+    async fn team_thread_updates_keep_the_newest_messages_within_the_limit() {
+        let data = tempfile::tempdir().expect("data directory");
+        let app = team_app(data.path()).await;
+        let initial_messages = (0..MESSAGE_LIMIT)
+            .map(|index| message(&format!("old-{index}"), "user", index as u64))
+            .collect::<Vec<_>>();
+        let initial = request(
+            &app,
+            Method::PUT,
+            "/v1/threads/thread-1",
+            Some(TOKEN),
+            Some(json!({
+                "title":"Shared thread",
+                "owner":"Jaden",
+                "messages":initial_messages
+            })),
+        )
+        .await;
+        assert_eq!(initial.status(), StatusCode::OK);
+
+        let newer_messages = (0..MESSAGE_LIMIT)
+            .map(|index| message(
+                &format!("new-{index}"),
+                "assistant",
+                (MESSAGE_LIMIT + index) as u64,
+            ))
+            .collect::<Vec<_>>();
+        let update = request(
+            &app,
+            Method::PUT,
+            "/v1/threads/thread-1",
+            Some(TOKEN),
+            Some(json!({
+                "title":"Shared thread",
+                "owner":"Jaden",
+                "messages":newer_messages
+            })),
+        )
+        .await;
+        assert_eq!(update.status(), StatusCode::OK);
+        let thread = response_json(update).await;
+        let messages = thread["messages"].as_array().expect("messages");
+        assert_eq!(messages.len(), MESSAGE_LIMIT);
+        assert_eq!(messages[0]["id"], "new-0");
+        assert_eq!(messages[MESSAGE_LIMIT - 1]["id"], format!("new-{}", MESSAGE_LIMIT - 1));
+
+        let too_many = (0..=MESSAGE_LIMIT)
+            .map(|index| message(&format!("overflow-{index}"), "user", index as u64))
+            .collect::<Vec<_>>();
+        let rejected = request(
+            &app,
+            Method::PUT,
+            "/v1/threads/thread-2",
+            Some(TOKEN),
+            Some(json!({
+                "title":"Too many",
+                "owner":"Jaden",
+                "messages":too_many
+            })),
+        )
+        .await;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
