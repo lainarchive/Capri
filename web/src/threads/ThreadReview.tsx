@@ -95,15 +95,17 @@ function ScriptsPopover({ project, cwd, port }: { project: string; cwd: string |
   const [open, setOpen] = useState(false);
   const [setup, setSetup] = useState("");
   const [run, setRun] = useState("");
+  const [check, setCheck] = useState("");
   const [savedRun, setSavedRun] = useState("");
   const [message, setMessage] = useState("");
   const load = async () => {
     setOpen((value) => !value);
     if (open) return;
     try {
-      const scripts = await capriApi<{ setup: string; run: string }>("GET", `/api/projects/scripts?project=${encodeURIComponent(project)}`);
+      const scripts = await capriApi<{ setup: string; run: string; check?: string | null }>("GET", `/api/projects/scripts?project=${encodeURIComponent(project)}`);
       setSetup(scripts.setup);
       setRun(scripts.run);
+      setCheck(scripts.check ?? "");
       setSavedRun(scripts.run);
       setMessage("");
     } catch (reason) {
@@ -112,7 +114,7 @@ function ScriptsPopover({ project, cwd, port }: { project: string; cwd: string |
   };
   const save = async () => {
     try {
-      await capriApi("PUT", `/api/projects/scripts?project=${encodeURIComponent(project)}`, { setup, run });
+      await capriApi("PUT", `/api/projects/scripts?project=${encodeURIComponent(project)}`, { setup, run, check: check.trim() || null });
       setSavedRun(run);
       setMessage("Scripts saved.");
     } catch (reason) {
@@ -125,6 +127,7 @@ function ScriptsPopover({ project, cwd, port }: { project: string; cwd: string |
       {open && <div className="thread-scripts-popover" role="dialog" aria-label="Worktree scripts">
         <label>Setup<textarea value={setup} onChange={(event) => setSetup(event.target.value)} rows={3} /></label>
         <label>Run<textarea value={run} onChange={(event) => setRun(event.target.value)} rows={3} /></label>
+        <label>Check<textarea value={check} onChange={(event) => setCheck(event.target.value)} rows={3} /></label>
         <div className="st-pair">
           <button type="button" className="st-btn primary" onClick={() => void save()}>Save</button>
           <button type="button" className="st-btn" disabled={!cwd || !savedRun.trim() || run !== savedRun} onClick={() => { runTerminalCommand(savedRun, cwd, port); setOpen(false); }}>Run</button>

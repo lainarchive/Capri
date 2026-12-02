@@ -557,6 +557,7 @@ mod tests {
             id: id.into(),
             role: role.into(),
             content: String::new(),
+            auto: false,
             provider_id: None,
             provider_name: None,
             model: None,

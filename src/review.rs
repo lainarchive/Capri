@@ -290,6 +290,8 @@ async fn resolve_provider(
             models: vec![model.clone()],
             prices: BTreeMap::new(),
             cli: None,
+            pool: None,
+            limits: None,
         },
         model,
     ))
@@ -937,6 +939,8 @@ mod tests {
             models: vec!["review-model".into()],
             prices: BTreeMap::new(),
             cli: None,
+            pool: None,
+            limits: None,
         }
     }
 

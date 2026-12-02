@@ -171,6 +171,8 @@ pub(crate) fn upsert_openai_provider(
             models: Vec::new(),
             prices: BTreeMap::new(),
             cli: None,
+            pool: None,
+            limits: None,
         });
     let prices: BTreeMap<String, ModelPrice> = models
         .iter()

@@ -1,3 +1,30 @@
+.settings-browser {
+  display: grid;
+  gap: 14px;
+  max-width: 760px;
+  padding: 24px;
+}
+.settings-browser h2 { margin: 0; font-size: 18px; }
+.settings-browser .set-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  color: var(--body);
+  background: var(--glass, var(--raise));
+}
+.settings-browser-output {
+  max-height: 240px;
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  font: 12px/1.5 var(--mono);
+  white-space: pre-wrap;
+}
 /* Settings: left section list + one small, quiet page. Selection is gray. */
 .st {
   height: 100%;
@@ -83,6 +110,70 @@
   border: 1px solid var(--line);
   border-radius: var(--r);
   background: var(--grp-bg);
+}
+.sb-image {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.sb-image input {
+  width: min(220px, 34vw);
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  color: var(--body);
+  background: var(--glass, var(--raise));
+  font: inherit;
+}
+.sb-error {
+  color: var(--danger);
+}
+.pool-card {
+  padding: 10px 12px;
+}
+.pool-card + .pool-card {
+  border-top: 1px solid var(--line);
+}
+.pool-card > b {
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+}
+.pool-member {
+  padding: 8px 0;
+}
+.pool-member + .pool-member {
+  border-top: 1px solid var(--line);
+}
+.pool-member-head,
+.pool-usage > div:first-child {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--body);
+  font-size: 11.5px;
+}
+.pool-member-head small,
+.pool-member > small {
+  color: var(--quiet);
+  font-size: 10.5px;
+}
+.pool-usage {
+  margin-top: 5px;
+}
+.pool-track {
+  height: 4px;
+  margin-top: 3px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--raise2);
+}
+.pool-track > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
 }
 .st-row {
   display: flex;

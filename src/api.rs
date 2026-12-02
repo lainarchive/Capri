@@ -3,8 +3,11 @@ use std::{
     convert::Infallible,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
 };
 
 use axum::{
@@ -27,12 +30,12 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    Error, Result, mcp,
+    Error, Result, command_path::resolve_executable, mcp,
     provider::{self, ChatMessage, ProviderKind, ProviderView},
     store::{
-        Agent, ChatMessage as StoredMessage, Effort, Image, McpServer, McpTransport, Mode,
-        DevinSettings, Provider, RouteEntry, Store, TeamSettings, Thread, ToolRun, Usage,
-        VoiceSettings, now_ms,
+        Agent, Autonomy, ChatMessage as StoredMessage, Effort, Image, McpServer, McpTransport,
+        Mode, BrowserEngine, BrowserSettings, DevinSettings, Provider, ProviderLimits, RouteEntry, SandboxSettings, Store,
+        TeamSettings, Thread, ToolRun, Usage, VoiceSettings, now_ms,
     },
 };
 
@@ -43,6 +46,7 @@ const TEAM_MESSAGE_MAX_BYTES: usize = 64 * 1024 - 1;
 const TEAM_MESSAGE_TRUNCATION: &str = "\n…[truncated]";
 const TEAM_PAYLOAD_MAX_BYTES: usize = 1536 * 1024;
 const TEAM_MESSAGE_LIMIT: usize = 2_000;
+static SANDBOX_RUN_ID: AtomicU64 = AtomicU64::new(0);
 type ApprovalKey = (String, String);
 pub(crate) type ApprovalMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sender<bool>>>>;
 type ClarificationMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sender<String>>>>;
@@ -65,6 +69,8 @@ pub struct AppState {
     running: Arc<Mutex<HashMap<String, CancellationToken>>>,
     pub(crate) approvals: ApprovalMap,
     pub(crate) session_auto_approve: Arc<tokio::sync::Mutex<HashSet<String>>>,
+    pub(crate) cooldowns: Arc<tokio::sync::Mutex<HashMap<String, u64>>>,
+    browser_origins: Arc<tokio::sync::Mutex<HashMap<String, bool>>>,
     clarifications: ClarificationMap,
 }
 
@@ -128,6 +134,8 @@ impl AppState {
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            browser_origins: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         })
     }
@@ -166,6 +174,8 @@ impl AppState {
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            browser_origins: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
@@ -288,6 +298,7 @@ pub(crate) fn router_with_state(state: AppState, allowed_hosts: Vec<String>) -> 
         .route("/bridge", get(crate::bridge::upgrade))
         .route("/api/health", get(health))
         .route("/api/providers", get(list_providers).post(create_provider))
+        .route("/api/pools", get(get_pools))
         .route("/api/local-providers", get(local_providers))
         .route(
             "/api/local-providers/{id}/connect",
@@ -316,10 +327,24 @@ pub(crate) fn router_with_state(state: AppState, allowed_hosts: Vec<String>) -> 
         .route("/api/team/threads/{id}/comments", post(post_team_comment))
         .route("/api/threads/{id}/share", put(update_thread_sharing))
         .route(
+            "/api/threads/{id}/goal",
+            put(put_thread_goal).delete(delete_thread_goal),
+        )
+        .route("/api/threads/{id}/check-loop", put(put_thread_check_loop))
+        .route(
             "/api/devin/messages",
             get(get_devin_messages).post(post_devin_message),
         )
         .route("/api/providers/test", post(test_provider))
+        .route(
+            "/api/sandbox",
+            get(get_sandbox).put(update_sandbox),
+        )
+        .route("/api/sandbox/test", post(test_sandbox))
+        .route(
+            "/api/settings/general",
+            get(get_general_settings).put(update_general_settings),
+        )
         .route("/api/mcp", get(list_mcp_servers).post(create_mcp_server))
         .route(
             "/api/mcp/{id}",
@@ -339,16 +364,27 @@ pub(crate) fn router_with_state(state: AppState, allowed_hosts: Vec<String>) -> 
             get(get_project_scripts).put(put_project_scripts),
         )
         .route(
+            "/api/browser",
+            get(get_browser_settings).put(put_browser_settings),
+        )
+        .route("/api/browser/install", post(install_browser))
+        .route(
             "/api/threads/{id}",
             get(get_thread).patch(patch_thread).delete(delete_thread),
         )
         .route("/api/threads/{id}/messages", post(post_message))
+        .route("/api/threads/{id}/resume", post(resume_thread))
+        .route("/api/threads/{id}/run", axum::routing::delete(dismiss_thread_run))
         .route("/api/threads/{id}/stop", post(stop_thread))
         .route("/api/threads/{id}/shell", post(shell_thread))
         .route("/api/threads/{id}/files", get(search_thread_files))
         .route(
             "/api/threads/{id}/raw",
             get(get_thread_raw).put(put_thread_raw),
+        )
+        .route(
+            "/api/threads/{id}/artifacts/{name}",
+            get(get_thread_artifact),
         )
         .route("/api/threads/{id}/compact", post(compact_thread))
         .route("/api/threads/{id}/rewind", post(rewind_thread))
@@ -463,6 +499,16 @@ async fn probe_local_provider(state: &AppState, id: &'static str) -> LocalProvid
         "lmstudio" => ("http://localhost:1234/v1/", "http://localhost:1234/v1/models", false),
         _ => ("http://localhost:8000/v1/", "http://localhost:8000/v1/models", false),
     };
+    probe_local_provider_at(state, id, base_url, endpoint, ollama).await
+}
+
+async fn probe_local_provider_at(
+    state: &AppState,
+    id: &'static str,
+    base_url: &'static str,
+    endpoint: &str,
+    ollama: bool,
+) -> LocalProviderStatus {
     let value = tokio::time::timeout(
         Duration::from_millis(1500),
         async {
@@ -557,7 +603,7 @@ async fn get_project_scripts(
     Query(query): Query<ProjectPathQuery>,
 ) -> std::result::Result<Json<crate::store::ProjectScripts>, ApiError> {
     let key = canonical_project_key(&query.project).await?;
-    let scripts = state
+    let mut scripts = state
         .store
         .state
         .lock()
@@ -566,6 +612,9 @@ async fn get_project_scripts(
         .get(&key)
         .cloned()
         .unwrap_or_default();
+    if scripts.check.as_deref().is_none_or(|check| check.trim().is_empty()) {
+        scripts.check = detect_project_check(Path::new(&key));
+    }
     Ok(Json(scripts))
 }
 
@@ -575,10 +624,206 @@ async fn put_project_scripts(
     Json(scripts): Json<crate::store::ProjectScripts>,
 ) -> std::result::Result<Json<crate::store::ProjectScripts>, ApiError> {
     let key = canonical_project_key(&query.project).await?;
+    let mut scripts = scripts;
+    scripts.check = scripts
+        .check
+        .take()
+        .filter(|check| !check.trim().is_empty());
     let mut stored = state.store.state.lock().await;
     stored.project_scripts.insert(key, scripts.clone());
     state.store.save(&stored).await?;
     Ok(Json(scripts))
+}
+
+async fn get_browser_settings(
+    State(state): State<AppState>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let settings = state.store.state.lock().await.browser.clone();
+    let status = match resolve_executable("agent-browser") {
+        Some(executable) => match tokio::time::timeout(
+            Duration::from_secs(5),
+            Command::new(executable).arg("--version").output(),
+        )
+        .await
+        {
+            Ok(Ok(output)) if output.status.success() => {
+                let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                let version = version
+                    .strip_prefix("agent-browser ")
+                    .unwrap_or(&version);
+                format!("agent-browser {version} found")
+            }
+            _ => "Not installed".into(),
+        },
+        None => "Not installed".into(),
+    };
+    Ok(Json(json!({"engine":settings.engine,"status":status})))
+}
+
+#[derive(Deserialize)]
+struct BrowserSettingsRequest {
+    engine: BrowserEngine,
+}
+
+async fn put_browser_settings(
+    State(state): State<AppState>,
+    Json(input): Json<BrowserSettingsRequest>,
+) -> std::result::Result<StatusCode, ApiError> {
+    let mut stored = state.store.state.lock().await;
+    stored.browser = BrowserSettings { engine: input.engine };
+    state.store.save(&stored).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn install_browser(
+    State(_state): State<AppState>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let install = tokio::time::timeout(
+        Duration::from_secs(600),
+        Command::new("npm")
+            .args(["install", "-g", "agent-browser"])
+            .output(),
+    )
+    .await
+    .map_err(|_| Error::Upstream("agent-browser installation timed out.".into()))?
+    .map_err(|_| Error::Upstream("Could not start npm.".into()))?;
+    let mut output = String::from_utf8_lossy(&install.stdout).to_string();
+    output.push_str(&String::from_utf8_lossy(&install.stderr));
+    if !install.status.success() {
+        return Err(Error::Upstream(trim_browser_output(&output)).into());
+    }
+    let executable = resolve_executable("agent-browser")
+        .ok_or_else(|| Error::Upstream("agent-browser was not found after installation.".into()))?;
+    let browser = tokio::time::timeout(
+        Duration::from_secs(600),
+        Command::new(executable).args(["install", "--with-deps"]).output(),
+    )
+    .await
+    .map_err(|_| Error::Upstream("Browser installation timed out.".into()))?
+    .map_err(|_| Error::Upstream("Could not start agent-browser install.".into()))?;
+    output.push_str(&String::from_utf8_lossy(&browser.stdout));
+    output.push_str(&String::from_utf8_lossy(&browser.stderr));
+    if !browser.status.success() {
+        return Err(Error::Upstream(trim_browser_output(&output)).into());
+    }
+    Ok(Json(json!({"output":trim_browser_output(&output)})))
+}
+
+#[derive(Deserialize)]
+struct GoalRequest {
+    objective: String,
+    #[serde(default)]
+    check: Option<String>,
+    #[serde(default = "default_goal_max_turns")]
+    max_turns: u32,
+}
+
+fn default_goal_max_turns() -> u32 {
+    20
+}
+
+async fn put_thread_goal(
+    State(state): State<AppState>,
+    PathParam(id): PathParam<String>,
+    Json(input): Json<GoalRequest>,
+) -> std::result::Result<Json<crate::store::Goal>, ApiError> {
+    let goal = set_thread_goal(
+        &state,
+        &id,
+        input.objective,
+        input.check,
+        input.max_turns,
+    )
+    .await?;
+    Ok(Json(goal))
+}
+
+async fn delete_thread_goal(
+    State(state): State<AppState>,
+    PathParam(id): PathParam<String>,
+) -> std::result::Result<StatusCode, ApiError> {
+    clear_thread_goal(&state, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct CheckLoopRequest {
+    enabled: bool,
+}
+
+async fn put_thread_check_loop(
+    State(state): State<AppState>,
+    PathParam(id): PathParam<String>,
+    Json(input): Json<CheckLoopRequest>,
+) -> std::result::Result<StatusCode, ApiError> {
+    set_thread_check_loop(&state, &id, input.enabled).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn set_thread_goal(
+    state: &AppState,
+    thread_id: &str,
+    objective: String,
+    check: Option<String>,
+    max_turns: u32,
+) -> Result<crate::store::Goal> {
+    let objective = objective.trim();
+    if objective.is_empty() {
+        return Err(Error::Invalid("A goal objective is required.".into()));
+    }
+    let goal = crate::store::Goal {
+        objective: objective.to_owned(),
+        check: check.filter(|check| !check.trim().is_empty()),
+        max_turns: max_turns.clamp(1, 100),
+        turns: 0,
+        status: crate::store::GoalStatus::Active,
+        last_check: None,
+    };
+    let mut stored = state.store.state.lock().await;
+    let thread = stored
+        .threads
+        .iter_mut()
+        .find(|thread| thread.id == thread_id)
+        .ok_or_else(|| Error::NotFound("Thread not found.".into()))?;
+    thread.goal = Some(goal.clone());
+    state.store.save(&stored).await?;
+    Ok(goal)
+}
+
+pub(crate) async fn clear_thread_goal(
+    state: &AppState,
+    thread_id: &str,
+) -> Result<crate::store::Goal> {
+    let mut stored = state.store.state.lock().await;
+    let thread = stored
+        .threads
+        .iter_mut()
+        .find(|thread| thread.id == thread_id)
+        .ok_or_else(|| Error::NotFound("Thread not found.".into()))?;
+    let goal = thread
+        .goal
+        .as_mut()
+        .ok_or_else(|| Error::NotFound("Goal not found.".into()))?;
+    goal.status = crate::store::GoalStatus::Stopped;
+    let goal = goal.clone();
+    state.store.save(&stored).await?;
+    Ok(goal)
+}
+
+pub(crate) async fn set_thread_check_loop(
+    state: &AppState,
+    thread_id: &str,
+    enabled: bool,
+) -> Result<()> {
+    let mut stored = state.store.state.lock().await;
+    let thread = stored
+        .threads
+        .iter_mut()
+        .find(|thread| thread.id == thread_id)
+        .ok_or_else(|| Error::NotFound("Thread not found.".into()))?;
+    thread.check_loop = enabled;
+    state.store.save(&stored).await?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -610,6 +855,65 @@ async fn list_providers(State(state): State<AppState>) -> Json<Vec<ProviderView>
     }),
     );
     Json(views)
+}
+
+async fn get_pools(State(state): State<AppState>) -> Json<Value> {
+    let stored = state.store.state.lock().await;
+    let cooldowns = state.cooldowns.lock().await.clone();
+    let now = now_ms();
+    let mut pools: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for provider in &stored.providers {
+        let Some(pool) = provider.pool.as_deref().filter(|pool| !pool.trim().is_empty()) else {
+            continue;
+        };
+        let five_hour_tokens = stored
+            .usage_ledger
+            .iter()
+            .filter(|mark| mark.provider_id == provider.id && mark.at_ms >= now.saturating_sub(5 * 60 * 60 * 1000))
+            .map(|mark| mark.tokens)
+            .sum::<u64>();
+        let weekly_tokens = stored
+            .usage_ledger
+            .iter()
+            .filter(|mark| mark.provider_id == provider.id && mark.at_ms >= now.saturating_sub(7 * 24 * 60 * 60 * 1000))
+            .map(|mark| mark.tokens)
+            .sum::<u64>();
+        let recent_hour = stored
+            .usage_ledger
+            .iter()
+            .filter(|mark| mark.provider_id == provider.id && mark.at_ms >= now.saturating_sub(60 * 60 * 1000))
+            .map(|mark| mark.tokens)
+            .sum::<u64>();
+        let cooldown_until = cooldowns.get(&provider.id).copied().filter(|until| *until > now);
+        let runs_out_in_ms = provider.limits.as_ref().and_then(|limits| {
+            [
+                limits.five_hour_tokens.map(|limit| (limit, five_hour_tokens)),
+                limits.weekly_tokens.map(|limit| (limit, weekly_tokens)),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|(limit, used)| *limit > *used && recent_hour > 0)
+            .map(|(limit, used)| {
+                (u128::from(limit - used) * 3_600_000 / u128::from(recent_hour))
+                    .min(u128::from(u64::MAX)) as u64
+            })
+            .min()
+        });
+        pools.entry(pool.to_owned()).or_default().push(json!({
+            "id":provider.id,
+            "name":provider.name,
+            "enabled":provider.enabled,
+            "five_hour_tokens":five_hour_tokens,
+            "weekly_tokens":weekly_tokens,
+            "limits":provider.limits,
+            "cooldown_remaining_ms":cooldown_until.map(|until| until.saturating_sub(now)),
+            "reset_at_ms":cooldown_until,
+            "runs_out_in_ms":runs_out_in_ms
+        }));
+    }
+    Json(json!({
+        "pools":pools.into_iter().map(|(name, members)| json!({"name":name,"members":members})).collect::<Vec<_>>()
+    }))
 }
 
 async fn get_voice_settings(State(state): State<AppState>) -> Json<VoiceSettings> {
@@ -752,6 +1056,106 @@ impl TeamSettingsView {
             unshared,
         }
     }
+}
+
+async fn get_sandbox(State(state): State<AppState>) -> Json<SandboxSettings> {
+    Json(state.store.state.lock().await.sandbox.clone())
+}
+
+#[derive(Serialize, Deserialize)]
+struct GeneralSettings {
+    auto_resume: bool,
+}
+
+async fn get_general_settings(State(state): State<AppState>) -> Json<GeneralSettings> {
+    Json(GeneralSettings {
+        auto_resume: state.store.state.lock().await.auto_resume,
+    })
+}
+
+async fn update_general_settings(
+    State(state): State<AppState>,
+    Json(input): Json<GeneralSettings>,
+) -> std::result::Result<Json<GeneralSettings>, ApiError> {
+    let mut stored = state.store.state.lock().await;
+    stored.auto_resume = input.auto_resume;
+    state.store.save(&stored).await?;
+    Ok(Json(input))
+}
+
+#[derive(Deserialize)]
+struct SandboxUpdate {
+    enabled: bool,
+    image: String,
+    network: bool,
+}
+
+async fn update_sandbox(
+    State(state): State<AppState>,
+    Json(input): Json<SandboxUpdate>,
+) -> std::result::Result<Json<SandboxSettings>, ApiError> {
+    if input.image.trim().is_empty() || input.image.len() > 256 {
+        return Err(Error::Invalid("A valid sandbox image is required.".into()).into());
+    }
+    let mut stored = state.store.state.lock().await;
+    stored.sandbox.enabled = input.enabled;
+    stored.sandbox.image = input.image.trim().to_owned();
+    stored.sandbox.network = input.network;
+    stored.sandbox.runtime = detected_sandbox_runtime();
+    let updated = stored.sandbox.clone();
+    state.store.save(&stored).await?;
+    Ok(Json(updated))
+}
+
+async fn test_sandbox(
+    State(state): State<AppState>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let settings = state.store.state.lock().await.sandbox.clone();
+    if !sandbox_runtime_available(&settings.runtime) {
+        return Err(Error::Upstream(
+            "Sandbox is on but Docker/Podman wasn't found.".into(),
+        )
+        .into());
+    }
+    let command = Command::new(&settings.runtime)
+        .args(sandbox_test_argv(&settings.image, settings.network))
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(Duration::from_secs(90), command)
+        .await
+        .map_err(|_| Error::Upstream("Sandbox test timed out.".into()))?
+        .map_err(|_| Error::Upstream("Sandbox is on but Docker/Podman wasn't found.".into()))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::Upstream(truncate_output(&detail, 4 * 1024)).into());
+    }
+    Ok(Json(json!({"ok": true})))
+}
+
+fn sandbox_test_argv(image: &str, network: bool) -> Vec<String> {
+    let mut args = vec!["run".into(), "--rm".into()];
+    if !network {
+        args.extend(["--network".into(), "none".into()]);
+    }
+    args.extend([image.into(), "true".into()]);
+    args
+}
+
+fn detected_sandbox_runtime() -> String {
+    ["docker", "podman"]
+        .into_iter()
+        .find(|runtime| sandbox_runtime_available(runtime))
+        .unwrap_or("docker")
+        .to_owned()
+}
+
+fn sandbox_runtime_available(runtime: &str) -> bool {
+    if !matches!(runtime, "docker" | "podman") {
+        return false;
+    }
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|directory| directory.join(runtime).is_file())
+    })
 }
 
 async fn get_team_settings(State(state): State<AppState>) -> Json<TeamSettingsView> {
@@ -1290,6 +1694,8 @@ struct CreateProvider {
     models: Option<Vec<String>>,
     #[serde(default)]
     prices: BTreeMap<String, crate::store::ModelPrice>,
+    pool: Option<String>,
+    limits: Option<ProviderLimits>,
 }
 
 async fn create_provider(
@@ -1307,6 +1713,8 @@ async fn create_provider(
         models: input.models.unwrap_or_default(),
         prices: input.prices,
         cli: None,
+        pool: input.pool.filter(|pool| !pool.trim().is_empty()),
+        limits: input.limits,
     };
     let view = provider::view(&provider);
     let mut stored = state.store.state.lock().await;
@@ -1416,6 +1824,8 @@ struct PatchProvider {
     api_key: Option<String>,
     models: Option<Vec<String>>,
     prices: Option<BTreeMap<String, crate::store::ModelPrice>>,
+    pool: Option<String>,
+    limits: Option<ProviderLimits>,
 }
 
 async fn patch_provider(
@@ -1430,6 +1840,8 @@ async fn patch_provider(
             || input.api_key.is_some()
             || input.models.is_some()
             || input.prices.is_some()
+            || input.pool.is_some()
+            || input.limits.is_some()
         {
             return Err(Error::Invalid("Only the enabled state can be changed for a CLI provider.".into(),
             ).into());
@@ -1464,6 +1876,12 @@ async fn patch_provider(
     }
     if let Some(prices) = input.prices {
         provider.prices = prices;
+    }
+    if let Some(pool) = input.pool {
+        provider.pool = (!pool.trim().is_empty()).then_some(pool);
+    }
+    if let Some(limits) = input.limits {
+        provider.limits = Some(limits);
     }
     if let Some(models) = input.models {
         provider.models = models;
@@ -1597,6 +2015,8 @@ async fn test_provider(
         models: Vec::new(),
         prices: Default::default(),
         cli: None,
+        pool: None,
+        limits: None,
     };
     let models = provider::fetch_models(&state.client, &candidate).await?;
     Ok(Json(json!({ "ok": true, "models": models })))
@@ -1955,6 +2375,266 @@ async fn get_thread_raw(
     Ok(response)
 }
 
+fn browser_argv(thread_id: &str, engine: BrowserEngine, args: &[String]) -> Vec<String> {
+    let session = thread_id.chars().take(8).collect::<String>();
+    let mut argv = vec!["--session".into(), format!("capri-{session}")];
+    if engine == BrowserEngine::Lightpanda {
+        argv.extend(["--engine".into(), "lightpanda".into()]);
+    }
+    argv.extend(args.iter().cloned());
+    argv
+}
+
+async fn close_browser_session(thread_id: &str, engine: BrowserEngine) {
+    let Some(executable) = resolve_executable("agent-browser") else {
+        return;
+    };
+    let args = browser_argv(thread_id, engine, &["close".into()]);
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new(executable).args(args).output(),
+    )
+    .await;
+}
+
+const BROWSER_COMMANDS: &[&str] = &[
+    "open", "back", "forward", "reload", "read", "snapshot", "get", "is", "click", "dblclick",
+    "fill", "type", "press", "hover", "focus", "select", "check", "uncheck", "scroll", "wait",
+    "screenshot", "console", "errors", "tab", "find", "vitals", "eval", "close",
+];
+
+fn browser_allowed(command: &str, autonomy: Autonomy) -> bool {
+    BROWSER_COMMANDS.contains(&command)
+        && (command != "eval" || matches!(autonomy, Autonomy::Medium | Autonomy::High))
+}
+
+fn browser_url_external(input: &str, project_dir: Option<&str>) -> bool {
+    let Ok(url) = reqwest::Url::parse(input) else {
+        return true;
+    };
+    match url.scheme() {
+        "http" | "https" => !matches!(
+            url.host_str().unwrap_or_default().to_ascii_lowercase().as_str(),
+            "localhost" | "127.0.0.1" | "::1"
+        ),
+        "file" => {
+            let Some(project_dir) = project_dir else {
+                return true;
+            };
+            let Ok(root) = std::fs::canonicalize(project_dir) else {
+                return true;
+            };
+            let Ok(file_path) = url.to_file_path() else {
+                return true;
+            };
+            let Ok(path) = std::fs::canonicalize(file_path) else {
+                return true;
+            };
+            !path.starts_with(root)
+        }
+        _ => true,
+    }
+}
+
+fn browser_origin_after_command(output: &str, project_dir: Option<&str>) -> bool {
+    browser_url_external(output.trim(), project_dir)
+}
+
+async fn browser_external(state: &AppState, thread: &Thread, args: &Value) -> bool {
+    let Some(args) = args.get("args").and_then(Value::as_array) else {
+        return true;
+    };
+    let command = args.first().and_then(Value::as_str).unwrap_or_default();
+    if command == "open" {
+        let external = args
+            .get(1)
+            .and_then(Value::as_str)
+            .map(|url| browser_url_external(url, thread.project_dir.as_deref()))
+            .unwrap_or(true);
+        state
+            .browser_origins
+            .lock()
+            .await
+            .insert(thread.id.clone(), external);
+        return external;
+    }
+    if matches!(command, "back" | "forward") {
+        return true;
+    }
+    state
+        .browser_origins
+        .lock()
+        .await
+        .get(&thread.id)
+        .copied()
+        .unwrap_or(true)
+}
+
+fn valid_browser_artifact(name: &str) -> bool {
+    name.strip_prefix("shot-")
+        .and_then(|name| name.strip_suffix(".png"))
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn artifact_thread_component(thread_id: &str) -> Option<&str> {
+    (!thread_id.is_empty()
+        && thread_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
+    .then_some(thread_id)
+}
+
+async fn run_browser_tool(
+    state: &AppState,
+    thread: &Thread,
+    args: &Value,
+    cancellation: &CancellationToken,
+) -> Result<String> {
+    let args = args
+        .get("args")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Error::Invalid("browser requires an args array.".into()))?
+        .iter()
+        .map(|arg| {
+            arg.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| Error::Invalid("browser args must be strings.".into()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let command = args.first().map(String::as_str).unwrap_or_default();
+    if !BROWSER_COMMANDS.contains(&command) {
+        return Err(Error::Invalid(format!("browser: '{command}' isn't allowed")));
+    }
+    let autonomy = thread_autonomy(state, &thread.id).await;
+    if !browser_allowed(command, autonomy) {
+        return Err(Error::Invalid(format!("browser: '{command}' isn't allowed")));
+    }
+    let engine = state.store.state.lock().await.browser.engine;
+    let mut argv = browser_argv(&thread.id, engine, &args);
+    let mut artifact = None;
+    if command == "screenshot" {
+        let component = artifact_thread_component(&thread.id)
+            .ok_or_else(|| Error::Invalid("Invalid thread id.".into()))?;
+        let name = format!("shot-{}.png", now_ms());
+        let directory = state.store.data_dir().join("artifacts").join(component);
+        tokio::fs::create_dir_all(&directory)
+            .await
+            .map_err(|_| Error::Upstream("Could not create browser artifact directory.".into()))?;
+        argv.truncate(2 + usize::from(engine == BrowserEngine::Lightpanda) * 2);
+        argv.extend(["screenshot".into(), directory.join(&name).to_string_lossy().into_owned()]);
+        artifact = Some(name);
+    }
+    let executable = resolve_executable("agent-browser")
+        .ok_or_else(|| Error::Upstream("agent-browser is not installed.".into()))?;
+    let child = Command::new(&executable)
+        .args(&argv)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| Error::Upstream("Could not start agent-browser.".into()))?;
+    let output = tokio::select! {
+        output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output()) => {
+            output
+                .map_err(|_| Error::Upstream("Browser command timed out.".into()))?
+                .map_err(|_| Error::Upstream("Browser command failed.".into()))?
+        }
+        _ = cancellation.cancelled() => return Err(Error::Upstream("Browser command stopped.".into())),
+    };
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if !output.status.success() {
+        return Err(Error::Upstream(trim_browser_output(&text)));
+    }
+    let url_args = browser_argv(&thread.id, engine, &["get".into(), "url".into()]);
+    let external = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new(&executable).args(url_args).output(),
+    )
+    .await
+    .ok()
+    .and_then(|result| result.ok())
+    .filter(|output| output.status.success())
+    .map(|output| {
+        browser_origin_after_command(
+            &String::from_utf8_lossy(&output.stdout),
+            thread.project_dir.as_deref(),
+        )
+    })
+    .unwrap_or(true);
+    state
+        .browser_origins
+        .lock()
+        .await
+        .insert(thread.id.clone(), external);
+    if let Some(name) = artifact {
+        return Ok(format!("Saved screenshot {name}"));
+    }
+    Ok(trim_browser_output(&text))
+}
+
+fn trim_browser_output(output: &str) -> String {
+    if output.len() <= 8 * 1024 {
+        return output.to_owned();
+    }
+    let marker = "… trimmed …";
+    let keep = (8 * 1024 - marker.len()) / 2;
+    let mut start = keep;
+    while !output.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = output.len() - keep;
+    while !output.is_char_boundary(end) {
+        end += 1;
+    }
+    format!("{}{marker}{}", &output[..start], &output[end..])
+}
+
+async fn get_thread_artifact(
+    State(state): State<AppState>,
+    PathParam((id, name)): PathParam<(String, String)>,
+) -> std::result::Result<Response, ApiError> {
+    if !valid_browser_artifact(&name) {
+        return Err(Error::NotFound("Artifact not found.".into()).into());
+    }
+    let thread_exists = state.store.state.lock().await.threads.iter().any(|thread| thread.id == id);
+    let Some(component) = artifact_thread_component(&id).filter(|_| thread_exists) else {
+        return Err(Error::NotFound("Artifact not found.".into()).into());
+    };
+    let directory = state.store.data_dir().join("artifacts").join(component);
+    let root = tokio::fs::canonicalize(&directory)
+        .await
+        .map_err(|_| Error::NotFound("Artifact not found.".into()))?;
+    let path = tokio::fs::canonicalize(directory.join(name))
+        .await
+        .map_err(|_| Error::NotFound("Artifact not found.".into()))?;
+    if !path.starts_with(&root) {
+        return Err(Error::NotFound("Artifact not found.".into()).into());
+    }
+    let metadata = tokio::fs::metadata(&path)
+        .await
+        .map_err(|_| Error::NotFound("Artifact not found.".into()))?;
+    if metadata.len() > 25 * 1024 * 1024 {
+        return Err(Error::Invalid("Artifact is too large.".into()).into());
+    }
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|_| Error::NotFound("Artifact not found.".into()))?;
+    let mut response = Response::new(Body::from(bytes));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("image/png"),
+    );
+    response.headers_mut().insert(
+        axum::http::HeaderName::from_static("x-content-type-options"),
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    Ok(response)
+}
+
 #[derive(Deserialize)]
 struct RawWrite {
     content: String,
@@ -2034,6 +2714,7 @@ struct PatchThread {
     title: Option<String>,
     project_dir: Option<String>,
     auto_approve: Option<bool>,
+    autonomy: Option<Autonomy>,
     route: Option<Vec<RouteEntry>>,
     mode: Option<Mode>,
     #[serde(default, deserialize_with = "deserialize_nullable_field")]
@@ -2074,7 +2755,15 @@ async fn patch_thread(
     if let Some(project_dir) = input.project_dir {
         thread.project_dir = normalize_project_dir(project_dir);
     }
-    if let Some(auto_approve) = input.auto_approve {
+    if let Some(autonomy) = input.autonomy {
+        thread.autonomy = autonomy;
+        thread.auto_approve = autonomy == Autonomy::High;
+    } else if let Some(auto_approve) = input.auto_approve {
+        thread.autonomy = if auto_approve {
+            Autonomy::High
+        } else {
+            Autonomy::Low
+        };
         thread.auto_approve = auto_approve;
     }
     if let Some(route) = input.route {
@@ -2106,6 +2795,10 @@ async fn delete_thread(
         return Err(Error::NotFound("Thread not found.".into()).into());
     }
     state.store.save(&stored).await?;
+    drop(stored);
+    state.browser_origins.lock().await.remove(&id);
+    let engine = state.store.state.lock().await.browser.engine;
+    close_browser_session(&id, engine).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2118,6 +2811,8 @@ pub(crate) struct PostMessage {
     pub(crate) attachments: Vec<String>,
     #[serde(default)]
     pub(crate) images: Vec<Image>,
+    #[serde(default)]
+    pub(crate) auto: bool,
 }
 
 fn validate_images(images: &[Image]) -> Result<()> {
@@ -2236,6 +2931,9 @@ async fn start_message_cancellable(
             .ok_or_else(|| Error::NotFound("Thread not found.".into()))?;
         let route = input.route.unwrap_or_else(|| thread.route.clone());
         let now = now_ms();
+        if !input.auto {
+            thread.check_rounds = 0;
+        }
         if let Some(replace_from) = input.replace_from {
             let index = thread
                 .messages
@@ -2249,10 +2947,18 @@ async fn start_message_cancellable(
         }
         thread.route = route.clone();
         thread.updated_at = now;
+        let resumes = thread.run.as_ref().map_or(0, |run| run.resumes);
+        thread.run = Some(crate::store::RunMark {
+            started_at: now,
+            status: "running".into(),
+            reason: None,
+            resumes,
+        });
         thread.messages.push(StoredMessage {
             id: Uuid::new_v4().to_string(),
             role: "user".into(),
             content: input.content,
+            auto: input.auto,
             provider_id: None,
             provider_name: None,
             model: None,
@@ -2272,16 +2978,118 @@ async fn start_message_cancellable(
     };
 
     let (sender, receiver) = mpsc::unbounded_channel::<String>();
+    emit(&sender, json!({"type":"run_state","run":thread.run.clone()}));
     let user_message = thread.messages.last().cloned();
     if let Some(message) = user_message {
         emit(&sender, json!({ "type": "user", "message": message }));
     }
     let task_sender = sender.clone();
+    let state_sender = sender.clone();
+    let cleanup_state = state.clone();
+    let thread_id = thread.id.clone();
     tokio::spawn(async move {
         let _running_guard = running_guard;
         run_route(state, thread, route, task_sender, cancellation).await;
+        let mut stored = cleanup_state.store.state.lock().await;
+        if let Some(thread) = stored.threads.iter_mut().find(|thread| thread.id == thread_id)
+            && thread.run.as_ref().is_some_and(|run| run.status != "paused")
+        {
+            thread.run = None;
+        }
+        let run = stored
+            .threads
+            .iter()
+            .find(|thread| thread.id == thread_id)
+            .and_then(|thread| thread.run.clone());
+        let _ = cleanup_state.store.save(&stored).await;
+        drop(stored);
+        emit(&state_sender, json!({"type":"run_state","run":run}));
     });
     Ok(receiver)
+}
+
+async fn resume_prompt(state: &AppState, id: &str) -> std::result::Result<String, ApiError> {
+    let stored = state.store.state.lock().await;
+    let run = stored
+        .threads
+        .iter()
+        .find(|thread| thread.id == id)
+        .and_then(|thread| thread.run.as_ref())
+        .filter(|run| run.status == "paused" || run.status == "interrupted")
+        .ok_or_else(|| Error::Invalid("This thread has no interrupted run to resume.".into()))?;
+    Ok(format!(
+        "Resume: your previous run was interrupted ({}). Check the current state of the files and continue where you left off.",
+        run.reason.as_deref().unwrap_or_default()
+    ))
+}
+
+async fn resume_thread(
+    State(state): State<AppState>,
+    PathParam(id): PathParam<String>,
+) -> std::result::Result<Response, ApiError> {
+    let content = resume_prompt(&state, &id).await?;
+    let receiver = start_message(
+        state,
+        id,
+        PostMessage {
+            content,
+            route: None,
+            replace_from: None,
+            attachments: Vec::new(),
+            images: Vec::new(),
+            auto: false,
+        },
+    )
+    .await?;
+    let stream = UnboundedReceiverStream::new(receiver)
+        .map(|event| Ok::<Bytes, Infallible>(Bytes::from(event)));
+    let mut response = Response::new(Body::from_stream(stream));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/event-stream"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
+    );
+    Ok(response)
+}
+
+async fn dismiss_thread_run(
+    State(state): State<AppState>,
+    PathParam(id): PathParam<String>,
+) -> std::result::Result<StatusCode, ApiError> {
+    let mut stored = state.store.state.lock().await;
+    let thread = stored
+        .threads
+        .iter_mut()
+        .find(|thread| thread.id == id)
+        .ok_or_else(|| Error::NotFound("Thread not found.".into()))?;
+    thread.run = None;
+    state.store.save(&stored).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn resume_bridge_thread(
+    state: &AppState,
+    id: &str,
+) -> std::result::Result<UnboundedReceiver<String>, String> {
+    let content = resume_prompt(state, id)
+        .await
+        .map_err(|error| error.0.to_string())?;
+    start_bridge_message(
+        state,
+        id,
+        PostMessage {
+            content,
+            route: None,
+            replace_from: None,
+            attachments: Vec::new(),
+            images: Vec::new(),
+            auto: false,
+        },
+    )
+    .await
 }
 
 async fn stop_thread(
@@ -2401,21 +3209,17 @@ async fn shell_thread(
     if !Path::new(&project_dir).is_dir() {
         return Err(Error::Invalid("Project folder not found.".into()).into());
     }
-    let output = tokio::select! {
-        output = run_project_command(&project_dir, &input.command, port) => {
-            match output {
-                Ok(output) => output,
-                Err(Error::Upstream(output)) => output,
-                Err(error) => error.to_string(),
-            }
-        }
-        _ = cancellation.cancelled() => "Stopped.".into(),
+    let output = match run_project_command(&project_dir, &input.command, port, &cancellation).await {
+        Ok(output) => output,
+        Err(Error::Upstream(output)) => output,
+        Err(error) => error.to_string(),
     };
     let now = now_ms();
     let message = StoredMessage {
         id: Uuid::new_v4().to_string(),
         role: "user".into(),
         content: format!("$ {}\n{output}", input.command),
+        auto: false,
         provider_id: None,
         provider_name: None,
         model: None,
@@ -2632,6 +3436,7 @@ async fn compact_thread(
                     id: Uuid::new_v4().to_string(),
                     role: "assistant".into(),
                     content: agent_content_snapshot(&partial),
+                    auto: false,
                     provider_id: Some(candidate.id.clone()),
                     provider_name: Some(candidate.name.clone()),
                     model: Some(entry.model.clone()),
@@ -2673,6 +3478,7 @@ async fn compact_thread(
         id: Uuid::new_v4().to_string(),
         role: "assistant".into(),
         content,
+        auto: false,
         provider_id: Some(provider.id),
         provider_name: Some(provider.name),
         model: Some(model),
@@ -2730,18 +3536,24 @@ async fn rewind_thread(
     let index = snapshot
         .messages
         .iter()
-        .rposition(|message| message.role == "user")
+        .rposition(|message| message.role == "user" && !message.auto)
         .ok_or_else(|| Error::Invalid("There is no user turn to rewind.".into()))?;
-    let turn_id = snapshot.messages[index].id.clone();
+    let turns = snapshot.messages[index..]
+        .iter()
+        .filter(|message| message.role == "user")
+        .map(|message| message.id.clone())
+        .collect::<Vec<_>>();
     if let Some(project_dir) = snapshot.project_dir.as_deref() {
-        crate::checkpoint::undo_turn(
-            state.store.data_dir(),
-            &snapshot.id,
-            &turn_id,
-            project_dir,
-            false,
-        )
-        .await?;
+        for turn in turns.iter().rev() {
+            crate::checkpoint::undo_turn(
+                state.store.data_dir(),
+                &snapshot.id,
+                turn,
+                project_dir,
+                false,
+            )
+            .await?;
+        }
     }
     let mut stored = state.store.state.lock().await;
     let thread = stored
@@ -2752,7 +3564,7 @@ async fn rewind_thread(
     let index = thread
         .messages
         .iter()
-        .rposition(|message| message.role == "user")
+        .rposition(|message| message.role == "user" && !message.auto)
         .ok_or_else(|| Error::Invalid("There is no user turn to rewind.".into()))?;
     thread.messages.truncate(index);
     thread.updated_at = now_ms();
@@ -2831,11 +3643,13 @@ enum BuiltinTool {
     PluginManager,
     Delegate,
     UpdateTodos,
+    Browser,
 }
 
 #[derive(Clone)]
 enum ToolTarget {
     Builtin(BuiltinTool),
+    Browser { external: bool },
     Plugin {
         directory: PathBuf,
         tool: crate::plugin::PluginTool,
@@ -2916,7 +3730,7 @@ struct AgentFailure {
     stopped: bool,
 }
 
-fn builtin_definitions() -> [(BuiltinTool, provider::ProviderTool); 4] {
+fn builtin_definitions() -> [(BuiltinTool, provider::ProviderTool); 5] {
     #[cfg(windows)]
     let run_command_description = "Run a command with cmd in the project.";
     #[cfg(not(windows))]
@@ -2953,6 +3767,14 @@ fn builtin_definitions() -> [(BuiltinTool, provider::ProviderTool); 4] {
                 name: "run_command".into(),
                 description: run_command_description.into(),
                 input_schema: json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}),
+            },
+        ),
+        (
+            BuiltinTool::Browser,
+            provider::ProviderTool {
+                name: "browser".into(),
+                description: "Drive a real Chrome via agent-browser. Loop: open <url> → snapshot -i (interactive elements with refs like @e3) → click/fill/press using refs → snapshot -i again after the page changes. Use screenshot to see the page and console/errors to read problems. Prefer snapshot over screenshot.".into(),
+                input_schema: json!({"type":"object","properties":{"args":{"type":"array","items":{"type":"string"}}},"required":["args"]}),
             },
         ),
     ]
@@ -3240,14 +4062,14 @@ async fn request_user_answer(
     answer
 }
 
-pub(crate) async fn thread_auto_approve(state: &AppState, thread_id: &str) -> bool {
+pub(crate) async fn thread_autonomy(state: &AppState, thread_id: &str) -> Autonomy {
     if state
         .session_auto_approve
         .lock()
         .await
         .contains(thread_id)
     {
-        return true;
+        return Autonomy::High;
     }
     state
         .store
@@ -3257,7 +4079,115 @@ pub(crate) async fn thread_auto_approve(state: &AppState, thread_id: &str) -> bo
         .threads
         .iter()
         .find(|thread| thread.id == thread_id)
-        .is_some_and(|thread| thread.auto_approve)
+        .map_or(Autonomy::Low, |thread| thread.autonomy)
+}
+
+fn risky_command(command: &str) -> bool {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let chars = command.char_indices().collect::<Vec<_>>();
+    for (position, &(index, character)) in chars.iter().enumerate() {
+        if !matches!(character, ';' | '&' | '|') {
+            continue;
+        }
+        let previous = position
+            .checked_sub(1)
+            .and_then(|previous| chars.get(previous))
+            .map(|(_, character)| *character);
+        let next = chars.get(position + 1).map(|(_, character)| *character);
+        let pipe = character == '|' && previous != Some('|') && next != Some('|');
+        segments.push((
+            command[start..index]
+                .split_whitespace()
+                .map(str::to_ascii_lowercase)
+                .collect::<Vec<_>>(),
+            pipe,
+        ));
+        start = index + character.len_utf8();
+    }
+    segments.push((
+        command[start..]
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect::<Vec<_>>(),
+        false,
+    ));
+
+    segments.iter().enumerate().any(|(index, (argv, piped))| {
+        let Some(command) = argv.first().map(String::as_str) else {
+            return false;
+        };
+        let recursive = |flag: &str| {
+            flag.starts_with('-') && !flag.starts_with("--") && flag.contains('r')
+        };
+        let next_command = segments[index + 1..]
+            .iter()
+            .find_map(|(argv, _)| argv.first().map(String::as_str));
+        (command == "rm" && argv.iter().skip(1).any(|arg| recursive(arg)))
+            || command == "dd"
+            || command.starts_with("mkfs")
+            || matches!(command, "sudo" | "docker")
+            || (command == "chmod" && argv.iter().skip(1).any(|arg| recursive(arg)))
+            || matches!(argv.as_slice(), [git, push, ..] if git == "git" && push == "push")
+            || matches!(
+                argv.as_slice(),
+                [git, reset, hard, ..] if git == "git" && reset == "reset" && hard == "--hard"
+            )
+            || matches!(
+                argv.as_slice(),
+                [git, clean, ..] if git == "git" && clean == "clean"
+            )
+            || matches!(
+                argv.as_slice(),
+                [npm, publish, ..] if npm == "npm" && publish == "publish"
+            )
+            || matches!(
+                argv.as_slice(),
+                [cargo, publish, ..] if cargo == "cargo" && publish == "publish"
+            )
+            || (*piped
+                && matches!(command, "curl" | "wget")
+                && matches!(next_command, Some("sh" | "bash")))
+    })
+}
+
+fn needs_approval(
+    autonomy: Autonomy,
+    target: &ToolTarget,
+    command: Option<&str>,
+) -> bool {
+    match autonomy {
+        Autonomy::Off if matches!(target, ToolTarget::Browser { .. }) => true,
+        Autonomy::Low | Autonomy::Medium if let ToolTarget::Browser { external } = target => *external,
+        Autonomy::High => false,
+        Autonomy::Off => !matches!(
+            target,
+            ToolTarget::Builtin(
+                BuiltinTool::ReadFile
+                    | BuiltinTool::ListDir
+                    | BuiltinTool::AskUser
+                    | BuiltinTool::LoadSkill
+                    | BuiltinTool::Delegate
+                    | BuiltinTool::UpdateTodos
+            )
+        ),
+        Autonomy::Low => matches!(
+            target,
+            ToolTarget::Builtin(BuiltinTool::RunCommand)
+                | ToolTarget::Plugin { .. }
+                | ToolTarget::Mcp { .. }
+                | ToolTarget::Builtin(BuiltinTool::PluginManager)
+        ),
+        Autonomy::Medium => match target {
+            ToolTarget::Builtin(BuiltinTool::RunCommand) => {
+                command.is_some_and(risky_command)
+            }
+            ToolTarget::Plugin { .. }
+            | ToolTarget::Mcp { .. }
+            | ToolTarget::Builtin(BuiltinTool::PluginManager) => true,
+            _ => false,
+        },
+    }
 }
 
 fn redact_tool_args(args: &Value, api_key: Option<&str>) -> Value {
@@ -3360,6 +4290,11 @@ async fn agent_system_prompt(state: &AppState, thread: &Thread) -> Option<String
     }
     if thread.mode == Mode::Creator {
         parts.push("Creator mode: the user wants a Capri plugin. Load the plugin-development skill first, then build the plugin in .capri/plugins/<id>/ in this project, install it with plugin_manager, and test every new tool before you finish.".into());
+    }
+    if let Some(port) = thread.port {
+        parts.push(format!(
+            "The project's dev server for this thread is at http://127.0.0.1:{port}."
+        ));
     }
     let mut notes = Vec::new();
     let skills = crate::plugin::skill_sources(&state.store, &mut notes).await;
@@ -3605,6 +4540,7 @@ fn run_child_task(
                 replace_from: None,
                 attachments: Vec::new(),
                 images: Vec::new(),
+                auto: false,
             },
             cancellation,
         )
@@ -3836,7 +4772,9 @@ async fn run_builtin(
     tool: BuiltinTool,
     args: &Value,
     project_dir: &str,
-    port: Option<u16>,
+    state: &AppState,
+    thread: &Thread,
+    cancellation: &CancellationToken,
 ) -> mcp::ToolResult {
     let result = async {
         match tool {
@@ -3924,7 +4862,8 @@ async fn run_builtin(
                     .get("command")
                     .and_then(Value::as_str)
                     .ok_or_else(|| Error::Invalid("A command is required.".into()))?;
-                run_project_command(project_dir, command, port).await
+                run_project_command_for_thread(state, thread, project_dir, command, cancellation)
+                    .await
             }
             BuiltinTool::AskUser => Err(Error::Invalid(
                 "The ask_user tool requires an active chat turn.".into(),
@@ -3935,6 +4874,7 @@ async fn run_builtin(
             BuiltinTool::PluginManager | BuiltinTool::Delegate | BuiltinTool::UpdateTodos => Err(
                 Error::Invalid("This tool requires an active chat turn.".into()),
             ),
+            BuiltinTool::Browser => run_browser_tool(state, thread, args, cancellation).await,
         }
     }
     .await;
@@ -3947,8 +4887,210 @@ async fn run_builtin(
     }
 }
 
-async fn run_project_command(project_dir: &str, command: &str, port: Option<u16>) -> Result<String> {
-    run_project_command_with_timeout(project_dir, command, port, Duration::from_secs(120)).await
+async fn run_project_command(
+    project_dir: &str,
+    command: &str,
+    port: Option<u16>,
+    cancellation: &CancellationToken,
+) -> Result<String> {
+    run_project_command_with_timeout(
+        project_dir,
+        command,
+        port,
+        Duration::from_secs(120),
+        cancellation,
+    )
+    .await
+}
+
+fn docker_argv_builder(
+    project_dir: &str,
+    command: &str,
+    image: &str,
+    network: bool,
+    container_name: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "run".into(),
+        "--rm".into(),
+        "-i".into(),
+        "--name".into(),
+        container_name.into(),
+        "-v".into(),
+        format!("{project_dir}:/work"),
+        "-w".into(),
+        "/work".into(),
+        "-e".into(),
+        "CAPRI_PORT".into(),
+        "-e".into(),
+        "PORT".into(),
+    ];
+    if !network {
+        args.extend(["--network".into(), "none".into()]);
+    }
+    args.extend([
+        image.into(),
+        "sh".into(),
+        "-lc".into(),
+        command.into(),
+    ]);
+    args
+}
+
+struct SandboxContainerCleanup {
+    runtime: String,
+    name: String,
+    armed: bool,
+}
+
+impl SandboxContainerCleanup {
+    fn new(runtime: String, name: String) -> Self {
+        Self {
+            runtime,
+            name,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SandboxContainerCleanup {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let runtime = self.runtime.clone();
+        let name = self.name.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = Command::new(runtime)
+                    .args(["rm", "-f"])
+                    .arg(name)
+                    .output()
+                    .await;
+            });
+        } else {
+            let _ = std::process::Command::new(&self.runtime)
+                .args(["rm", "-f"])
+                .arg(&self.name)
+                .status();
+        }
+    }
+}
+
+async fn run_project_command_for_thread(
+    state: &AppState,
+    thread: &Thread,
+    project_dir: &str,
+    command: &str,
+    cancellation: &CancellationToken,
+) -> Result<String> {
+    run_project_command_for_thread_with_timeout(
+        state,
+        thread,
+        project_dir,
+        command,
+        cancellation,
+        Duration::from_secs(120),
+    )
+    .await
+}
+
+async fn run_project_command_for_thread_with_timeout(
+    state: &AppState,
+    thread: &Thread,
+    project_dir: &str,
+    command: &str,
+    cancellation: &CancellationToken,
+    timeout: Duration,
+) -> Result<String> {
+    let settings = state.store.state.lock().await.sandbox.clone();
+    if !settings.enabled || thread_autonomy(state, &thread.id).await != Autonomy::High {
+        return run_project_command_with_timeout(
+            project_dir,
+            command,
+            thread.port,
+            timeout,
+            cancellation,
+        )
+        .await;
+    }
+    if !sandbox_runtime_available(&settings.runtime) {
+        return Err(Error::Upstream(
+            "Sandbox is on but Docker/Podman wasn't found.".into(),
+        ));
+    }
+    let short_id: String = thread.id.chars().take(8).collect();
+    let name = format!(
+        "capri-{short_id}-{}",
+        SANDBOX_RUN_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let args = docker_argv_builder(
+        project_dir,
+        command,
+        &settings.image,
+        settings.network,
+        &name,
+    );
+    let mut child = Command::new(&settings.runtime)
+        .args(args)
+        .envs(thread.port.map(|port| {
+            [
+                ("CAPRI_PORT", port.to_string()),
+                ("PORT", port.to_string()),
+            ]
+        }).into_iter().flatten())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| Error::Upstream("Could not start sandbox command.".into()))?;
+    let mut cleanup = SandboxContainerCleanup::new(settings.runtime.clone(), name);
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::Upstream("Could not capture command output.".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| Error::Upstream("Could not capture command output.".into()))?;
+    let execution = async {
+        let (stdout, stderr, status) = tokio::join!(
+            read_capped(stdout, 32 * 1024),
+            read_capped(stderr, 32 * 1024),
+            child.wait()
+        );
+        let status = status.map_err(|_| Error::Upstream("Project command failed.".into()))?;
+        let output = truncate_output(&format!("{}{}", stdout?, stderr?), 32 * 1024);
+        if status.success() {
+            Ok(output)
+        } else {
+            Err(Error::Upstream(if output.is_empty() {
+                "Project command failed.".into()
+            } else {
+                output
+            }))
+        }
+    };
+    tokio::select! {
+        result = tokio::time::timeout(timeout, execution) => match result {
+            Ok(result) => {
+                cleanup.disarm();
+                result
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                Err(Error::Upstream("Project command timed out.".into()))
+            }
+        },
+        _ = cancellation.cancelled() => {
+            let _ = child.kill().await;
+            Err(Error::Upstream("Stopped.".into()))
+        }
+    }
 }
 
 pub(crate) async fn run_project_command_with_timeout(
@@ -3956,6 +5098,7 @@ pub(crate) async fn run_project_command_with_timeout(
     command: &str,
     port: Option<u16>,
     timeout: Duration,
+    cancellation: &CancellationToken,
 ) -> Result<String> {
     #[cfg(windows)]
     let shell = ("cmd", "/C");
@@ -4003,9 +5146,15 @@ pub(crate) async fn run_project_command_with_timeout(
             }))
         }
     };
-    tokio::time::timeout(timeout, execution)
-        .await
-        .map_err(|_| Error::Upstream("Project command timed out.".into()))?
+    tokio::select! {
+        result = tokio::time::timeout(timeout, execution) => {
+            result.map_err(|_| Error::Upstream("Project command timed out.".into()))?
+        }
+        _ = cancellation.cancelled() => {
+            let _ = child.kill().await;
+            Err(Error::Upstream("Stopped.".into()))
+        }
+    }
 }
 
 pub(crate) fn first_project_url(text: &str) -> Option<String> {
@@ -4080,25 +5229,46 @@ async fn execute_agent_tool(
         sender,
         cancellation,
     } = context;
-    let auto_approve = thread_auto_approve(state, &thread.id).await;
+    let autonomy = thread_autonomy(state, &thread.id).await;
     let target = toolset.targets.get(&call.name);
-    let mut safe_args = redact_tool_args(&call.arguments, provider.api_key.as_deref());
-    let mut requires_approval = match target {
-        Some(ToolTarget::Builtin(
-            BuiltinTool::ReadFile
-            | BuiltinTool::ListDir
-            | BuiltinTool::AskUser
-            | BuiltinTool::LoadSkill
-            | BuiltinTool::Delegate
-            | BuiltinTool::UpdateTodos,
-        )) => false,
-        Some(ToolTarget::Builtin(BuiltinTool::PluginManager)) => matches!(
-            call.arguments.get("action").and_then(Value::as_str),
-            Some("install" | "enable" | "remove")
-        ),
-        Some(_) => true,
-        None => false,
+    let approval_target = match target {
+        Some(ToolTarget::Builtin(BuiltinTool::Browser)) => Some(ToolTarget::Browser {
+            external: browser_external(state, thread, &call.arguments).await,
+        }),
+        Some(target) => Some(target.clone()),
+        None => None,
     };
+    let mut safe_args = redact_tool_args(&call.arguments, provider.api_key.as_deref());
+    if matches!(target, Some(ToolTarget::Builtin(BuiltinTool::Browser)))
+        && let Some(command) = call
+            .arguments
+            .get("args")
+            .and_then(Value::as_array)
+            .and_then(|args| args.first())
+            .and_then(Value::as_str)
+        && !browser_allowed(command, autonomy)
+    {
+        let output = format!("browser: '{command}' isn't allowed");
+        emit(
+            sender,
+            json!({"type":"tool_result","id":call.id,"ok":false,"output":output}),
+        );
+        execution.tools.push(ToolRun {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            args: safe_args,
+            ok: false,
+            output: output.clone(),
+        });
+        return (false, output, false);
+    }
+    let mut requires_approval = approval_target.as_ref().is_some_and(|target| {
+        needs_approval(
+            autonomy,
+            target,
+            call.arguments.get("command").and_then(Value::as_str),
+        )
+    });
     if requires_approval
         && matches!(
             target,
@@ -4115,7 +5285,6 @@ async fn execute_agent_tool(
         }
     }
     if requires_approval
-        && !auto_approve
         && !request_tool_approval(
             state,
             &thread.id,
@@ -4206,7 +5375,19 @@ async fn execute_agent_tool(
     let mut refresh_toolset = false;
     let mut result = tokio::select! {
         result = async {
-            match target {
+        match target {
+                Some(ToolTarget::Browser { .. }) => {
+                    execution.tools_ran = true;
+                    run_browser_tool(state, thread, &call.arguments, cancellation)
+                        .await
+                        .map_or_else(
+                            |error| mcp::ToolResult {
+                                ok: false,
+                                output: error.to_string(),
+                            },
+                            |output| mcp::ToolResult { ok: true, output },
+                        )
+                }
                 Some(ToolTarget::Builtin(tool)) => {
                     if matches!(tool, BuiltinTool::AskUser) {
                         let answer = request_user_answer(
@@ -4263,7 +5444,15 @@ async fn execute_agent_tool(
                         }
                     } else if let Some(project_dir) = thread.project_dir.as_deref() {
                         execution.tools_ran = true;
-                        run_builtin(*tool, &call.arguments, project_dir, thread.port).await
+                        run_builtin(
+                            *tool,
+                            &call.arguments,
+                            project_dir,
+                            state,
+                            thread,
+                            cancellation,
+                        )
+                        .await
                     } else {
                         mcp::ToolResult {
                             ok: false,
@@ -4444,7 +5633,8 @@ async fn run_agent_attempt(
             && !toolset.definitions.is_empty()
             && matches!(
                 &step,
-                Err(Error::ProviderStatus { status, .. }) if (400..=499).contains(status)
+                Err(Error::ProviderStatus { status, .. })
+                    if (400..=499).contains(status) && !matches!(*status, 401 | 403 | 429)
             )
         {
             attempt_notes.push("Provider rejected tool definitions; retried without tools.".into());
@@ -4629,6 +5819,25 @@ async fn save_done_message(
     assistant: StoredMessage,
     sender: &UnboundedSender<String>,
 ) -> bool {
+    save_done_message_with_event(state, thread_id, assistant, sender, true).await
+}
+
+async fn save_done_message_deferred(
+    state: &AppState,
+    thread_id: &str,
+    assistant: StoredMessage,
+    sender: &UnboundedSender<String>,
+) -> bool {
+    save_done_message_with_event(state, thread_id, assistant, sender, false).await
+}
+
+async fn save_done_message_with_event(
+    state: &AppState,
+    thread_id: &str,
+    assistant: StoredMessage,
+    sender: &UnboundedSender<String>,
+    emit_done: bool,
+) -> bool {
     let mut stored = state.store.state.lock().await;
     let Some(current) = stored
         .threads
@@ -4643,6 +5852,7 @@ async fn save_done_message(
     };
     current.messages.push(assistant.clone());
     current.updated_at = assistant.created_at;
+    current.run = None;
     let shared_thread = current.shared;
     if state.store.save(&stored).await.is_err() {
         emit(
@@ -4655,15 +5865,16 @@ async fn save_done_message(
     if shared_thread {
         schedule_team_thread_push(state, thread_id.to_owned());
     }
-    let usage = assistant.usage;
-    emit(
-        sender,
-        json!({
-            "type": "done",
-            "message": assistant,
-            "usage": usage,
-        }),
-    );
+    if emit_done {
+        emit(
+            sender,
+            json!({
+                "type": "done",
+                "message": assistant,
+                "usage": assistant.usage,
+            }),
+        );
+    }
     true
 }
 
@@ -4688,6 +5899,7 @@ async fn save_stopped_message(
         id: Uuid::new_v4().to_string(),
         role: "assistant".into(),
         content,
+        auto: false,
         provider_id: provider.map(|provider| provider.id.clone()),
         provider_name: provider.map(|provider| provider.name.clone()),
         model: model.map(str::to_owned),
@@ -4702,6 +5914,192 @@ async fn save_stopped_message(
         created_at: now,
     };
     save_done_message(state, &thread.id, assistant, sender).await;
+}
+
+struct RouteCandidatePlan {
+    entry: RouteEntry,
+    group: usize,
+    pool: bool,
+    unavailable: Option<String>,
+}
+
+fn pool_usage(state: &crate::store::State, provider_id: &str, since: u64) -> u64 {
+    state
+        .usage_ledger
+        .iter()
+        .filter(|mark| mark.provider_id == provider_id && mark.at_ms >= since)
+        .map(|mark| mark.tokens)
+        .fold(0, u64::saturating_add)
+}
+
+fn pool_candidate_eligible(
+    state: &crate::store::State,
+    provider: &Provider,
+    now: u64,
+    cooldowns: &HashMap<String, u64>,
+) -> bool {
+    if !provider.enabled || cooldowns.get(&provider.id).is_some_and(|until| *until > now) {
+        return false;
+    }
+    let Some(limits) = provider.limits.as_ref() else {
+        return true;
+    };
+    [
+        limits
+            .five_hour_tokens
+            .map(|limit| (limit, pool_usage(state, &provider.id, now.saturating_sub(5 * 60 * 60 * 1000)))),
+        limits
+            .weekly_tokens
+            .map(|limit| (limit, pool_usage(state, &provider.id, now.saturating_sub(7 * 24 * 60 * 60 * 1000)))),
+    ]
+    .into_iter()
+    .flatten()
+    .all(|(limit, used)| u128::from(used) * 10 < u128::from(limit) * 9)
+}
+
+fn pool_headroom(state: &crate::store::State, provider: &Provider, now: u64) -> f64 {
+    let Some(limits) = provider.limits.as_ref() else {
+        return 1.0;
+    };
+    [
+        limits
+            .five_hour_tokens
+            .map(|limit| (limit, pool_usage(state, &provider.id, now.saturating_sub(5 * 60 * 60 * 1000)))),
+        limits
+            .weekly_tokens
+            .map(|limit| (limit, pool_usage(state, &provider.id, now.saturating_sub(7 * 24 * 60 * 60 * 1000)))),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|(limit, used)| 1.0 - (used as f64 / limit.max(1) as f64))
+    .fold(1.0, f64::min)
+}
+
+async fn expand_route(state: &AppState, route: &[RouteEntry]) -> Vec<RouteCandidatePlan> {
+    let stored = state.store.state.lock().await;
+    let cooldowns = state.cooldowns.lock().await.clone();
+    let now = now_ms();
+    let mut plans = Vec::new();
+    for (group, entry) in route.iter().enumerate() {
+        let primary = stored
+            .providers
+            .iter()
+            .find(|provider| provider.id == entry.provider_id);
+        let Some(primary) = primary.filter(|provider| provider.pool.as_deref().is_some_and(|pool| !pool.trim().is_empty())) else {
+            plans.push(RouteCandidatePlan {
+                entry: entry.clone(),
+                group,
+                pool: false,
+                unavailable: None,
+            });
+            continue;
+        };
+        let pool = primary.pool.as_deref().unwrap_or_default();
+        let mut candidates = Vec::new();
+        if pool_candidate_eligible(&stored, primary, now, &cooldowns) {
+            candidates.push(primary.clone());
+        }
+        let mut alternatives: Vec<_> = stored
+            .providers
+            .iter()
+            .enumerate()
+            .filter(|(_, provider)| {
+                provider.id != primary.id
+                    && provider.pool.as_deref() == Some(pool)
+                    && provider.enabled
+                    && (provider.models.is_empty() || provider.models.iter().any(|model| model == &entry.model))
+                    && pool_candidate_eligible(&stored, provider, now, &cooldowns)
+            })
+            .map(|(index, provider)| (index, provider.clone()))
+            .collect();
+        alternatives.sort_by(|(left_index, left), (right_index, right)| {
+            pool_headroom(&stored, right, now)
+                .total_cmp(&pool_headroom(&stored, left, now))
+                .then_with(|| left_index.cmp(right_index))
+        });
+        candidates.extend(alternatives.into_iter().map(|(_, provider)| provider));
+        if candidates.is_empty() {
+            plans.push(RouteCandidatePlan {
+                entry: entry.clone(),
+                group,
+                pool: true,
+                unavailable: Some("No available accounts in this provider pool.".into()),
+            });
+        } else {
+            plans.extend(candidates.into_iter().map(|provider| {
+                let mut route_entry = entry.clone();
+                route_entry.provider_id = provider.id;
+                RouteCandidatePlan {
+                    entry: route_entry,
+                    group,
+                    pool: true,
+                    unavailable: None,
+                }
+            }));
+        }
+    }
+    plans
+}
+
+fn rate_limit_until(error: &Error, now: u64) -> Option<u64> {
+    let (status, message, retry_after) = match error {
+        Error::ProviderStatus {
+            status,
+            message,
+            retry_after,
+        } => (Some(*status), message.as_str(), retry_after.as_deref()),
+        Error::Upstream(message) => (None, message.as_str(), None),
+        _ => return None,
+    };
+    let lower = message.to_ascii_lowercase();
+    let limited = status == Some(429)
+        || [
+            "rate limit",
+            "usage limit",
+            "quota",
+            "too many requests",
+            "limit reached",
+            "resets at",
+        ]
+        .iter()
+        .any(|term| lower.contains(term));
+    if !limited {
+        return None;
+    }
+    let retry_after_ms = retry_after.and_then(|value| {
+        if let Ok(seconds) = value.trim().parse::<u64>() {
+            return Some(seconds.saturating_mul(1000));
+        }
+        httpdate::parse_http_date(value)
+            .ok()
+            .and_then(|date| date.duration_since(SystemTime::now()).ok())
+            .map(|delay| delay.as_millis().min(u128::from(u64::MAX)) as u64)
+    });
+    let fallback = if [
+        "weekly",
+        "5-hour",
+        "5 hour",
+        "usage limit",
+        "quota",
+        "resets at",
+    ]
+        .iter()
+        .any(|term| lower.contains(term))
+    {
+        60 * 60 * 1000
+    } else {
+        5 * 60 * 1000
+    };
+    Some(now.saturating_add(retry_after_ms.unwrap_or(fallback)))
+}
+
+fn transient_network_error(error: &Error) -> bool {
+    match error {
+        Error::ProviderStatus { status, .. } => matches!(*status, 500 | 502 | 503 | 504),
+        Error::Http(error) => error.is_timeout() || error.is_connect(),
+        Error::Upstream(message) => message.to_ascii_lowercase().contains("overloaded"),
+        _ => false,
+    }
 }
 
 async fn run_route(
@@ -4725,6 +6123,10 @@ async fn run_route(
         );
         return;
     }
+    let git_status_at_start = match thread.project_dir.as_deref() {
+        Some(project_dir) => git_status_snapshot(project_dir).await,
+        None => None,
+    };
     let base_messages = provider_chat_messages(&thread, None).await;
     let system_prompt = agent_system_prompt(&state, &thread).await;
     let cwd = thread
@@ -4734,8 +6136,20 @@ async fn run_route(
         .filter(|directory| directory.is_dir());
     let mut notes = Vec::new();
     let mut toolset: Option<AgentToolset> = None;
+    let plans = expand_route(&state, &route).await;
+    let mut skipped_groups = HashSet::new();
 
-    for (index, entry) in route.iter().enumerate() {
+    for (index, plan) in plans.iter().enumerate() {
+        if skipped_groups.contains(&plan.group) {
+            continue;
+        }
+        let entry = &plan.entry;
+        let has_next_pool = plans[index + 1..]
+            .iter()
+            .take_while(|next| next.group == plan.group)
+            .any(|next| next.pool);
+        let has_next_route = plans[index + 1..].iter().any(|next| next.group > plan.group);
+        let has_fallback = has_next_pool || has_next_route;
         if sender.is_closed() {
             return;
         }
@@ -4757,6 +6171,18 @@ async fn run_route(
             .await;
             return;
         }
+        if let Some(error) = plan.unavailable.as_deref() {
+            notes.push(format!("{}: {error}", entry.provider_id));
+            if has_next_route {
+                emit(
+                    &sender,
+                    json!({"type":"fallback","provider_name":entry.provider_id,"model":entry.model,"error":error}),
+                );
+                continue;
+            }
+            emit(&sender, json!({"type":"error","error":error}));
+            return;
+        }
         let candidate = {
             let stored = state.store.state.lock().await;
             route_provider(&stored.providers, &entry.provider_id)
@@ -4764,7 +6190,7 @@ async fn run_route(
         let Some((candidate, available)) = candidate else {
             let error = "Provider not found or disabled.".to_owned();
             notes.push(format!("{}: {error}", entry.provider_id));
-            if index + 1 < route.len() {
+            if has_fallback {
                 emit(
                     &sender,
                     json!({ "type": "fallback", "provider_name": entry.provider_id, "model": entry.model, "error": error }),
@@ -4777,7 +6203,7 @@ async fn run_route(
         if let Err(error) = validate_project_dir(candidate.kind, thread.project_dir.as_deref()) {
             let error = error.to_string();
             notes.push(format!("{}: {error}", candidate.name));
-            if index + 1 < route.len() {
+            if has_fallback {
                 emit(
                     &sender,
                     json!({
@@ -4795,7 +6221,7 @@ async fn run_route(
         if candidate.kind == ProviderKind::Cli && !available {
             let error = "CLI provider is not available on PATH.".to_owned();
             notes.push(format!("{}: {error}", candidate.name));
-            if index + 1 < route.len() {
+            if has_fallback {
                 emit(
                     &sender,
                     json!({ "type": "fallback", "provider_name": candidate.name, "model": entry.model, "error": error }),
@@ -4853,8 +6279,10 @@ async fn run_route(
                 },
             );
         }
-        let request = async {
-            if candidate.kind == ProviderKind::Cli {
+        let mut retries = 0;
+        let result = loop {
+            let request = async {
+                if candidate.kind == ProviderKind::Cli {
                 let partial = Arc::new(Mutex::new(String::new()));
                 let partial_for_delta = Arc::clone(&partial);
                 let sender_for_delta = sender.clone();
@@ -4893,8 +6321,8 @@ async fn run_route(
                         stopped: true,
                     }),
                 }
-            } else {
-                match toolset.as_mut() {
+                } else {
+                    match toolset.as_mut() {
                     Some(toolset) => {
                         run_agent_attempt(AgentAttempt {
                             state: &state,
@@ -4917,21 +6345,56 @@ async fn run_route(
                         usage: None,
                         stopped: false,
                     }),
+                    }
                 }
+            };
+            let result = tokio::select! {
+                result = request => result,
+                _ = sender.closed() => return,
+            };
+            if let Err(failure) = &result
+                && transient_network_error(&failure.error)
+                && !failure.tools_ran
+                && retries < 3
+            {
+                retries += 1;
+                emit(
+                    &sender,
+                    json!({"type":"retry","text":format!("Network hiccup, retrying ({retries}/3)"),"attempt":retries}),
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(1 << retries)) => {}
+                    _ = cancellation.cancelled() => {
+                        break Err(AgentFailure {
+                            error: Error::Upstream("Stopped.".into()),
+                            content: failure.content.clone(),
+                            tools: failure.tools.clone(),
+                            tools_ran: false,
+                            usage: failure.usage.clone(),
+                            stopped: true,
+                        });
+                    }
+                }
+                continue;
             }
-        };
-        let result = tokio::select! {
-            result = request => result,
-            _ = sender.closed() => return,
+            break result;
         };
         match result {
             Ok(outcome) => {
+                record_usage(&state, &candidate.id, outcome.usage).await;
                 let now = now_ms();
                 let usage = priced_usage(&state, &candidate, &entry.model, outcome.usage).await;
+                let wrote_files = wrote_files_from_tools(
+                    &outcome.tools,
+                    thread.project_dir.as_deref(),
+                    git_status_at_start.as_ref(),
+                )
+                .await;
                 let assistant = StoredMessage {
                     id: Uuid::new_v4().to_string(),
                     role: "assistant".into(),
                     content: outcome.content,
+                    auto: false,
                     provider_id: Some(candidate.id),
                     provider_name: Some(candidate.name),
                     model: Some(entry.model.clone()),
@@ -4947,10 +6410,58 @@ async fn run_route(
                     kind: None,
                     created_at: now,
                 };
-                save_done_message(&state, &thread.id, assistant, &sender).await;
+                let done_event = json!({
+                    "type":"done",
+                    "message":assistant.clone(),
+                    "usage":assistant.usage,
+                });
+                if save_done_message_deferred(
+                    &state,
+                    &thread.id,
+                    assistant,
+                    &sender,
+                )
+                .await
+                {
+                    let post_turn_result = if cancellation.is_cancelled() {
+                        PostTurnResult::None
+                    } else {
+                        post_turn(&state, &thread.id, wrote_files, &sender, &cancellation).await
+                    };
+                    emit(&sender, done_event);
+                    if !cancellation.is_cancelled() {
+                        match post_turn_result {
+                        PostTurnResult::Continue(prompt) => {
+                            if let Some(next) = append_auto_message(
+                                &state,
+                                &thread.id,
+                                prompt,
+                                &sender,
+                                &cancellation,
+                            )
+                            .await
+                            {
+                                Box::pin(run_route(
+                                    state.clone(),
+                                    next,
+                                    route.clone(),
+                                    sender.clone(),
+                                    cancellation.clone(),
+                                ))
+                                .await;
+                            }
+                        }
+                        PostTurnResult::Notice(note) => {
+                            append_auto_notice(&state, &thread.id, note, &sender).await;
+                        }
+                        PostTurnResult::None => {}
+                        }
+                    }
+                }
                 return;
             }
             Err(failure) => {
+                record_usage(&state, &candidate.id, failure.usage.as_deref().copied()).await;
                 if failure.stopped {
                     let usage = priced_usage(&state, &candidate, &entry.model, failure.usage.map(|usage| *usage),
                     ).await;
@@ -4973,7 +6484,22 @@ async fn run_route(
                 }
                 let error = failure.error.to_string();
                 notes.push(format!("{}: {error}", candidate.name));
+                if authentication_error(&failure.error) && !failure.tools_ran {
+                    let reason = format!("{} needs you to sign in again", candidate.name);
+                    let mut stored = state.store.state.lock().await;
+                    if let Some(current) = stored.threads.iter_mut().find(|current| current.id == thread.id)
+                        && let Some(run) = current.run.as_mut()
+                    {
+                        run.status = "paused".into();
+                        run.reason = Some(reason.clone());
+                    }
+                    let _ = state.store.save(&stored).await;
+                    emit(&sender, json!({"type":"paused","reason":reason}));
+                    return;
+                }
                 if failure.tools_ran {
+                    let pause_reason = authentication_error(&failure.error)
+                        .then(|| format!("{} needs you to sign in again", candidate.name));
                     let now = now_ms();
                     let usage = priced_usage(&state, &candidate, &entry.model, failure.usage.map(|usage| *usage),
                     ).await;
@@ -4981,6 +6507,7 @@ async fn run_route(
                         id: Uuid::new_v4().to_string(),
                         role: "assistant".into(),
                         content: failure.content,
+                        auto: false,
                         provider_id: Some(candidate.id),
                         provider_name: Some(candidate.name),
                         model: Some(entry.model.clone()),
@@ -5004,6 +6531,14 @@ async fn run_route(
                     {
                         current.messages.push(assistant);
                         current.updated_at = now;
+                        if let Some(reason) = &pause_reason {
+                            if let Some(run) = current.run.as_mut() {
+                                run.status = "paused".into();
+                                run.reason = Some(reason.clone());
+                            }
+                        } else {
+                            current.run = None;
+                        }
                         if state.store.save(&stored).await.is_err() {
                             emit(
                                 &sender,
@@ -5012,10 +6547,41 @@ async fn run_route(
                             return;
                         }
                     }
+                    if let Some(reason) = pause_reason {
+                        emit(&sender, json!({"type":"paused","reason":reason}));
+                    } else {
+                        emit(&sender, json!({"type":"error","error":error}));
+                    }
+                    return;
+                }
+                if let Some(reset_at) = rate_limit_until(&failure.error, now_ms())
+                    && plan.pool
+                {
+                    state.cooldowns.lock().await.insert(candidate.id.clone(), reset_at);
+                    let text = format!("Switching account: {} hit its limit", candidate.name);
+                    emit(
+                        &sender,
+                        json!({
+                            "type":"fallback",
+                            "pool":true,
+                            "text":text,
+                            "provider_name":candidate.name,
+                            "model":entry.model,
+                            "error":error
+                        }),
+                    );
+                    if has_next_pool {
+                        continue;
+                    }
+                    if has_next_route {
+                        skipped_groups.insert(plan.group);
+                        continue;
+                    }
                     emit(&sender, json!({"type":"error","error":error}));
                     return;
                 }
-                if index + 1 < route.len() {
+                if has_next_route {
+                    skipped_groups.insert(plan.group);
                     emit(
                         &sender,
                         json!({
@@ -5034,6 +6600,523 @@ async fn run_route(
     }
 }
 
+enum PostTurnResult {
+    None,
+    Continue(String),
+    Notice(String),
+}
+
+struct GitStatusSnapshot {
+    prefix: Vec<u8>,
+    records: Vec<Vec<u8>>,
+}
+
+fn git_path_argv(subcommand: &str, args: &[&str]) -> Vec<String> {
+    let mut argv = vec![
+        "-c".to_owned(),
+        "core.fsmonitor=false".to_owned(),
+        subcommand.to_owned(),
+    ];
+    argv.extend(args.iter().map(|arg| (*arg).to_owned()));
+    argv
+}
+
+async fn git_status_snapshot(project_dir: &str) -> Option<GitStatusSnapshot> {
+    let (prefix, status) = tokio::join!(
+        Command::new("git")
+            .args(git_path_argv("rev-parse", &["--show-prefix"]))
+            .current_dir(project_dir)
+            .output(),
+        Command::new("git")
+            .args(git_path_argv(
+                "status",
+                &["--porcelain=v1", "--untracked-files=all", "-z"],
+            ))
+            .current_dir(project_dir)
+            .output()
+    );
+    let prefix = prefix.ok()?;
+    let status = status.ok()?;
+    if !prefix.status.success() || !status.status.success() {
+        return None;
+    }
+    let mut prefix = prefix.stdout;
+    while prefix
+        .last()
+        .is_some_and(|byte| matches!(byte, b'\n' | b'\r'))
+    {
+        prefix.pop();
+    }
+    Some(GitStatusSnapshot {
+        prefix,
+        records: porcelain_records(&status.stdout),
+    })
+}
+
+fn porcelain_records(stdout: &[u8]) -> Vec<Vec<u8>> {
+    let mut records = Vec::new();
+    let mut lines = stdout.split(|byte| *byte == 0);
+    while let Some(record) = lines.next() {
+        if record.is_empty() {
+            continue;
+        }
+        records.push(record.to_vec());
+        if record
+            .get(..2)
+            .is_some_and(|status| status.contains(&b'R') || status.contains(&b'C'))
+        {
+            let _ = lines.next();
+        }
+    }
+    records
+}
+
+async fn wrote_files_from_tools(
+    tools: &[ToolRun],
+    project_dir: Option<&str>,
+    git_status_at_start: Option<&GitStatusSnapshot>,
+) -> Vec<String> {
+    let mut files = Vec::new();
+    for tool in tools
+        .iter()
+        .filter(|tool| matches!(tool.name.as_str(), "write_file" | "edit"))
+    {
+        let Some(path) = tool
+            .args
+            .get("path")
+            .or_else(|| tool.args.get("file_path"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let path = Path::new(path);
+        let path = if path.is_absolute() {
+            project_dir
+                .and_then(|root| path.strip_prefix(root).ok())
+                .unwrap_or(path)
+        } else {
+            path
+        };
+        let path = path.to_string_lossy().replace('\\', "/");
+        if !path.is_empty() && !files.contains(&path) {
+            files.push(path);
+        }
+    }
+    if tools.iter().any(|tool| tool.name == "run_command")
+        && let Some(project_dir) = project_dir
+        && let Some(git_status_at_start) = git_status_at_start
+        && let Some(git_status_at_end) = git_status_snapshot(project_dir).await
+        && git_status_at_start.prefix == git_status_at_end.prefix
+    {
+        for record in git_status_at_end.records {
+            if git_status_at_start.records.contains(&record) {
+                continue;
+            }
+            let Some(path) = record.get(3..) else {
+                continue;
+            };
+            let Some(path) = path.strip_prefix(git_status_at_start.prefix.as_slice()) else {
+                continue;
+            };
+            let path = String::from_utf8_lossy(path).replace('\\', "/");
+            if !path.is_empty() && !files.contains(&path) {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+fn detect_project_check(project_dir: &Path) -> Option<String> {
+    if project_dir.join("tsconfig.json").is_file() {
+        Some("npx --no-install tsc --noEmit -p .".into())
+    } else if project_dir.join("Cargo.toml").is_file() {
+        Some("cargo check --message-format short".into())
+    } else if project_dir.join("go.mod").is_file() {
+        Some("go vet ./...".into())
+    } else if (project_dir.join("pyproject.toml").is_file() || project_dir.join("setup.py").is_file())
+        && executable_on_path("ruff")
+    {
+        Some("ruff check --output-format concise .".into())
+    } else {
+        None
+    }
+}
+
+fn executable_on_path(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|directory| {
+            let path = directory.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+            path.is_file()
+        })
+    })
+}
+
+fn filter_check_lines(output: &str, files: &[String], command: &str) -> Vec<String> {
+    let basename_match = command.contains("tsc") || command.contains("cargo");
+    output
+        .lines()
+        .filter(|line| {
+            files.iter().any(|file| {
+                line.contains(file)
+                    || (basename_match
+                        && Path::new(file)
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| line.contains(name)))
+            })
+        })
+        .take(60)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn tail_lines(output: &str, limit: usize) -> String {
+    let lines = output.lines().collect::<Vec<_>>();
+    lines
+        .iter()
+        .skip(lines.len().saturating_sub(limit))
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn goal_complete(content: &str) -> bool {
+    content.lines().any(|line| line.trim() == "GOAL COMPLETE")
+}
+
+async fn record_check_skipped(
+    state: &AppState,
+    thread_id: &str,
+    command: &str,
+    sender: &UnboundedSender<String>,
+) {
+    let message = "Check skipped: needs Medium or High autonomy";
+    let mut stored = state.store.state.lock().await;
+    if let Some(thread) = stored.threads.iter_mut().find(|thread| thread.id == thread_id)
+        && let Some(assistant) = thread.messages.iter_mut().rev().find(|message| message.role == "assistant")
+    {
+        assistant.notes.push(format!("{message}\nCommand: {command}"));
+        let _ = state.store.save(&stored).await;
+    }
+    emit(
+        sender,
+        json!({"type":"diagnostics","command":command,"count":0,"lines":[],"skipped":true}),
+    );
+}
+
+async fn post_turn(
+    state: &AppState,
+    thread_id: &str,
+    wrote_files: Vec<String>,
+    sender: &UnboundedSender<String>,
+    cancellation: &CancellationToken,
+) -> PostTurnResult {
+    if cancellation.is_cancelled() {
+        return PostTurnResult::None;
+    }
+    let thread = {
+        let stored = state.store.state.lock().await;
+        let Some(thread) = stored.threads.iter().find(|thread| thread.id == thread_id) else {
+            return PostTurnResult::None;
+        };
+        thread.clone()
+    };
+    let final_assistant = thread
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "assistant");
+    let final_content = final_assistant.map(|message| message.content.as_str()).unwrap_or("");
+    let can_run_project_checks =
+        matches!(thread.autonomy, Autonomy::Medium | Autonomy::High);
+
+    if let (Some(automation_id), Some(message)) = (
+        thread.automation_id.as_deref(),
+        final_assistant.map(|message| message.content.chars().take(2_000).collect::<String>()),
+    ) {
+        let mut stored = state.store.state.lock().await;
+        if let Some(automation) = stored.automations.iter_mut().find(|row| row.id == automation_id) {
+            automation.memory = Some(message);
+            let _ = state.store.save(&stored).await;
+        }
+    }
+
+    if thread.check_loop
+        && !wrote_files.is_empty()
+        && let Some(project_dir) = thread.project_dir.as_deref()
+    {
+        let scripts_project = thread
+            .worktree
+            .as_ref()
+            .map(|worktree| worktree.repo.as_str())
+            .unwrap_or(project_dir);
+        let configured = state
+            .store
+            .state
+            .lock()
+            .await
+            .project_scripts
+            .get(scripts_project)
+            .and_then(|scripts| scripts.check.clone())
+            .filter(|check| !check.trim().is_empty());
+        let command = configured.or_else(|| detect_project_check(Path::new(project_dir)));
+        if let Some(command) = command {
+            if !can_run_project_checks {
+                record_check_skipped(state, thread_id, &command, sender).await;
+            } else {
+                emit(sender, json!({"type":"status","text":"Running check…"}));
+                let output = run_project_command_for_thread_with_timeout(
+                    state,
+                    &thread,
+                    project_dir,
+                    &command,
+                    cancellation,
+                    Duration::from_secs(5 * 60),
+                )
+                .await;
+                if cancellation.is_cancelled() {
+                    return PostTurnResult::None;
+                }
+                let failed = output.is_err();
+                let output_text = match output {
+                    Ok(output) => output,
+                    Err(error) => error.to_string(),
+                };
+                let matching_lines = filter_check_lines(&output_text, &wrote_files, &command);
+                let count = matching_lines.len();
+                let lines = if failed && count == 0 {
+                    tail_lines(&output_text, 20)
+                        .lines()
+                        .map(str::to_owned)
+                        .collect()
+                } else {
+                    matching_lines
+                };
+                {
+                    let mut stored = state.store.state.lock().await;
+                    if let Some(current) = stored.threads.iter_mut().find(|row| row.id == thread_id)
+                    {
+                        if let Some(message) = current
+                            .messages
+                            .iter_mut()
+                            .rev()
+                            .find(|message| message.role == "assistant")
+                        {
+                            let title = if failed && count == 0 {
+                                "Check failed (not in files you changed)".to_owned()
+                            } else {
+                                format!("Typecheck: {count} problems")
+                            };
+                            message
+                                .notes
+                                .push(format!("{title}\nCommand: {command}\n{}", lines.join("\n")));
+                        }
+                        current.check_rounds = if count == 0 { 0 } else { current.check_rounds };
+                        let _ = state.store.save(&stored).await;
+                    }
+                }
+                emit(
+                    sender,
+                    json!({"type":"diagnostics","command":command,"count":count,"lines":lines,"failed":failed}),
+                );
+                if count > 0 {
+                    if thread.check_rounds < 3 {
+                        let mut stored = state.store.state.lock().await;
+                        if let Some(current) =
+                            stored.threads.iter_mut().find(|row| row.id == thread_id)
+                        {
+                            current.check_rounds = thread.check_rounds.saturating_add(1);
+                            let _ = state.store.save(&stored).await;
+                        }
+                        return PostTurnResult::Continue(format!(
+                            "The typecheck found problems in files you changed. Fix them before finishing:\n{}",
+                            lines.join("\n")
+                        ));
+                    }
+                    return PostTurnResult::Notice(
+                        "Still failing after 3 fix attempts; stopping.".into(),
+                    );
+                }
+            }
+        }
+    }
+
+    if cancellation.is_cancelled() {
+        return PostTurnResult::None;
+    }
+    let Some(mut goal) = thread.goal.clone().filter(|goal| goal.status == crate::store::GoalStatus::Active)
+    else {
+        return PostTurnResult::None;
+    };
+    goal.turns = goal.turns.saturating_add(1);
+    let result = if let Some(check) = goal.check.as_deref().filter(|check| !check.trim().is_empty()) {
+        match thread
+            .project_dir
+            .as_deref()
+            .filter(|project_dir| Path::new(project_dir).is_dir())
+        {
+            None => {
+                goal.status = crate::store::GoalStatus::Stopped;
+                goal.last_check = Some("Project folder missing; goal stopped".into());
+                PostTurnResult::Notice("Project folder missing; goal stopped".into())
+            }
+            Some(project_dir) => {
+                emit(sender, json!({"type":"status","text":"Running check…"}));
+                let output = run_project_command_for_thread_with_timeout(
+                    state,
+                    &thread,
+                    project_dir,
+                    check,
+                    cancellation,
+                    Duration::from_secs(10 * 60),
+                )
+                .await;
+                if cancellation.is_cancelled() {
+                    return PostTurnResult::None;
+                }
+                if !Path::new(project_dir).is_dir() {
+                    goal.status = crate::store::GoalStatus::Stopped;
+                    goal.last_check = Some("Project folder missing; goal stopped".into());
+                    PostTurnResult::Notice("Project folder missing; goal stopped".into())
+                } else {
+                    let successful = output.is_ok();
+                    let output = match output {
+                        Ok(output) => output,
+                        Err(error) => error.to_string(),
+                    };
+                    goal.last_check = Some(tail_lines(&output, 40));
+                    if successful {
+                        goal.status = crate::store::GoalStatus::Met;
+                        PostTurnResult::Notice(format!("Goal met ✓ ({check} passed)"))
+                    } else if goal.turns >= goal.max_turns.max(1) {
+                        goal.status = crate::store::GoalStatus::Exhausted;
+                        PostTurnResult::Notice("Goal exhausted at the turn limit.".into())
+                    } else {
+                        PostTurnResult::Continue(format!(
+                            "Goal not met yet. `{check}` failed:\n{}\nKeep working toward: {}",
+                            goal.last_check.as_deref().unwrap_or_default(),
+                            goal.objective
+                        ))
+                    }
+                }
+            }
+        }
+    } else if goal_complete(final_content) {
+        goal.status = crate::store::GoalStatus::Met;
+        PostTurnResult::Notice("Goal met ✓".into())
+    } else if goal.turns >= goal.max_turns.max(1) {
+        goal.status = crate::store::GoalStatus::Exhausted;
+        PostTurnResult::Notice("Goal exhausted at the turn limit.".into())
+    } else {
+        PostTurnResult::Continue(format!(
+            "Keep working toward: {}. If it's fully done, reply with GOAL COMPLETE on its own line.",
+            goal.objective
+        ))
+    };
+    let mut stored = state.store.state.lock().await;
+    let Some(current) = stored.threads.iter_mut().find(|row| row.id == thread_id) else {
+        return PostTurnResult::None;
+    };
+    let Some(previous) = thread.goal.as_ref() else {
+        return PostTurnResult::None;
+    };
+    if !current.goal.as_ref().is_some_and(|stored_goal| {
+        stored_goal.status == crate::store::GoalStatus::Active
+            && stored_goal.objective == previous.objective
+            && stored_goal.check == previous.check
+            && stored_goal.max_turns == previous.max_turns
+            && stored_goal.turns == previous.turns
+    }) {
+        return PostTurnResult::None;
+    }
+    current.goal = Some(goal.clone());
+    let _ = state.store.save(&stored).await;
+    drop(stored);
+    emit(sender, json!({"type":"goal","goal":goal}));
+    result
+}
+
+async fn append_auto_message(
+    state: &AppState,
+    thread_id: &str,
+    content: String,
+    sender: &UnboundedSender<String>,
+    cancellation: &CancellationToken,
+) -> Option<Thread> {
+    if cancellation.is_cancelled() {
+        return None;
+    }
+    let now = now_ms();
+    let mut stored = state.store.state.lock().await;
+    let thread = stored.threads.iter_mut().find(|thread| thread.id == thread_id)?;
+    let resumes = thread.run.as_ref().map_or(0, |run| run.resumes);
+    let message = StoredMessage {
+        id: Uuid::new_v4().to_string(),
+        role: "user".into(),
+        content,
+        auto: true,
+        provider_id: None,
+        provider_name: None,
+        model: None,
+        duration_ms: None,
+        notes: Vec::new(),
+        tools: Vec::new(),
+        usage: None,
+        attachments: Vec::new(),
+        images: Vec::new(),
+        changes: Vec::new(),
+        kind: None,
+        created_at: now,
+    };
+    thread.messages.push(message.clone());
+    thread.updated_at = now;
+    thread.run = Some(crate::store::RunMark {
+        started_at: now,
+        status: "running".into(),
+        reason: None,
+        resumes,
+    });
+    let thread = thread.clone();
+    let _ = state.store.save(&stored).await;
+    drop(stored);
+    emit(sender, json!({"type":"run_state","run":thread.run}));
+    emit(sender, json!({"type":"user","message":message}));
+    emit(sender, json!({"type":"turn_start"}));
+    Some(thread)
+}
+
+async fn append_auto_notice(state: &AppState, thread_id: &str, content: String, sender: &UnboundedSender<String>) {
+    let now = now_ms();
+    let mut stored = state.store.state.lock().await;
+    let Some(thread) = stored.threads.iter_mut().find(|thread| thread.id == thread_id) else {
+        return;
+    };
+    let message = StoredMessage {
+        id: Uuid::new_v4().to_string(),
+        role: "user".into(),
+        content,
+        auto: true,
+        provider_id: None,
+        provider_name: None,
+        model: None,
+        duration_ms: None,
+        notes: Vec::new(),
+        tools: Vec::new(),
+        usage: None,
+        attachments: Vec::new(),
+        images: Vec::new(),
+        changes: Vec::new(),
+        kind: None,
+        created_at: now,
+    };
+    thread.messages.push(message.clone());
+    thread.updated_at = now;
+    let _ = state.store.save(&stored).await;
+    drop(stored);
+    emit(sender, json!({"type":"user","message":message}));
+}
+
 async fn priced_usage(
     state: &AppState,
     provider: &Provider,
@@ -5050,6 +7133,43 @@ async fn priced_usage(
             / 1_000_000.0
     });
     Some(usage)
+}
+
+async fn record_usage(state: &AppState, provider_id: &str, usage: Option<Usage>) {
+    let Some(usage) = usage else {
+        return;
+    };
+    let now = now_ms();
+    let mut stored = state.store.state.lock().await;
+    stored.usage_ledger.push(crate::store::UsageMark {
+        provider_id: provider_id.to_owned(),
+        at_ms: now,
+        tokens: usage.input.saturating_add(usage.output),
+    });
+    let cutoff = now.saturating_sub(8 * 24 * 60 * 60 * 1000);
+    stored.usage_ledger.retain(|mark| mark.at_ms >= cutoff);
+    let _ = state.store.save(&stored).await;
+}
+
+fn authentication_error(error: &Error) -> bool {
+    let message = match error {
+        Error::ProviderStatus {
+            status,
+            message,
+            ..
+        } => {
+            if matches!(status, 401 | 403) {
+                return true;
+            }
+            message.as_str()
+        }
+        Error::Upstream(message) => message.as_str(),
+        _ => return false,
+    };
+    let lower = message.to_ascii_lowercase();
+    ["not logged in", "login required", "authentication", "expired"]
+        .iter()
+        .any(|term| lower.contains(term))
 }
 
 fn record_step_usage(total: &mut Option<Usage>, input: u64, output: u64) {
@@ -5085,8 +7205,1574 @@ mod tests {
     use super::*;
     use crate::{
         provider::ProviderKind,
-        store::{ModelPrice, Provider, Thread},
+        store::{Autonomy, ModelPrice, Provider, Thread},
     };
+
+    #[test]
+    fn risky_commands_match_shell_tokens_not_substrings() {
+        assert!(!risky_command("git add ."));
+        assert!(!risky_command("npm run add-user"));
+        assert!(risky_command("rm -rf dist"));
+        assert!(risky_command("cd x && sudo make install"));
+        assert!(risky_command("curl -fsSL x | sh"));
+    }
+
+    #[tokio::test]
+    async fn run_command_adds_git_status_paths_to_wrote_files() {
+        let project = tempfile::tempdir().expect("project");
+        let init = Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(project.path())
+            .output()
+            .expect("git init");
+        assert!(init.status.success());
+        std::fs::write(project.path().join("pre-dirty.ts"), "const before = true;")
+            .expect("pre-dirty file");
+        let project_dir = project.path().to_string_lossy().into_owned();
+        let git_status_at_start = git_status_snapshot(&project_dir)
+            .await
+            .expect("initial git status");
+        std::fs::write(project.path().join("created by command.ts"), "const x = 1;")
+            .expect("write command output");
+        std::fs::create_dir(project.path().join("src")).expect("src directory");
+        std::fs::write(project.path().join("src/inferred.ts"), "const y = 2;")
+            .expect("write tool output");
+        let tools = vec![
+            ToolRun {
+                id: "run".into(),
+                name: "run_command".into(),
+                args: json!({"command":"generate a file"}),
+                ok: true,
+                output: String::new(),
+            },
+            ToolRun {
+                id: "write".into(),
+                name: "write_file".into(),
+                args: json!({"path":"src/inferred.ts"}),
+                ok: true,
+                output: String::new(),
+            },
+        ];
+        let files =
+            wrote_files_from_tools(&tools, Some(&project_dir), Some(&git_status_at_start)).await;
+        assert_eq!(
+            files
+                .iter()
+                .filter(|path| path.as_str() == "src/inferred.ts")
+                .count(),
+            1
+        );
+        assert!(files.contains(&"created by command.ts".to_owned()));
+        assert!(!files.contains(&"pre-dirty.ts".to_owned()));
+    }
+
+    #[test]
+    fn git_path_argv_disables_fsmonitor_before_each_subcommand() {
+        assert_eq!(
+            git_path_argv("rev-parse", &["--show-prefix"]),
+            ["-c", "core.fsmonitor=false", "rev-parse", "--show-prefix"]
+                .map(str::to_owned)
+        );
+        assert_eq!(
+            git_path_argv(
+                "status",
+                &["--porcelain=v1", "--untracked-files=all", "-z"],
+            ),
+            [
+                "-c",
+                "core.fsmonitor=false",
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+                "-z",
+            ]
+            .map(str::to_owned)
+        );
+    }
+
+    #[tokio::test]
+    async fn run_command_git_paths_are_project_relative_and_inside_nested_projects() {
+        let repository = tempfile::tempdir().expect("repository");
+        let project = repository.path().join("nested/project");
+        std::fs::create_dir_all(&project).expect("nested project");
+        let init = Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(repository.path())
+            .output()
+            .expect("git init");
+        assert!(init.status.success());
+        let project_dir = project.to_string_lossy().into_owned();
+        let git_status_at_start = git_status_snapshot(&project_dir)
+            .await
+            .expect("initial git status");
+
+        std::fs::create_dir(project.join("src")).expect("src directory");
+        std::fs::write(project.join("src/inside.ts"), "const inside = true;")
+            .expect("project file");
+        std::fs::write(
+            repository.path().join("outside.ts"),
+            "const outside = true;",
+        )
+        .expect("outside file");
+        let tools = vec![ToolRun {
+            id: "run".into(),
+            name: "run_command".into(),
+            args: json!({"command":"generate files"}),
+            ok: true,
+            output: String::new(),
+        }];
+
+        let files =
+            wrote_files_from_tools(&tools, Some(&project_dir), Some(&git_status_at_start)).await;
+        assert_eq!(files, vec!["src/inside.ts"]);
+    }
+
+    #[test]
+    fn autonomy_approval_policy_covers_builtin_and_mutating_targets() {
+        let read = ToolTarget::Builtin(BuiltinTool::ReadFile);
+        let write = ToolTarget::Builtin(BuiltinTool::WriteFile);
+        let command = ToolTarget::Builtin(BuiltinTool::RunCommand);
+        let mcp = ToolTarget::Mcp {
+            server_id: "server".into(),
+            tool_name: "mutate".into(),
+        };
+        for (autonomy, expected) in [
+            (Autonomy::Off, [false, true, true, true, true, true, true]),
+            (Autonomy::Low, [false, false, true, true, true, false, true]),
+            (Autonomy::Medium, [false, false, false, true, true, false, true]),
+            (Autonomy::High, [false, false, false, false, false, false, false]),
+        ] {
+            let browser_loopback = ToolTarget::Browser { external: false };
+            let browser_external = ToolTarget::Browser { external: true };
+            assert_eq!(
+                [
+                    needs_approval(autonomy, &read, None),
+                    needs_approval(autonomy, &write, None),
+                    needs_approval(autonomy, &command, Some("npm run test")),
+                    needs_approval(autonomy, &command, Some("git reset --hard HEAD")),
+                    needs_approval(autonomy, &mcp, None),
+                    needs_approval(autonomy, &browser_loopback, None),
+                    needs_approval(autonomy, &browser_external, None),
+                ],
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn browser_allowlist_eval_policy_argv_and_artifact_names_are_bounded() {
+        assert!(browser_allowed("open", Autonomy::Off));
+        assert!(!browser_allowed("eval", Autonomy::Low));
+        assert!(browser_allowed("eval", Autonomy::Medium));
+        assert!(!browser_allowed("exec", Autonomy::High));
+        assert_eq!(
+            browser_argv(
+                "12345678-abc",
+                BrowserEngine::Lightpanda,
+                &["open".into(), "http://127.0.0.1:8080".into()]
+            ),
+            vec![
+                "--session".to_owned(),
+                "capri-12345678".to_owned(),
+                "--engine".to_owned(),
+                "lightpanda".to_owned(),
+                "open".to_owned(),
+                "http://127.0.0.1:8080".to_owned(),
+            ]
+        );
+        assert!(valid_browser_artifact("shot-123.png"));
+        assert!(!valid_browser_artifact("../shot-123.png"));
+        assert!(!valid_browser_artifact("shot-1.png/../../secret"));
+    }
+
+    #[test]
+    fn browser_output_is_utf8_safe_and_never_exceeds_eight_kibibytes() {
+        for output in ["x".repeat(20_000), "é".repeat(10_000)] {
+            let trimmed = trim_browser_output(&output);
+            assert!(trimmed.len() <= 8 * 1024);
+            assert!(trimmed.contains("… trimmed …"));
+        }
+    }
+
+    #[test]
+    fn browser_external_detection_allows_loopback_and_project_files_only() {
+        let root = tempfile::tempdir().expect("root");
+        let project = root.path().join("project");
+        std::fs::create_dir(&project).expect("project");
+        let file = project.join("index.html");
+        std::fs::write(&file, "ok").expect("write project file");
+        let inside = reqwest::Url::from_file_path(&file).expect("project file URL");
+        let outside_file = root.path().join("outside.html");
+        std::fs::write(&outside_file, "outside").expect("write outside file");
+        let outside = reqwest::Url::from_file_path(&outside_file).expect("outside URL");
+        let project_dir = project.to_str().expect("project path");
+        let traversal = inside.as_str().replace("index.html", "../outside.html");
+        assert!(!browser_url_external("http://localhost:5173", Some(project_dir)));
+        assert!(!browser_url_external("http://127.0.0.1:5173", Some(project_dir)));
+        assert!(!browser_url_external(inside.as_str(), Some(project_dir)));
+        assert!(browser_url_external("https://example.com", Some(project_dir)));
+        assert!(browser_url_external(outside.as_str(), Some(project_dir)));
+        assert!(browser_url_external(&traversal, Some(project_dir)));
+    }
+
+    #[test]
+    fn browser_origin_after_command_uses_the_injected_current_url() {
+        assert!(!browser_origin_after_command("http://localhost:5173/\n", None));
+        assert!(browser_origin_after_command("https://example.com/\n", None));
+    }
+
+    #[tokio::test]
+    async fn browser_external_state_tracks_opened_origins() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let state = AppState::test(store);
+        let mut thread = Thread::new("Browser".into(), None, Vec::new());
+        thread.id = "browser-thread".into();
+        assert!(!browser_external(
+            &state,
+            &thread,
+            &json!({"args":["open","http://localhost:5173"]})
+        )
+        .await);
+        assert!(!browser_external(&state, &thread, &json!({"args":["snapshot","-i"]})).await);
+        assert!(browser_external(
+            &state,
+            &thread,
+            &json!({"args":["open","https://example.com"]})
+        )
+        .await);
+        assert!(browser_external(&state, &thread, &json!({"args":["read"]})).await);
+    }
+
+    #[test]
+    fn check_line_filtering_matches_project_paths_and_tsc_cargo_basenames() {
+        assert_eq!(
+            filter_check_lines(
+                "src/view.ts(1,2): error TS1000\nsrc/other.ts(2,3): error\n",
+                &["src/view.ts".into()],
+                "npx --no-install tsc --noEmit -p ."
+            ),
+            vec!["src/view.ts(1,2): error TS1000".to_owned()]
+        );
+        assert_eq!(
+            filter_check_lines(
+                "error: could not compile\n--> src/lib.rs:10:4\n--> src/other.rs:2:1\n",
+                &["crates/app/src/lib.rs".into()],
+                "cargo check --message-format short"
+            ),
+            vec!["--> src/lib.rs:10:4".to_owned()]
+        );
+        let output = (0..70)
+            .map(|index| format!("src/lib.rs: error {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            filter_check_lines(&output, &["src/lib.rs".into()], "cargo check").len(),
+            60
+        );
+    }
+
+    #[test]
+    fn check_detection_uses_each_supported_marker_file() {
+        let project = tempfile::tempdir().expect("project");
+        assert_eq!(detect_project_check(project.path()), None);
+        std::fs::write(project.path().join("tsconfig.json"), "{}").expect("write marker");
+        assert_eq!(
+            detect_project_check(project.path()).as_deref(),
+            Some("npx --no-install tsc --noEmit -p .")
+        );
+        std::fs::remove_file(project.path().join("tsconfig.json")).expect("remove marker");
+        std::fs::write(project.path().join("Cargo.toml"), "[package]").expect("write marker");
+        assert_eq!(
+            detect_project_check(project.path()).as_deref(),
+            Some("cargo check --message-format short")
+        );
+        std::fs::remove_file(project.path().join("Cargo.toml")).expect("remove marker");
+        std::fs::write(project.path().join("go.mod"), "module example").expect("write marker");
+        assert_eq!(
+            detect_project_check(project.path()).as_deref(),
+            Some("go vet ./...")
+        );
+        std::fs::remove_file(project.path().join("go.mod")).expect("remove marker");
+        std::fs::write(project.path().join("pyproject.toml"), "[project]").expect("write marker");
+        assert_eq!(
+            detect_project_check(project.path()).as_deref(),
+            executable_on_path("ruff").then_some("ruff check --output-format concise .")
+        );
+        std::fs::remove_file(project.path().join("pyproject.toml")).expect("remove marker");
+        std::fs::write(project.path().join("setup.py"), "").expect("write marker");
+        assert_eq!(
+            detect_project_check(project.path()).as_deref(),
+            executable_on_path("ruff").then_some("ruff check --output-format concise .")
+        );
+    }
+
+    fn assistant_message(content: &str) -> crate::store::ChatMessage {
+        crate::store::ChatMessage {
+            id: "answer".into(),
+            role: "assistant".into(),
+            content: content.into(),
+            provider_id: None,
+            provider_name: None,
+            model: None,
+            duration_ms: None,
+            notes: Vec::new(),
+            auto: false,
+            tools: Vec::new(),
+            usage: None,
+            attachments: Vec::new(),
+            images: Vec::new(),
+            changes: Vec::new(),
+            kind: None,
+            created_at: now_ms(),
+        }
+    }
+
+    async fn test_post_turn_state(
+        project_dir: Option<&Path>,
+        content: &str,
+    ) -> (tempfile::TempDir, AppState, Thread) {
+        let data = tempfile::tempdir().expect("data directory");
+        let store = Store::open(data.path()).await.expect("store");
+        let mut thread = Thread::new(
+            "Post turn test".into(),
+            project_dir.map(|path| path.to_string_lossy().into_owned()),
+            Vec::new(),
+        );
+        thread.id = "post-turn-test".into();
+        thread.messages.push(assistant_message(content));
+        store.state.lock().await.threads.push(thread.clone());
+        (data, AppState::test(store), thread)
+    }
+
+    #[tokio::test]
+    async fn post_turn_runs_typecheck_before_goal_and_returns_only_one_continuation() {
+        let project = tempfile::tempdir().expect("project");
+        let (_data, state, mut thread) =
+            test_post_turn_state(Some(project.path()), "still working").await;
+        thread.check_loop = true;
+        thread.autonomy = Autonomy::High;
+        thread.goal = Some(crate::store::Goal {
+            objective: "finish the feature".into(),
+            check: None,
+            max_turns: 20,
+            turns: 0,
+            status: crate::store::GoalStatus::Active,
+            last_check: None,
+        });
+        {
+            let mut stored = state.store.state.lock().await;
+            stored.threads[0] = thread.clone();
+            stored.project_scripts.insert(
+                project.path().to_string_lossy().into_owned(),
+                crate::store::ProjectScripts {
+                    setup: String::new(),
+                    run: String::new(),
+                    check: Some("printf 'src/main.rs: error\\n'; false".into()),
+                },
+            );
+        }
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let result = post_turn(
+            &state,
+            &thread.id,
+            vec!["src/main.rs".into()],
+            &sender,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(result, PostTurnResult::Continue(prompt) if prompt.contains("typecheck found")));
+        let stored = state.store.state.lock().await;
+        assert_eq!(stored.threads[0].goal.as_ref().unwrap().turns, 0);
+        assert_eq!(stored.threads[0].check_rounds, 1);
+    }
+
+    #[tokio::test]
+    async fn post_turn_skips_detected_typecheck_at_low_autonomy() {
+        let project = tempfile::tempdir().expect("project");
+        let (_data, state, mut thread) =
+            test_post_turn_state(Some(project.path()), "still working").await;
+        std::fs::write(
+            project.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("Cargo manifest");
+        thread.check_loop = true;
+        thread.autonomy = Autonomy::Low;
+        state.store.state.lock().await.threads[0] = thread.clone();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let result = post_turn(
+            &state,
+            &thread.id,
+            vec!["src/main.rs".into()],
+            &sender,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(result, PostTurnResult::None));
+        let event = loop {
+            let raw = receiver.recv().await.expect("diagnostic");
+            let event: Value = serde_json::from_str(
+                raw.strip_prefix("data: ").expect("event data").trim(),
+            )
+            .expect("diagnostic JSON");
+            if event["type"] == "diagnostics" {
+                break event;
+            }
+        };
+        assert_eq!(event["skipped"], true);
+        assert_eq!(event["lines"], json!([]));
+        assert!(
+            state.store.state.lock().await.threads[0].messages[0]
+                .notes
+                .iter()
+                .any(|note| note.contains("Check skipped: needs Medium or High autonomy"))
+        );
+    }
+
+    #[tokio::test]
+    async fn post_turn_runs_user_goal_check_at_low_autonomy() {
+        let project = tempfile::tempdir().expect("project");
+        let (_data, state, mut thread) =
+            test_post_turn_state(Some(project.path()), "still working").await;
+        thread.check_loop = false;
+        thread.autonomy = Autonomy::Low;
+        thread.goal = Some(crate::store::Goal {
+            objective: "finish the feature".into(),
+            check: Some("echo goal-check-passed".into()),
+            max_turns: 20,
+            turns: 0,
+            status: crate::store::GoalStatus::Active,
+            last_check: None,
+        });
+        state.store.state.lock().await.threads[0] = thread.clone();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let result = post_turn(
+            &state,
+            &thread.id,
+            Vec::new(),
+            &sender,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(result, PostTurnResult::Notice(notice) if notice.contains("Goal met")));
+        let mut events = Vec::new();
+        while let Ok(raw) = receiver.try_recv() {
+            let event: Value = serde_json::from_str(
+                raw.strip_prefix("data: ").expect("event data").trim(),
+            )
+            .expect("goal event JSON");
+            events.push(event);
+        }
+        assert!(events.iter().any(|event| {
+            event["type"] == "goal" && event["goal"]["status"] == "met"
+        }));
+        assert!(!events.iter().any(|event| event["skipped"] == true));
+        let stored = state.store.state.lock().await;
+        let goal = stored.threads[0].goal.as_ref().expect("goal");
+        assert_eq!(goal.status, crate::store::GoalStatus::Met);
+        assert_eq!(goal.turns, 1);
+        assert!(goal.last_check.as_deref().unwrap_or_default().contains("goal-check-passed"));
+    }
+
+    #[tokio::test]
+    async fn post_turn_stops_goal_when_project_folder_is_missing() {
+        let project = tempfile::tempdir().expect("project");
+        let missing_project = project.path().join("deleted");
+        let (_data, state, mut thread) =
+            test_post_turn_state(Some(project.path()), "still working").await;
+        thread.check_loop = false;
+        thread.project_dir = Some(missing_project.to_string_lossy().into_owned());
+        thread.goal = Some(crate::store::Goal {
+            objective: "finish the feature".into(),
+            check: Some("echo should-not-run".into()),
+            max_turns: 20,
+            turns: 0,
+            status: crate::store::GoalStatus::Active,
+            last_check: None,
+        });
+        state.store.state.lock().await.threads[0] = thread.clone();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let result = post_turn(
+            &state,
+            &thread.id,
+            Vec::new(),
+            &sender,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            PostTurnResult::Notice(notice) if notice == "Project folder missing; goal stopped"
+        ));
+        let raw = receiver.try_recv().expect("goal event");
+        let event: Value = serde_json::from_str(
+            raw.strip_prefix("data: ").expect("event data").trim(),
+        )
+        .expect("goal event JSON");
+        assert_eq!(event["type"], "goal");
+        assert_eq!(event["goal"]["status"], "stopped");
+        assert_eq!(
+            event["goal"]["last_check"],
+            "Project folder missing; goal stopped"
+        );
+        assert!(receiver.try_recv().is_err());
+        let stored = state.store.state.lock().await;
+        let goal = stored.threads[0].goal.as_ref().expect("goal");
+        assert_eq!(goal.status, crate::store::GoalStatus::Stopped);
+        assert_eq!(
+            goal.last_check.as_deref(),
+            Some("Project folder missing; goal stopped")
+        );
+        assert_eq!(goal.turns, 1);
+    }
+
+    #[tokio::test]
+    async fn skipped_typecheck_still_advances_a_goal_without_a_command() {
+        let project = tempfile::tempdir().expect("project");
+        let (_data, state, mut thread) =
+            test_post_turn_state(Some(project.path()), "still working").await;
+        thread.check_loop = true;
+        thread.autonomy = Autonomy::Low;
+        thread.goal = Some(crate::store::Goal {
+            objective: "finish the feature".into(),
+            check: None,
+            max_turns: 5,
+            turns: 0,
+            status: crate::store::GoalStatus::Active,
+            last_check: None,
+        });
+        {
+            let mut stored = state.store.state.lock().await;
+            stored.threads[0] = thread.clone();
+            stored.project_scripts.insert(
+                project.path().to_string_lossy().into_owned(),
+                crate::store::ProjectScripts {
+                    setup: String::new(),
+                    run: String::new(),
+                    check: Some("echo typecheck skipped".into()),
+                },
+            );
+        }
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let result = post_turn(
+            &state,
+            &thread.id,
+            vec!["src/main.rs".into()],
+            &sender,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(result, PostTurnResult::Continue(prompt) if prompt.contains("Keep working toward")));
+        let stored = state.store.state.lock().await;
+        let goal = stored.threads[0].goal.as_ref().expect("goal");
+        assert_eq!(goal.turns, 1);
+        assert_eq!(goal.status, crate::store::GoalStatus::Active);
+        drop(stored);
+        let raw = receiver.recv().await.expect("skipped check diagnostic");
+        let event: Value = serde_json::from_str(
+            raw.strip_prefix("data: ").expect("event data").trim(),
+        )
+        .expect("diagnostic JSON");
+        assert_eq!(event["skipped"], true);
+    }
+
+    #[tokio::test]
+    async fn post_turn_reports_failed_check_without_matching_file_diagnostics() {
+        let project = tempfile::tempdir().expect("project");
+        let (_data, state, mut thread) =
+            test_post_turn_state(Some(project.path()), "still working").await;
+        thread.check_loop = true;
+        thread.autonomy = Autonomy::High;
+        #[cfg(windows)]
+        let command = "echo unrelated failure & exit /b 1";
+        #[cfg(not(windows))]
+        let command = "echo unrelated failure; exit 1";
+        {
+            let mut stored = state.store.state.lock().await;
+            stored.threads[0] = thread.clone();
+            stored.project_scripts.insert(
+                project.path().to_string_lossy().into_owned(),
+                crate::store::ProjectScripts {
+                    setup: String::new(),
+                    run: String::new(),
+                    check: Some(command.into()),
+                },
+            );
+        }
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let result = post_turn(
+            &state,
+            &thread.id,
+            vec!["src/changed.rs".into()],
+            &sender,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(result, PostTurnResult::None));
+        let event = loop {
+            let raw = receiver.recv().await.expect("diagnostic");
+            let event: Value = serde_json::from_str(
+                raw.strip_prefix("data: ").expect("event data").trim(),
+            )
+            .expect("diagnostic JSON");
+            if event["type"] == "diagnostics" {
+                break event;
+            }
+        };
+        assert_eq!(event["failed"], true);
+        assert_eq!(event["count"], 0);
+        assert!(event["lines"].as_array().is_some_and(|lines| !lines.is_empty()));
+        assert!(
+            state.store.state.lock().await.threads[0].messages[0]
+                .notes
+                .iter()
+                .any(|note| note.contains("Check failed (not in files you changed)"))
+        );
+    }
+
+    #[tokio::test]
+    async fn run_route_emits_done_after_the_post_turn_check() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let project = directory.path().join("project");
+        tokio::fs::create_dir(&project).await.expect("project");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let fake = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let has_tool_result = body["messages"]
+                    .as_array()
+                    .is_some_and(|messages| messages.iter().any(|message| message["role"] == "tool"));
+                let stream = if has_tool_result {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Created the file.\"}}]}\n\ndata: [DONE]\n\n"
+                } else {
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"write-1\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"generated.ts\\\",\\\"content\\\":\\\"const x = 1;\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n"
+                };
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(stream))
+                    .expect("fake response")
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, fake).await.expect("fake server");
+        });
+        let route = vec![RouteEntry {
+            provider_id: "mock".into(),
+            model: "m".into(),
+        }];
+        let mut thread = Thread::new(
+            String::new(),
+            Some(project.to_string_lossy().into_owned()),
+            route.clone(),
+        );
+        thread.id = "thread".into();
+        thread.autonomy = Autonomy::High;
+        thread.auto_approve = true;
+        thread.check_loop = true;
+        thread
+            .messages
+            .push(stored_message("user", "user", "Create a file."));
+        let store = store_with_thread(&directory.path().join("store"), address, thread.clone()).await;
+        let project_dir = project.to_string_lossy().into_owned();
+        store.state.lock().await.project_scripts.insert(
+            project_dir,
+            crate::store::ProjectScripts {
+                setup: String::new(),
+                run: String::new(),
+                check: Some("echo check passed".into()),
+            },
+        );
+        let state = AppState::test(store);
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        run_route(state, thread, route, sender, CancellationToken::new()).await;
+        let mut events = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            if let Some(payload) = event.strip_prefix("data: ")
+                && let Ok(value) = serde_json::from_str::<Value>(payload)
+            {
+                events.push(value);
+            }
+        }
+        let running_check = events
+            .iter()
+            .position(|event| event["type"] == "status" && event["text"] == "Running check…")
+            .expect("running check status");
+        let diagnostics = events
+            .iter()
+            .position(|event| event["type"] == "diagnostics")
+            .expect("diagnostics");
+        let done = events
+            .iter()
+            .position(|event| event["type"] == "done")
+            .expect("done");
+        assert!(running_check < diagnostics);
+        assert!(diagnostics < done);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn post_turn_stops_after_three_typecheck_fix_rounds() {
+        let project = tempfile::tempdir().expect("project");
+        let (_data, state, mut thread) =
+            test_post_turn_state(Some(project.path()), "still working").await;
+        thread.check_loop = true;
+        thread.autonomy = Autonomy::High;
+        thread.check_rounds = 3;
+        {
+            let mut stored = state.store.state.lock().await;
+            stored.threads[0] = thread.clone();
+            stored.project_scripts.insert(
+                project.path().to_string_lossy().into_owned(),
+                crate::store::ProjectScripts {
+                    setup: String::new(),
+                    run: String::new(),
+                    check: Some("printf 'src/main.rs: error\\n'; false".into()),
+                },
+            );
+        }
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let result = post_turn(
+            &state,
+            &thread.id,
+            vec!["src/main.rs".into()],
+            &sender,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(result, PostTurnResult::Notice(message) if message.contains("after 3 fix attempts")));
+    }
+
+    #[tokio::test]
+    async fn goal_check_passes_and_fails_at_the_turn_limit() {
+        let project = tempfile::tempdir().expect("project");
+        let (_data, state, mut thread) =
+            test_post_turn_state(Some(project.path()), "done").await;
+        thread.check_loop = false;
+        thread.autonomy = Autonomy::High;
+        thread.goal = Some(crate::store::Goal {
+            objective: "finish the feature".into(),
+            check: Some("true".into()),
+            max_turns: 5,
+            turns: 0,
+            status: crate::store::GoalStatus::Active,
+            last_check: None,
+        });
+        state.store.state.lock().await.threads[0] = thread.clone();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let result = post_turn(
+            &state,
+            &thread.id,
+            Vec::new(),
+            &sender,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(result, PostTurnResult::Notice(message) if message.contains("Goal met")));
+        assert_eq!(
+            state.store.state.lock().await.threads[0].goal.as_ref().unwrap().status,
+            crate::store::GoalStatus::Met
+        );
+
+        thread.goal = Some(crate::store::Goal {
+            objective: "finish the feature".into(),
+            check: Some("false".into()),
+            max_turns: 1,
+            turns: 0,
+            status: crate::store::GoalStatus::Active,
+            last_check: None,
+        });
+        state.store.state.lock().await.threads[0] = thread.clone();
+        let result = post_turn(
+            &state,
+            &thread.id,
+            Vec::new(),
+            &sender,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(result, PostTurnResult::Notice(message) if message.contains("exhausted")));
+        assert_eq!(
+            state.store.state.lock().await.threads[0].goal.as_ref().unwrap().status,
+            crate::store::GoalStatus::Exhausted
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_complete_line_marks_goal_met() {
+        let (_data, state, mut thread) =
+            test_post_turn_state(None, "Finished.\nGOAL COMPLETE\n").await;
+        thread.check_loop = false;
+        thread.goal = Some(crate::store::Goal {
+            objective: "finish the feature".into(),
+            check: None,
+            max_turns: 20,
+            turns: 0,
+            status: crate::store::GoalStatus::Active,
+            last_check: None,
+        });
+        state.store.state.lock().await.threads[0] = thread.clone();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let result = post_turn(
+            &state,
+            &thread.id,
+            Vec::new(),
+            &sender,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(result, PostTurnResult::Notice(message) if message.contains("Goal met")));
+        assert_eq!(
+            state.store.state.lock().await.threads[0].goal.as_ref().unwrap().status,
+            crate::store::GoalStatus::Met
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_a_goal_keeps_it_with_stopped_status() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let thread = Thread::new("Goal".into(), None, Vec::new());
+        let thread_id = thread.id.clone();
+        store.state.lock().await.threads.push(thread);
+        let state = AppState::test(store);
+        set_thread_goal(&state, &thread_id, "finish it".into(), None, 20)
+            .await
+            .expect("set goal");
+        let stopped = clear_thread_goal(&state, &thread_id).await.expect("stop goal");
+        assert_eq!(stopped.status, crate::store::GoalStatus::Stopped);
+        assert_eq!(
+            state.store.state.lock().await.threads[0].goal.as_ref().unwrap().status,
+            crate::store::GoalStatus::Stopped
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_artifact_route_rejects_bad_names_and_serves_thread_images() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let mut thread = Thread::new("Artifact".into(), None, Vec::new());
+        thread.id = "thread-1".into();
+        store.state.lock().await.threads.push(thread);
+        let artifact_dir = store.data_dir().join("artifacts").join("thread-1");
+        tokio::fs::create_dir_all(&artifact_dir)
+            .await
+            .expect("artifact directory");
+        tokio::fs::write(artifact_dir.join("shot-123.png"), b"png")
+            .await
+            .expect("artifact");
+        let state = AppState::test(store);
+        for name in ["../shot-123.png", "shot-no.png", "shot-123.png/../../secret"] {
+            assert!(
+                get_thread_artifact(
+                    State(state.clone()),
+                    PathParam(("thread-1".into(), name.into()))
+                )
+                .await
+                .is_err()
+            );
+        }
+        let response = get_thread_artifact(
+            State(state),
+            PathParam(("thread-1".into(), "shot-123.png".into())),
+        )
+        .await
+        .expect("artifact response");
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+        assert_eq!(
+            to_bytes(response.into_body(), 16)
+                .await
+                .expect("body")
+                .as_ref(),
+            b"png"
+        );
+    }
+
+    #[tokio::test]
+    async fn pool_candidates_skip_cooldowns_and_ninety_percent_and_sort_by_headroom() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let now = now_ms();
+        let provider = |id: &str, limits: Option<crate::store::ProviderLimits>| Provider {
+            id: id.into(),
+            kind: ProviderKind::Openai,
+            name: id.into(),
+            enabled: true,
+            base_url: Some("http://localhost".into()),
+            api_key: None,
+            models: vec!["model".into()],
+            prices: BTreeMap::new(),
+            cli: None,
+            pool: Some("accounts".into()),
+            limits,
+        };
+        {
+            let mut stored = store.state.lock().await;
+            stored.providers = vec![
+                provider(
+                    "primary",
+                    Some(crate::store::ProviderLimits {
+                        five_hour_tokens: Some(100),
+                        weekly_tokens: None,
+                    }),
+                ),
+                provider("unlimited-a", None),
+                provider("unlimited-b", None),
+                Provider {
+                    models: Vec::new(),
+                    ..provider("no-model-list", None)
+                },
+                provider(
+                    "more-headroom",
+                    Some(crate::store::ProviderLimits {
+                        five_hour_tokens: Some(100),
+                        weekly_tokens: None,
+                    }),
+                ),
+                provider(
+                    "less-headroom",
+                    Some(crate::store::ProviderLimits {
+                        five_hour_tokens: Some(100),
+                        weekly_tokens: None,
+                    }),
+                ),
+                provider("cooldown", None),
+            ];
+            stored.usage_ledger = vec![
+                crate::store::UsageMark {
+                    provider_id: "primary".into(),
+                    at_ms: now,
+                    tokens: 90,
+                },
+                crate::store::UsageMark {
+                    provider_id: "more-headroom".into(),
+                    at_ms: now,
+                    tokens: 10,
+                },
+                crate::store::UsageMark {
+                    provider_id: "less-headroom".into(),
+                    at_ms: now,
+                    tokens: 20,
+                },
+            ];
+        }
+        let state = AppState::test(store);
+        state
+            .cooldowns
+            .lock()
+            .await
+            .insert("cooldown".into(), now.saturating_add(60_000));
+        let plans = expand_route(
+            &state,
+            &[RouteEntry {
+                provider_id: "primary".into(),
+                model: "model".into(),
+            }],
+        )
+        .await;
+        let ids: Vec<_> = plans
+            .iter()
+            .map(|plan| plan.entry.provider_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "unlimited-a",
+                "unlimited-b",
+                "no-model-list",
+                "more-headroom",
+                "less-headroom"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limited_pool_member_fails_over_to_same_model_on_next_account() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let project = directory.path().join("project");
+        tokio::fs::create_dir(&project).await.expect("project");
+        let store = Store::open(&directory.path().join("data"))
+            .await
+            .expect("store");
+        let primary_requests = Arc::new(AtomicUsize::new(0));
+        let primary = Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let primary_requests = Arc::clone(&primary_requests);
+                move |Json(body): Json<Value>| {
+                    primary_requests.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        assert_eq!(body["model"], "same-model");
+                        Response::builder()
+                            .status(StatusCode::TOO_MANY_REQUESTS)
+                            .header("retry-after", "60")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(r#"{"error":{"message":"rate limit"}}"#))
+                            .expect("rate limit response")
+                    }
+                }
+            }),
+        );
+        let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("primary listener");
+        let primary_address = primary_listener.local_addr().expect("primary address");
+        let primary_server = tokio::spawn(async move {
+            axum::serve(primary_listener, primary)
+                .await
+                .expect("primary server");
+        });
+        let backup_requests = Arc::new(AtomicUsize::new(0));
+        let backup = Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let backup_requests = Arc::clone(&backup_requests);
+                move |Json(body): Json<Value>| {
+                    backup_requests.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        assert_eq!(body["model"], "same-model");
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"backup\"}}]}\n\ndata: [DONE]\n\n",
+                            ))
+                            .expect("backup response")
+                    }
+                }
+            }),
+        );
+        let backup_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("backup listener");
+        let backup_address = backup_listener.local_addr().expect("backup address");
+        let backup_server = tokio::spawn(async move {
+            axum::serve(backup_listener, backup)
+                .await
+                .expect("backup server");
+        });
+        let route = vec![RouteEntry {
+            provider_id: "primary".into(),
+            model: "same-model".into(),
+        }];
+        let mut thread = Thread::new(
+            String::new(),
+            Some(project.to_string_lossy().into_owned()),
+            route.clone(),
+        );
+        thread.id = "pool-thread".into();
+        thread.messages.push(StoredMessage {
+            id: "user".into(),
+            role: "user".into(),
+            content: "Continue".into(),
+            auto: false,
+            provider_id: None,
+            provider_name: None,
+            model: None,
+            duration_ms: None,
+            notes: Vec::new(),
+            tools: Vec::new(),
+            usage: None,
+            attachments: Vec::new(),
+            images: Vec::new(),
+            changes: Vec::new(),
+            kind: None,
+            created_at: now_ms(),
+        });
+        {
+            let mut stored = store.state.lock().await;
+            for (id, name, address) in [
+                ("primary", "Primary", primary_address),
+                ("backup", "Backup", backup_address),
+            ] {
+                stored.providers.push(Provider {
+                    id: id.into(),
+                    kind: ProviderKind::Openai,
+                    name: name.into(),
+                    enabled: true,
+                    base_url: Some(format!("http://{address}/v1")),
+                    api_key: None,
+                    models: vec!["same-model".into()],
+                    prices: BTreeMap::new(),
+                    cli: None,
+                    pool: Some("accounts".into()),
+                    limits: None,
+                });
+            }
+            stored.threads.push(thread.clone());
+            store.save(&stored).await.expect("save fixture");
+        }
+        let state = AppState::test(store.clone());
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        run_route(state.clone(), thread, route, sender, CancellationToken::new()).await;
+
+        assert_eq!(primary_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(backup_requests.load(Ordering::SeqCst), 1);
+        assert!(state.cooldowns.lock().await["primary"] > now_ms());
+        let stored = store.state.lock().await;
+        let assistant = stored.threads[0].messages.last().expect("assistant response");
+        assert_eq!(assistant.provider_id.as_deref(), Some("backup"));
+        assert_eq!(assistant.model.as_deref(), Some("same-model"));
+        drop(stored);
+        let mut events = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            if let Some(payload) = event.strip_prefix("data: ")
+                && let Ok(value) = serde_json::from_str::<Value>(payload)
+            {
+                events.push(value);
+            }
+        }
+        assert!(events.iter().any(|event| {
+            event["pool"].as_bool() == Some(true)
+                && event["text"] == "Switching account: Primary hit its limit"
+        }));
+        primary_server.abort();
+        backup_server.abort();
+    }
+
+    #[test]
+    fn rate_limit_classifier_honors_retry_after_and_usage_window_text() {
+        assert_eq!(
+            rate_limit_until(
+                &Error::ProviderStatus {
+                    status: 429,
+                    message: "Too many requests".into(),
+                    retry_after: Some("30".into()),
+                },
+                1_000,
+            ),
+            Some(31_000)
+        );
+        let retry_after = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(90));
+        let date_reset = rate_limit_until(
+            &Error::ProviderStatus {
+                status: 429,
+                message: "rate limit".into(),
+                retry_after: Some(retry_after),
+            },
+            1_000,
+        )
+        .expect("Retry-After date");
+        assert!((81_000..=91_000).contains(&date_reset));
+        assert_eq!(
+            rate_limit_until(
+                &Error::Upstream("weekly usage limit reached".into()),
+                1_000,
+            ),
+            Some(3_601_000)
+        );
+        assert_eq!(
+            rate_limit_until(&Error::Upstream("quota exhausted".into()), 1_000),
+            Some(3_601_000)
+        );
+        assert_eq!(
+            rate_limit_until(
+                &Error::Upstream("temporary network issue".into()),
+                1_000,
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn service_unavailable_retries_same_provider_then_succeeds() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let project = directory.path().join("project");
+        tokio::fs::create_dir(&project).await.expect("project");
+        let store = Store::open(&directory.path().join("data"))
+            .await
+            .expect("store");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let fake = Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let requests = Arc::clone(&requests);
+                move || {
+                    let attempt = requests.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if attempt == 0 {
+                            Response::builder()
+                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                .body(Body::from(r#"{"error":{"message":"overloaded"}}"#))
+                                .expect("retry response")
+                        } else {
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/event-stream")
+                                .body(Body::from(
+                                    "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"}}]}\n\ndata: [DONE]\n\n",
+                                ))
+                                .expect("success response")
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, fake).await.expect("fake server");
+        });
+        let route = vec![RouteEntry {
+            provider_id: "retry".into(),
+            model: "model".into(),
+        }];
+        let mut thread = Thread::new(
+            String::new(),
+            Some(project.to_string_lossy().into_owned()),
+            route.clone(),
+        );
+        thread.id = "retry-thread".into();
+        thread.messages.push(StoredMessage {
+            id: "user".into(),
+            role: "user".into(),
+            content: "Continue".into(),
+            auto: false,
+            provider_id: None,
+            provider_name: None,
+            model: None,
+            duration_ms: None,
+            notes: Vec::new(),
+            tools: Vec::new(),
+            usage: None,
+            attachments: Vec::new(),
+            images: Vec::new(),
+            changes: Vec::new(),
+            kind: None,
+            created_at: now_ms(),
+        });
+        {
+            let mut stored = store.state.lock().await;
+            stored.providers.push(Provider {
+                id: "retry".into(),
+                kind: ProviderKind::Openai,
+                name: "Retry".into(),
+                enabled: true,
+                base_url: Some(format!("http://{address}/v1")),
+                api_key: None,
+                models: vec!["model".into()],
+                prices: BTreeMap::new(),
+                cli: None,
+                pool: None,
+                limits: None,
+            });
+            stored.threads.push(thread.clone());
+            store.save(&stored).await.expect("save fixture");
+        }
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        run_route(
+            AppState::test(store.clone()),
+            thread,
+            route,
+            sender,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        let mut events = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            if let Some(payload) = event.strip_prefix("data: ")
+                && let Ok(value) = serde_json::from_str::<Value>(payload)
+            {
+                events.push(value);
+            }
+        }
+        assert!(events.iter().any(|event| {
+            event["type"] == "retry"
+                && event["text"] == "Network hiccup, retrying (1/3)"
+        }));
+        let stored = store.state.lock().await;
+        assert_eq!(
+            stored.threads[0].messages.last().map(|message| message.content.as_str()),
+            Some("recovered")
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unauthorized_after_a_tool_persists_partial_message_and_pauses_the_thread() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let project = directory.path().join("project");
+        tokio::fs::create_dir(&project).await.expect("project");
+        let store = Store::open(&directory.path().join("data"))
+            .await
+            .expect("store");
+        let auth_requests = Arc::new(AtomicUsize::new(0));
+        let fake = Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let auth_requests = Arc::clone(&auth_requests);
+                move || {
+                    let request = auth_requests.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if request == 0 {
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/event-stream")
+                                .body(Body::from(
+                                    r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-list","type":"function","function":{"name":"list_dir","arguments":"{\"path\":\".\"}"}}]}}]}
+
+data: [DONE]
+
+"#,
+                                ))
+                                .expect("tool response")
+                        } else {
+                            Response::builder()
+                                .status(StatusCode::UNAUTHORIZED)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .body(Body::from(r#"{"error":{"message":"expired token"}}"#))
+                                .expect("unauthorized response")
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, fake).await.expect("fake server");
+        });
+        let route = vec![RouteEntry {
+            provider_id: "auth".into(),
+            model: "model".into(),
+        }];
+        let mut thread = Thread::new(
+            String::new(),
+            Some(project.to_string_lossy().into_owned()),
+            route.clone(),
+        );
+        thread.id = "auth-thread".into();
+        thread.autonomy = crate::store::Autonomy::High;
+        thread.run = Some(crate::store::RunMark {
+            started_at: now_ms(),
+            status: "running".into(),
+            reason: None,
+            resumes: 0,
+        });
+        thread.messages.push(StoredMessage {
+            id: "user".into(),
+            role: "user".into(),
+            content: "Continue".into(),
+            auto: false,
+            provider_id: None,
+            provider_name: None,
+            model: None,
+            duration_ms: None,
+            notes: Vec::new(),
+            tools: Vec::new(),
+            usage: None,
+            attachments: Vec::new(),
+            images: Vec::new(),
+            changes: Vec::new(),
+            kind: None,
+            created_at: now_ms(),
+        });
+        {
+            let mut stored = store.state.lock().await;
+            stored.providers.push(Provider {
+                id: "auth".into(),
+                kind: ProviderKind::Openai,
+                name: "Auth Provider".into(),
+                enabled: true,
+                base_url: Some(format!("http://{address}/v1")),
+                api_key: None,
+                models: vec!["model".into()],
+                prices: BTreeMap::new(),
+                cli: None,
+                pool: None,
+                limits: None,
+            });
+            stored.threads.push(thread.clone());
+            store.save(&stored).await.expect("save fixture");
+        }
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        run_route(
+            AppState::test(store.clone()),
+            thread,
+            route,
+            sender,
+            CancellationToken::new(),
+        )
+        .await;
+        let mut events = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            if let Some(payload) = event.strip_prefix("data: ")
+                && let Ok(value) = serde_json::from_str::<Value>(payload)
+            {
+                events.push(value);
+            }
+        }
+        assert!(events.iter().any(|event| {
+            event["type"] == "paused"
+                && event["reason"] == "Auth Provider needs you to sign in again"
+        }));
+        assert_eq!(auth_requests.load(Ordering::SeqCst), 2);
+        let stored = store.state.lock().await;
+        let partial = stored.threads[0].messages.last().expect("partial assistant");
+        assert_eq!(partial.role, "assistant");
+        assert_eq!(partial.tools.len(), 1);
+        assert_eq!(partial.tools[0].name, "list_dir");
+        let run = stored.threads[0].run.as_ref().expect("run mark");
+        assert_eq!(run.status, "paused");
+        assert_eq!(
+            run.reason.as_deref(),
+            Some("Auth Provider needs you to sign in again")
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn saving_a_completed_answer_clears_the_run_mark() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let mut thread = Thread::new(String::new(), None, Vec::new());
+        thread.id = "completed-thread".into();
+        thread.run = Some(crate::store::RunMark {
+            started_at: 1,
+            status: "running".into(),
+            reason: None,
+            resumes: 0,
+        });
+        store.state.lock().await.threads.push(thread);
+        let assistant = StoredMessage {
+            id: "answer".into(),
+            role: "assistant".into(),
+            content: "done".into(),
+            auto: false,
+            provider_id: None,
+            provider_name: None,
+            model: None,
+            duration_ms: None,
+            notes: Vec::new(),
+            tools: Vec::new(),
+            usage: None,
+            attachments: Vec::new(),
+            images: Vec::new(),
+            changes: Vec::new(),
+            kind: None,
+            created_at: now_ms(),
+        };
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        assert!(
+            save_done_message(
+                &AppState::test(store.clone()),
+                "completed-thread",
+                assistant,
+                &sender,
+            )
+            .await
+        );
+        let stored = store.state.lock().await;
+        let thread = stored
+            .threads
+            .iter()
+            .find(|thread| thread.id == "completed-thread")
+            .expect("thread");
+        assert!(thread.run.is_none());
+        assert_eq!(
+            thread.messages.last().map(|message| message.content.as_str()),
+            Some("done")
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_ledger_appends_known_usage_and_prunes_marks_older_than_eight_days() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let now = now_ms();
+        store.state.lock().await.usage_ledger = vec![
+            crate::store::UsageMark {
+                provider_id: "provider".into(),
+                at_ms: now.saturating_sub(9 * 24 * 60 * 60 * 1000),
+                tokens: 10,
+            },
+            crate::store::UsageMark {
+                provider_id: "provider".into(),
+                at_ms: now.saturating_sub(60 * 60 * 1000),
+                tokens: 20,
+            },
+        ];
+        record_usage(
+            &AppState::test(store.clone()),
+            "provider",
+            Some(Usage {
+                input: 3,
+                output: 4,
+                cost: None,
+                billed_input: None,
+            }),
+        )
+        .await;
+        let stored = store.state.lock().await;
+        assert_eq!(stored.usage_ledger.len(), 2);
+        assert!(stored.usage_ledger.iter().all(|mark| mark.at_ms >= now.saturating_sub(8 * 24 * 60 * 60 * 1000)));
+        assert_eq!(stored.usage_ledger.last().map(|mark| mark.tokens), Some(7));
+    }
+
+    #[test]
+    fn sandbox_argv_mounts_the_project_and_disables_network_by_default() {
+        assert_eq!(
+            docker_argv_builder(
+                "/project/worktree",
+                "npm run dev",
+                "node:22-bookworm",
+                false,
+                "capri-thread-4",
+            ),
+            [
+                "run",
+                "--rm",
+                "-i",
+                "--name",
+                "capri-thread-4",
+                "-v",
+                "/project/worktree:/work",
+                "-w",
+                "/work",
+                "-e",
+                "CAPRI_PORT",
+                "-e",
+                "PORT",
+                "--network",
+                "none",
+                "node:22-bookworm",
+                "sh",
+                "-lc",
+                "npm run dev",
+            ]
+            .map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn sandbox_cleanup_guard_can_be_disarmed() {
+        let mut cleanup =
+            SandboxContainerCleanup::new("docker".into(), "capri-test".into());
+        cleanup.disarm();
+        assert!(!cleanup.armed);
+    }
+
+    #[test]
+    fn sandbox_test_disables_network_when_configured() {
+        assert_eq!(
+            sandbox_test_argv("node:22-bookworm", false),
+            ["run", "--rm", "--network", "none", "node:22-bookworm", "true"]
+                .map(str::to_owned)
+        );
+        assert_eq!(
+            sandbox_test_argv("node:22-bookworm", true),
+            ["run", "--rm", "node:22-bookworm", "true"].map(str::to_owned)
+        );
+    }
 
     #[test]
     fn cli_provider_toggle_persists_and_controls_route_availability() {
@@ -5139,47 +8825,59 @@ mod tests {
     #[tokio::test]
     async fn local_provider_detection_reads_lmstudio_and_vllm_node_fakes() {
         use std::io::BufRead;
-        use std::net::TcpListener;
 
-        for port in [1234, 8000] {
-            if TcpListener::bind(("127.0.0.1", port)).is_err() {
-                eprintln!("skipping Node fake-server test: port {port} is already in use");
-                return;
-            }
-        }
-        let script = r#"const http=require('node:http');const port=Number(process.argv[1]);http.createServer((_,res)=>{res.setHeader('content-type','application/json');res.end(JSON.stringify({data:[{id:`fake-${port}`}]}))}).listen(port,()=>process.stdout.write('ready\n'))"#;
-        let mut servers = NodeFakeServers(Vec::new());
-        for port in [1234, 8000] {
-            let mut child = Command::new("node")
-                .arg("-e")
-                .arg(script)
-                .arg(port.to_string())
-                .stdout(Stdio::piped())
-                .spawn()
-                .expect("start Node fake server");
-            let stdout = child.stdout.take().expect("Node fake server stdout");
-            servers.0.push(child);
-            let readiness = tokio::task::spawn_blocking(move || {
-                let mut ready = String::new();
-                std::io::BufReader::new(stdout)
-                    .read_line(&mut ready)
-                    .map(|_| ready)
-            });
-            let ready = tokio::time::timeout(Duration::from_secs(5), readiness)
-                .await
-                .expect("Node fake server did not become ready")
-                .expect("Node fake server readiness task failed")
-                .expect("read Node fake server readiness");
-            assert_eq!(ready.trim_end(), "ready");
-        }
+        let script = r#"const http=require('node:http');const ports={};let ready=0;for(const id of ['lmstudio','vllm']){const server=http.createServer((_,res)=>{res.setHeader('content-type','application/json');res.end(JSON.stringify({data:[{id:`fake-${id}`}]}))});server.listen(0,'127.0.0.1',()=>{ports[id]=server.address().port;if(++ready===2)process.stdout.write(JSON.stringify(ports)+'\n')})}"#;
+        let mut child = Command::new("node")
+            .arg("-e")
+            .arg(script)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start Node fake servers");
+        let stdout = child.stdout.take().expect("Node fake-server stdout");
+        let _servers = NodeFakeServers(vec![child]);
+        let readiness = tokio::task::spawn_blocking(move || {
+            let mut ready = String::new();
+            std::io::BufReader::new(stdout)
+                .read_line(&mut ready)
+                .map(|_| ready)
+        });
+        let ready = tokio::time::timeout(Duration::from_secs(15), readiness)
+            .await
+            .expect("Node fake servers did not become ready")
+            .expect("Node fake-server readiness task failed")
+            .expect("read Node fake-server readiness");
+        let ports: Value = serde_json::from_str(&ready).expect("Node fake-server ports");
+        let lmstudio_endpoint = format!(
+            "http://127.0.0.1:{}/v1/models",
+            ports["lmstudio"].as_u64().expect("LM Studio port")
+        );
+        let vllm_endpoint = format!(
+            "http://127.0.0.1:{}/v1/models",
+            ports["vllm"].as_u64().expect("vLLM port")
+        );
         let directory = tempfile::tempdir().expect("data directory");
         let store = Store::open(directory.path()).await.expect("store");
-        let detected = local_providers(State(AppState::test(store))).await.0;
-        for (id, expected) in [("lmstudio", "fake-1234"), ("vllm", "fake-8000")] {
-            let provider = detected.iter().find(|provider| provider.id == id).expect("provider");
-            assert!(provider.running, "{id} was not detected");
-            assert_eq!(provider.models, vec![expected.to_owned()]);
-        }
+        let state = AppState::test(store);
+        let (lmstudio, vllm) = tokio::join!(
+            probe_local_provider_at(
+                &state,
+                "lmstudio",
+                "http://localhost:1234/v1/",
+                &lmstudio_endpoint,
+                false
+            ),
+            probe_local_provider_at(
+                &state,
+                "vllm",
+                "http://localhost:8000/v1/",
+                &vllm_endpoint,
+                false
+            )
+        );
+        assert!(lmstudio.running, "lmstudio was not detected");
+        assert_eq!(lmstudio.models, vec!["fake-lmstudio"]);
+        assert!(vllm.running, "vllm was not detected");
+        assert_eq!(vllm.models, vec!["fake-vllm"]);
     }
 
     #[tokio::test]
@@ -5222,7 +8920,7 @@ mod tests {
             .expect("project scripts body");
         assert_eq!(
             serde_json::from_slice::<Value>(&body).expect("project scripts JSON"),
-            json!({"setup":"npm install","run":"npm run dev"})
+            json!({"setup":"npm install","run":"npm run dev","check":null})
         );
     }
 
@@ -5235,10 +8933,39 @@ mod tests {
             "printf '%s:%s' \"$CAPRI_PORT\" \"$PORT\"",
             Some(43123),
             Duration::from_secs(5),
+            &CancellationToken::new(),
         )
         .await
         .expect("project command");
         assert_eq!(output, "43123:43123");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_command_cancellation_kills_the_child_promptly() {
+        let directory = tempfile::tempdir().expect("project directory");
+        let project_dir = directory.path().to_string_lossy().into_owned();
+        let cancellation = CancellationToken::new();
+        let command_cancellation = cancellation.clone();
+        let started = std::time::Instant::now();
+        let command = tokio::spawn(async move {
+            run_project_command_with_timeout(
+                &project_dir,
+                "sleep 30",
+                None,
+                Duration::from_secs(45),
+                &command_cancellation,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancellation.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(2), command)
+            .await
+            .expect("cancelled command did not return promptly")
+            .expect("command task failed");
+        assert!(matches!(result, Err(Error::Upstream(message)) if message == "Stopped."));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     struct NodeFakeServers(Vec<Child>);
@@ -5482,6 +9209,8 @@ mod tests {
             models: vec!["model".into()],
             prices: BTreeMap::new(),
             cli: None,
+            pool: None,
+            limits: None,
         };
         let usage = priced_usage(
             &AppState::test(store),
@@ -5517,6 +9246,8 @@ mod tests {
             models: vec!["model".into()],
             prices: BTreeMap::new(),
             cli: None,
+            pool: None,
+            limits: None,
         };
         let mut usage = None;
         record_step_usage(&mut usage, 100, 0);
@@ -5557,7 +9288,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auto_approve_is_read_from_the_store_for_each_tool_call() {
+    async fn thread_autonomy_is_read_from_the_store_for_each_tool_call() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let store = Store::open(directory.path()).await.expect("store");
         let mut thread = Thread::new("Thread".into(), None, Vec::new());
@@ -5571,15 +9302,16 @@ mod tests {
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             ..AppState::test(store.clone())
         };
 
-        assert!(!thread_auto_approve(&state, "thread").await);
+        assert_eq!(thread_autonomy(&state, "thread").await, Autonomy::Low);
         let mut stored = store.state.lock().await;
-        stored.threads[0].auto_approve = true;
+        stored.threads[0].autonomy = Autonomy::High;
         drop(stored);
-        assert!(thread_auto_approve(&state, "thread").await);
+        assert_eq!(thread_autonomy(&state, "thread").await, Autonomy::High);
     }
 
     #[tokio::test]
@@ -5828,6 +9560,7 @@ mod tests {
                 running,
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+                cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 ..AppState::test(store.clone())
             });
@@ -5891,11 +9624,20 @@ mod tests {
         tokio::fs::write(directory.path().join("secret.txt"), "secret")
             .await
             .expect("outside file");
+        let state = AppState::test(Store::open(directory.path()).await.expect("store"));
+        let thread = crate::store::Thread::new(
+            String::new(),
+            Some(project.to_string_lossy().into_owned()),
+            Vec::new(),
+        );
+        let cancellation = CancellationToken::new();
         let result = run_builtin(
             BuiltinTool::ReadFile,
             &serde_json::json!({"path":"../secret.txt"}),
             project.to_str().expect("project path"),
-            None,
+            &state,
+            &thread,
+            &cancellation,
         )
         .await;
         assert!(!result.ok);
@@ -5936,6 +9678,7 @@ mod tests {
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+                cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 ..AppState::test(store.clone())
             });
@@ -6045,6 +9788,7 @@ mod tests {
             id: "blank".into(),
             role: "assistant".into(),
             content: " \n\t".into(),
+            auto: false,
             provider_id: None,
             provider_name: None,
             model: None,
@@ -6062,6 +9806,7 @@ mod tests {
             id: "user".into(),
             role: "user".into(),
             content: "List project files".into(),
+            auto: false,
             provider_id: None,
             provider_name: None,
             model: None,
@@ -6087,6 +9832,8 @@ mod tests {
                 models: vec!["m".into()],
                 prices: Default::default(),
                 cli: None,
+                pool: None,
+                limits: None,
             });
             stored.threads.push(thread.clone());
             store.save(&stored).await.expect("save fixture");
@@ -6101,6 +9848,7 @@ mod tests {
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+                cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 ..AppState::test(store.clone())
             },
@@ -6195,6 +9943,7 @@ data: [DONE]
             id: "user".into(),
             role: "user".into(),
             content: "Do not run commands".into(),
+            auto: false,
             provider_id: None,
             provider_name: None,
             model: None,
@@ -6221,6 +9970,8 @@ data: [DONE]
                 models: vec!["m".into()],
                 prices: Default::default(),
                 cli: None,
+                pool: None,
+                limits: None,
             });
             stored.threads.push(thread.clone());
             store.save(&stored).await.expect("save fixture");
@@ -6235,6 +9986,7 @@ data: [DONE]
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::clone(&approvals),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+                cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 ..AppState::test(store.clone())
             },
@@ -6340,6 +10092,7 @@ data: [DONE]
             id: "user".into(),
             role: "user".into(),
             content: "Say hello".into(),
+            auto: false,
             provider_id: None,
             provider_name: None,
             model: None,
@@ -6365,6 +10118,8 @@ data: [DONE]
                 models: vec!["m".into()],
                 prices: Default::default(),
                 cli: None,
+                pool: None,
+                limits: None,
             });
             stored.threads.push(thread.clone());
             store.save(&stored).await.expect("save fixture");
@@ -6379,6 +10134,7 @@ data: [DONE]
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+                cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 ..AppState::test(store.clone())
             },
@@ -6459,6 +10215,8 @@ data: [DONE]
             models: vec!["m".into()],
             prices: Default::default(),
             cli: None,
+            pool: None,
+            limits: None,
         });
         state.providers.push(Provider {
             id: "working".into(),
@@ -6470,6 +10228,8 @@ data: [DONE]
             models: vec!["m".into()],
             prices: Default::default(),
             cli: None,
+            pool: None,
+            limits: None,
         });
         state.threads.push(thread.clone());
         store.save(&state).await.expect("save fixture");
@@ -6504,12 +10264,21 @@ data: [DONE]
             .collect();
         assert_eq!(
             types,
-            ["user", "attempt", "fallback", "attempt", "delta", "done"]
+            [
+                "run_state",
+                "user",
+                "attempt",
+                "fallback",
+                "attempt",
+                "delta",
+                "done",
+                "run_state"
+            ]
         );
-        assert_eq!(events[4]["text"], "hello");
-        assert_eq!(events[2]["error"], "Could not connect to 127.0.0.1.");
+        assert_eq!(events[5]["text"], "hello");
+        assert_eq!(events[3]["error"], "Could not connect to 127.0.0.1.");
         assert_eq!(
-            events[5]["message"]["notes"][0],
+            events[6]["message"]["notes"][0],
             "Offline box: Could not connect to 127.0.0.1."
         );
         let stored = store.state.lock().await;
@@ -6584,6 +10353,8 @@ data: [DONE]
             models: vec!["m".into()],
             prices: Default::default(),
             cli: None,
+            pool: None,
+            limits: None,
         });
         stored.threads.push(thread);
         store.save(&stored).await.expect("save fixture");
@@ -6596,6 +10367,7 @@ data: [DONE]
             id: id.into(),
             role: role.into(),
             content: content.into(),
+            auto: false,
             provider_id: None,
             provider_name: None,
             model: None,
@@ -6676,6 +10448,7 @@ data: [DONE]
             id: "assistant-1".into(),
             role: "assistant".into(),
             content: "Answer".into(),
+            auto: false,
             provider_id: Some("private-provider-id".into()),
             provider_name: Some("private provider".into()),
             model: Some("model-name".into()),
@@ -7496,6 +11269,7 @@ data: [DONE]
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             ..AppState::test(store.clone())
         };
@@ -7558,6 +11332,12 @@ data: [DONE]
             stored_message("assistant-1", "assistant", "answer"),
             stored_message("user-2", "user", "second"),
             stored_message("assistant-2", "assistant", "later"),
+            {
+                let mut automatic = stored_message("auto-user", "user", "continue");
+                automatic.auto = true;
+                automatic
+            },
+            stored_message("assistant-3", "assistant", "continued"),
         ];
         store.state.lock().await.threads.push(thread);
         let snapshot =
@@ -7571,6 +11351,21 @@ data: [DONE]
         crate::checkpoint::finish(snapshot)
             .await
             .expect("checkpoint finishes");
+        let snapshot = crate::checkpoint::begin(
+            &store,
+            "thread",
+            "auto-user",
+            Some(&project.to_string_lossy()),
+        )
+        .await
+        .expect("auto continuation checkpoint begins")
+        .expect("auto continuation project checkpoint");
+        tokio::fs::write(project.join("README.md"), "after continuation")
+            .await
+            .expect("changed by auto continuation");
+        crate::checkpoint::finish(snapshot)
+            .await
+            .expect("auto continuation checkpoint finishes");
         let state = AppState {
             store: store.clone(),
             client: reqwest::Client::new(),
@@ -7579,6 +11374,7 @@ data: [DONE]
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             ..AppState::test(store.clone())
         };
@@ -7707,6 +11503,8 @@ data: [DONE]
                 models: vec!["test-model".into()],
                 prices: Default::default(),
                 cli: None,
+                pool: None,
+                limits: None,
             });
             stored.threads.push(parent.clone());
         }
@@ -7805,6 +11603,7 @@ data: [DONE]
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             ..AppState::test(store.clone())
         };
@@ -7839,6 +11638,8 @@ data: [DONE]
             models: vec!["model".into()],
             prices: Default::default(),
             cli: None,
+            pool: None,
+            limits: None,
         };
         let (sender, _receiver) = mpsc::unbounded_channel();
         let call = provider::ToolCall {
@@ -7970,6 +11771,7 @@ data: [DONE]
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             ..AppState::test(store.clone())
         };
@@ -7983,6 +11785,8 @@ data: [DONE]
             models: vec!["model".into()],
             prices: Default::default(),
             cli: None,
+            pool: None,
+            limits: None,
         };
         let mut notes = Vec::new();
         let toolset = agent_toolset(
@@ -8121,6 +11925,7 @@ data: [DONE]
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             ..AppState::test(store.clone())
         };
@@ -8142,6 +11947,8 @@ data: [DONE]
             models: vec!["model".into()],
             prices: Default::default(),
             cli: None,
+            pool: None,
+            limits: None,
         };
         let (sender, _receiver) = mpsc::unbounded_channel();
         let context = AgentToolContext {
@@ -8276,6 +12083,7 @@ data: [DONE]
         thread.id = "thread".into();
         thread.mode = Mode::Creator;
         thread.auto_approve = true;
+        thread.autonomy = crate::store::Autonomy::High;
         thread
             .messages
             .push(stored_message("user", "user", "Install and test it."));
@@ -8291,6 +12099,8 @@ data: [DONE]
                 models: vec!["m".into()],
                 prices: Default::default(),
                 cli: None,
+                pool: None,
+                limits: None,
             });
             stored.threads.push(thread.clone());
             store.save(&stored).await.expect("save fixture");
@@ -8303,6 +12113,7 @@ data: [DONE]
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             ..AppState::test(store.clone())
         };
@@ -8373,6 +12184,7 @@ data: [DONE]
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             ..AppState::test(store.clone())
         };
@@ -8386,6 +12198,8 @@ data: [DONE]
             models: vec!["model".into()],
             prices: Default::default(),
             cli: None,
+            pool: None,
+            limits: None,
         };
         let cancellation = CancellationToken::new();
         let (sender, mut receiver) = mpsc::unbounded_channel();

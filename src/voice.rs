@@ -215,6 +215,8 @@ mod tests {
                 models: vec!["whisper-1".into()],
                 prices: Default::default(),
                 cli: None,
+                pool: None,
+                limits: None,
             });
             state.voice = VoiceSettings {
                 provider_id: Some("voice".into()),
@@ -278,6 +280,8 @@ mod tests {
                 models: vec!["whisper-1".into()],
                 prices: Default::default(),
                 cli: None,
+                pool: None,
+                limits: None,
             });
             state.voice = VoiceSettings {
                 provider_id: Some("voice".into()),

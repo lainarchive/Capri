@@ -43,7 +43,7 @@ export const Bubble = memo(function Bubble({
   heldWhy,
   speak,
 }: {
-  item: Pick<MessageItem, "kind" | "text" | "error" | "reply" | "files" | "skills" | "wait" | "held" | "steered" | "readAt" | "steerReply" | "steerUnknown" | "steerUnused" | "autoSteer" | "waiting">;
+  item: Pick<MessageItem, "kind" | "text" | "error" | "reply" | "files" | "skills" | "wait" | "held" | "steered" | "readAt" | "steerReply" | "steerUnknown" | "steerUnused" | "autoSteer" | "waiting" | "auto">;
   streaming?: boolean;
   /** A public progress note, without the actions of a completed reply. */
   progress?: boolean;
@@ -83,6 +83,14 @@ export const Bubble = memo(function Bubble({
   speak?: Bot;
 }) {
   if (item.kind === "user") {
+    if (item.auto) {
+      return (
+        <div className="msg-auto" data-testid="auto-message">
+          <span>Capri</span>
+          <div>{item.text}</div>
+        </div>
+      );
+    }
     // one being steered into the running answer reads as a plain sent message (messenger style), not a held one
     const held = !!item.held && !item.autoSteer;
     // a SESSIONS chat's waiting message carries the mark too (held by omher, or already with the agent)

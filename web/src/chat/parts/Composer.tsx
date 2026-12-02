@@ -19,6 +19,8 @@ import { insertTranscript } from "../voice/voice";
 import { ThreadAccess } from "./ThreadAccess";
 import { compareRouteFor } from "./compareRoute";
 import { compareRouteLabel } from "../../threads/compareLabels";
+import { parseGoalCommand } from "../../threads/goal";
+import { GoalSheet } from "../../threads/GoalSheet";
 
 const MAX_H = 200;
 
@@ -126,6 +128,7 @@ export function Composer({
   const store = useStore();
   const codex = store.ui.look.layout === "codex";
   const [compareOpen, setCompareOpen] = useState(false);
+  const [goalObjective, setGoalObjective] = useState<string | null>(null);
   const [compareText, setCompareText] = useState("");
   const [secondRoute, setSecondRoute] = useState<{ provider: string; model: string } | null>(null);
   const modelBot = threadAccess?.bot ?? bot.name;
@@ -427,6 +430,13 @@ export function Composer({
 
   const send = async () => {
     if (!has || offline || sending) return;
+    const goal = parseGoalCommand(text.trimStart());
+    if (goal !== null) {
+      if (good.length) return setErr("Remove attached files before starting a goal.");
+      if (!threadAccess) return setErr("Open the chat before starting a goal.");
+      setGoalObjective(goal);
+      return;
+    }
     if (onCompare && /^\/compare(?:\s|$)/i.test(text.trimStart())) {
       const task = text.trimStart().replace(/^\/compare\b\s*/i, "");
       if (good.length) return setErr(t("compare.noFiles"));
@@ -715,6 +725,19 @@ export function Composer({
           {threadAccess && <ThreadAccess bot={threadAccess.bot} thread={threadAccess.thread} />}
           {onCompare && <button type="button" className="codex-chip" onClick={() => openCompare()}>{t("compare.chip")}</button>}
         </div>
+      )}
+      {goalObjective !== null && threadAccess && (
+        <GoalSheet
+          thread={threadAccess.thread}
+          objective={goalObjective}
+          onCancel={() => setGoalObjective(null)}
+          onStart={async (objective, check, maxTurns) => {
+            await store.setThreadGoal(threadAccess.bot, threadAccess.thread, objective, check, maxTurns);
+            edit("");
+            setGoalObjective(null);
+            onSend(objective);
+          }}
+        />
       )}
       {compareOpen && onCompare && (
         <div className="compare-picker-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && setCompareOpen(false)}>

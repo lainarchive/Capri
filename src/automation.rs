@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     api::{AppState, PostMessage},
-    store::{Mode, RouteEntry, Store, Thread, now_ms},
+    store::{Goal, GoalStatus, Mode, RouteEntry, Store, Thread, now_ms},
 };
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -37,6 +37,10 @@ pub struct Automation {
     pub schedule: String,
     #[serde(default)]
     pub mode: AutomationMode,
+    #[serde(default)]
+    pub goal_check: Option<String>,
+    #[serde(default)]
+    pub memory: Option<String>,
     #[serde(default = "enabled")]
     pub enabled: bool,
     #[serde(default)]
@@ -291,6 +295,7 @@ async fn run_automation(store: Store, automation: Automation) {
         thread.agent_id = Some(agent.id);
         thread.automation_id = Some(automation.id.clone());
         thread.mode = automation.mode.into();
+        apply_goal_check(&mut thread, &automation);
         let id = thread.id.clone();
         stored.threads.push(thread.clone());
         if store.save(&stored).await.is_err() {
@@ -314,11 +319,22 @@ async fn run_automation(store: Store, automation: Automation) {
         &state,
         &thread_id,
         PostMessage {
-            content: automation.prompt.clone(),
+            content: match automation
+                .memory
+                .as_deref()
+                .filter(|memory| !memory.is_empty())
+            {
+                Some(memory) => format!(
+                    "Notes from your previous run:\n{memory}\n\n{}",
+                    automation.prompt
+                ),
+                None => automation.prompt.clone(),
+            },
             route: None,
             replace_from: None,
             attachments: Vec::new(),
             images: Vec::new(),
+            auto: false,
         },
     )
     .await
@@ -331,6 +347,7 @@ async fn run_automation(store: Store, automation: Automation) {
     };
     let mut receiver = receiver;
     let mut needs_you = false;
+    let mut paused_for_sign_in = false;
     let mut error = None;
     let mut reply = String::new();
     let mut completed = false;
@@ -347,6 +364,9 @@ async fn run_automation(store: Store, automation: Automation) {
                     let _ = crate::api::respond_bridge_approval(&state, &thread_id, call_id, false)
                         .await;
                 }
+            }
+            Some("paused") => {
+                paused_for_sign_in = is_sign_in_pause(&event);
             }
             Some("error") => {
                 error = event
@@ -366,31 +386,87 @@ async fn run_automation(store: Store, automation: Automation) {
             _ => {}
         }
     }
-    let (status, summary) = completion_result(needs_you, error, completed, reply);
+    let goal_status = if automation.goal_check.is_some() {
+        let stored = store.state.lock().await;
+        stored
+            .threads
+            .iter()
+            .find(|thread| thread.id == thread_id)
+            .and_then(|thread| thread.goal.as_ref().map(|goal| goal.status))
+    } else {
+        None
+    };
+    let Some((status, summary)) = completion_result(
+        paused_for_sign_in,
+        needs_you,
+        error,
+        completed,
+        reply,
+        automation.goal_check.is_some(),
+        goal_status,
+    ) else {
+        return;
+    };
 
     finish(&store, &automation, Some(thread_id), status, summary).await;
 }
 
+fn is_sign_in_pause(event: &serde_json::Value) -> bool {
+    event.get("type").and_then(serde_json::Value::as_str) == Some("paused")
+        && event
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|reason| reason.to_ascii_lowercase().contains("sign in"))
+}
+
+fn apply_goal_check(thread: &mut Thread, automation: &Automation) {
+    if let Some(check) = automation.goal_check.as_ref() {
+        thread.goal = Some(Goal {
+            objective: automation.prompt.clone(),
+            check: Some(check.clone()),
+            max_turns: 20,
+            turns: 0,
+            status: GoalStatus::Active,
+            last_check: None,
+        });
+    }
+}
+
 fn completion_result(
+    paused_for_sign_in: bool,
     needs_you: bool,
     error: Option<String>,
     completed: bool,
     reply: String,
-) -> (&'static str, String) {
-    if needs_you {
-        (
+    goal_required: bool,
+    goal_status: Option<GoalStatus>,
+) -> Option<(&'static str, String)> {
+    if paused_for_sign_in {
+        Some((
+            "paused: sign-in needed",
+            "Sign in is required to continue this automation.".to_owned(),
+        ))
+    } else if needs_you {
+        Some((
             "needs_you",
             "Needs approval: open this thread to continue.".to_owned(),
-        )
+        ))
     } else if let Some(error) = error {
-        ("error", error)
+        Some(("error", error))
     } else if !completed {
-        (
+        Some((
             "error",
             "Automation run ended before a final response.".to_owned(),
-        )
+        ))
+    } else if goal_required {
+        match goal_status {
+            Some(GoalStatus::Met) => Some(("met", reply)),
+            Some(GoalStatus::Exhausted) => Some(("exhausted", "Automation goal exhausted.".into())),
+            Some(GoalStatus::Stopped) => Some(("stopped", "Automation goal stopped.".into())),
+            Some(GoalStatus::Active) | None => None,
+        }
     } else {
-        ("done", reply)
+        Some(("done", reply))
     }
 }
 
@@ -403,6 +479,17 @@ async fn finish(
 ) {
     {
         let mut stored = store.state.lock().await;
+        let memory = thread_id
+            .as_deref()
+            .and_then(|thread_id| stored.threads.iter().find(|thread| thread.id == thread_id))
+            .and_then(|thread| {
+                thread
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == "assistant")
+            })
+            .map(|message| message.content.chars().take(2_000).collect::<String>());
         if let Some(current) = stored
             .automations
             .iter_mut()
@@ -410,6 +497,7 @@ async fn finish(
         {
             current.last_status = Some(status.to_owned());
             current.last_error = (status == "error").then(|| summary.clone());
+            current.memory = memory;
             let _ = store.save(&stored).await;
         }
     }
@@ -547,6 +635,8 @@ mod tests {
             schedule: schedule.into(),
             mode: AutomationMode::Plan,
             enabled,
+            goal_check: None,
+            memory: None,
             last_run: None,
             next_run: Some(next_run),
             last_status: None,
@@ -584,11 +674,100 @@ mod tests {
     #[test]
     fn unattended_approval_is_needs_you() {
         assert_eq!(
-            completion_result(true, None, false, String::new()),
-            (
+            completion_result(false, true, None, false, String::new(), false, None),
+            Some((
                 "needs_you",
                 "Needs approval: open this thread to continue.".into()
-            )
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn sign_in_pause_finishes_automation_and_emits_notification() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let mut job = automation("every 5 minutes", true, 0);
+        job.last_status = Some("running".into());
+        store.state.lock().await.automations.push(job.clone());
+        let mut events = store.subscribe_events();
+        let paused = serde_json::json!({
+            "type": "paused",
+            "reason": "Provider needs you to sign in again"
+        });
+        assert!(is_sign_in_pause(&paused));
+        let (status, summary) = completion_result(
+            is_sign_in_pause(&paused),
+            false,
+            None,
+            false,
+            String::new(),
+            false,
+            None,
+        )
+        .expect("sign-in pause is terminal");
+        assert_eq!(status, "paused: sign-in needed");
+        finish(&store, &job, None, status, summary).await;
+
+        let notification = events.recv().await.expect("automation notification");
+        assert_eq!(notification["event"], "routine.ran");
+        assert_eq!(notification["status"], "paused: sign-in needed");
+        let update = events.recv().await.expect("automation update");
+        assert_eq!(update["event"], "automations.update");
+        let stored = store.state.lock().await;
+        assert_eq!(
+            stored.automations[0].last_status.as_deref(),
+            Some("paused: sign-in needed")
+        );
+        assert_eq!(stored.automations[0].last_error, None);
+    }
+
+    #[test]
+    fn goal_checks_keep_low_autonomy_and_wait_for_terminal_goal_status() {
+        let mut thread = Thread::new("automation".into(), None, Vec::new());
+        let mut job = automation("every 5 minutes", true, 0);
+        job.goal_check = Some("cargo test".into());
+        apply_goal_check(&mut thread, &job);
+        assert_eq!(thread.autonomy, crate::store::Autonomy::Low);
+        assert_eq!(
+            thread.goal.as_ref().and_then(|goal| goal.check.as_deref()),
+            Some("cargo test")
+        );
+
+        assert_eq!(
+            completion_result(
+                false,
+                false,
+                None,
+                true,
+                "done".into(),
+                true,
+                Some(GoalStatus::Active),
+            ),
+            None
+        );
+        assert_eq!(
+            completion_result(
+                false,
+                false,
+                None,
+                true,
+                "done".into(),
+                true,
+                Some(GoalStatus::Met),
+            ),
+            Some(("met", "done".into()))
+        );
+        assert_eq!(
+            completion_result(
+                false,
+                false,
+                None,
+                true,
+                "unfinished".into(),
+                true,
+                Some(GoalStatus::Exhausted),
+            ),
+            Some(("exhausted", "Automation goal exhausted.".into()))
         );
     }
 

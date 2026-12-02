@@ -436,6 +436,7 @@ async fn prepare_send(
         replace_from: None,
         attachments,
         images,
+        auto: false,
     };
     let receiver = crate::api::start_bridge_message(state, &thread_id, post)
         .await
@@ -574,7 +575,7 @@ async fn prepare_compare(
         }
         rows.push(json!({
             "thread":thread.id,"title":thread.title,"cwd":thread.project_dir.as_deref().unwrap_or(""),
-            "started_at":thread.created_at as f64 / 1000.0,"running":false,"needs":false,"auto_approve":false,
+            "started_at":thread.created_at as f64 / 1000.0,"running":false,"needs":false,"auto_approve":false,"autonomy":"low",
             "shared":false,
             "message_count":0,"preview":"","last":thread.updated_at as f64 / 1000.0,
             "provider":route.provider_id,"model":route.model,"compare_group":group,"worktree":thread.worktree
@@ -931,7 +932,9 @@ async fn run_turns(
                         crate::api::interrupt_bridge_thread(&state, &pending.thread_id).await;
                         return;
                     }
-                    if !is_main {
+                    if event.get("event").and_then(Value::as_str) == Some("thread.run") {
+                        event["thread"] = json!(pending.thread_id);
+                    } else if !is_main {
                         event["session"] = json!(pending.thread_id);
                     }
                     ended |= event.get("event").and_then(Value::as_str) == Some("turn.end");
@@ -1007,6 +1010,7 @@ async fn run_turns(
                 replace_from: None,
                 attachments: next.attachments,
                 images: next.images,
+                auto: false,
             },
         )
         .await
@@ -1268,6 +1272,12 @@ async fn dispatch(
         "thread.list" => thread_list(state, runtime, request).await,
         "thread.create" => thread_create(state, request).await,
         "thread.set_auto_approve" => thread_set_auto_approve(state, request).await,
+        "thread.set_autonomy" => thread_set_autonomy(state, request).await,
+        "thread.set_goal" => thread_set_goal(state, request).await,
+        "thread.clear_goal" => thread_clear_goal(state, request).await,
+        "thread.set_check_loop" => thread_set_check_loop(state, request).await,
+        "thread.resume" => thread_resume(state, runtime, outgoing, request).await,
+        "thread.dismiss_run" => thread_dismiss_run(state, request).await,
         "thread.open" => thread_open(state, runtime, request).await,
         "thread.remove" => thread_remove(state, runtime, request).await,
         "chat.compare.keep" => compare_keep(state, runtime, request).await,
@@ -1320,6 +1330,7 @@ async fn dispatch(
                     .iter_mut()
                     .find(|thread| thread.id == thread_id)
                     .ok_or(("not_found", "Chat not found.".into()))?;
+                thread.autonomy = crate::store::Autonomy::High;
                 thread.auto_approve = true;
                 state
                     .store
@@ -1371,6 +1382,7 @@ async fn dispatch(
             set_automation_enabled(state, request, op == "automations.resume").await
         }
         "automations.remove" => remove_automation(state, request).await,
+        "automations.clear_memory" => clear_automation_memory(state, request).await,
         "automations.run_now" => {
             let id = automation_id_param(request)?;
             crate::automation::run_now(&state.store, &id)
@@ -1589,6 +1601,12 @@ async fn add_automation(state: &AppState, request: &Value) -> Result<Value, Brid
         schedule: schedule_text.to_owned(),
         mode,
         enabled: true,
+        goal_check: request
+            .get("goal_check")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .filter(|check| !check.trim().is_empty()),
+        memory: None,
         last_run: None,
         next_run,
         last_status: None,
@@ -1648,6 +1666,27 @@ async fn remove_automation(state: &AppState, request: &Value) -> Result<Value, B
     state
         .store
         .publish_event(json!({"event":"automations.update","bot":automation.bot}));
+    Ok(json!({"id":id}))
+}
+
+async fn clear_automation_memory(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let id = automation_id_param(request)?;
+    let mut stored = state.store.state.lock().await;
+    let automation = stored
+        .automations
+        .iter_mut()
+        .find(|automation| automation.id == id)
+        .ok_or(("not_found", "Automation not found.".into()))?;
+    automation.memory = None;
+    let bot = automation.bot.clone();
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| ("internal", error.to_string()))?;
+    state
+        .store
+        .publish_event(json!({"event":"automations.update","bot":bot}));
     Ok(json!({"id":id}))
 }
 
@@ -1799,7 +1838,9 @@ async fn thread_list(
                 "started_at":thread.created_at as f64 / 1000.0,
                 "running":active.contains(&thread.id),
                 "needs":false,
-                "auto_approve":thread.auto_approve,
+                "auto_approve":thread.autonomy == crate::store::Autonomy::High,
+                "autonomy":thread.autonomy,
+                "run":thread.run,
                 "shared":thread.shared,
                 "worktree":thread.worktree,
                 "port":thread.port,
@@ -1922,7 +1963,11 @@ async fn thread_create(state: &AppState, request: &Value) -> Result<Value, Bridg
         "started_at":thread.created_at as f64 / 1000.0,
         "running":false,
         "needs":false,
-        "auto_approve":thread.auto_approve,
+        "auto_approve":thread.autonomy == crate::store::Autonomy::High,
+        "autonomy":thread.autonomy,
+        "run":thread.run,
+        "goal":thread.goal,
+        "check_loop":thread.check_loop,
         "shared":thread.shared,
         "worktree":thread.worktree,
         "port":thread.port,
@@ -1942,11 +1987,13 @@ async fn thread_create(state: &AppState, request: &Value) -> Result<Value, Bridg
     if let Some((thread_id, project_dir, port, command)) = setup_task {
         let store = state.store.clone();
         tokio::spawn(async move {
+            let cancellation = tokio_util::sync::CancellationToken::new();
             let result = crate::api::run_project_command_with_timeout(
                 &project_dir,
                 &command,
                 Some(port),
                 std::time::Duration::from_secs(10 * 60),
+                &cancellation,
             )
             .await;
             let (status, output) = match result {
@@ -1976,6 +2023,19 @@ async fn thread_create(state: &AppState, request: &Value) -> Result<Value, Bridg
 }
 
 async fn thread_set_auto_approve(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let auto_approve = request
+        .get("auto_approve")
+        .and_then(Value::as_bool)
+        .ok_or(("bad_request", "An access choice is required.".into()))?;
+    let request = json!({
+        "bot": request.get("bot"),
+        "thread": request.get("thread"),
+        "autonomy": if auto_approve { "high" } else { "low" }
+    });
+    thread_set_autonomy(state, &request).await
+}
+
+async fn thread_set_autonomy(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
     let bot = bot_param(request)?;
     let agent = find_agent(&state.store, bot).await?;
     let id = request
@@ -1983,26 +2043,170 @@ async fn thread_set_auto_approve(state: &AppState, request: &Value) -> Result<Va
         .and_then(Value::as_str)
         .filter(|id| !id.trim().is_empty())
         .ok_or(("bad_request", "A thread id is required.".into()))?;
-    let auto_approve = request
-        .get("auto_approve")
-        .and_then(Value::as_bool)
-        .ok_or(("bad_request", "An access choice is required.".into()))?;
+    let autonomy = request
+        .get("autonomy")
+        .and_then(Value::as_str)
+        .and_then(|value| match value {
+            "off" => Some(crate::store::Autonomy::Off),
+            "low" => Some(crate::store::Autonomy::Low),
+            "medium" => Some(crate::store::Autonomy::Medium),
+            "high" => Some(crate::store::Autonomy::High),
+            _ => None,
+        })
+        .ok_or(("bad_request", "An autonomy level is required.".into()))?;
     let mut stored = state.store.state.lock().await;
     let thread = stored
         .threads
         .iter_mut()
         .find(|thread| thread.id == id && thread.agent_id.as_deref() == Some(agent.id.as_str()))
         .ok_or(("not_found", "Thread not found.".into()))?;
-    thread.auto_approve = auto_approve;
+    thread.autonomy = autonomy;
+    thread.auto_approve = autonomy == crate::store::Autonomy::High;
     state
         .store
         .save(&stored)
         .await
         .map_err(|error| ("internal", error.to_string()))?;
-    if !auto_approve {
+    if autonomy != crate::store::Autonomy::High {
         state.session_auto_approve.lock().await.remove(id);
     }
-    Ok(json!({"auto_approve":auto_approve}))
+    Ok(json!({
+        "auto_approve":autonomy == crate::store::Autonomy::High,
+        "autonomy":autonomy
+    }))
+}
+
+async fn thread_set_goal(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let bot = bot_param(request)?;
+    let agent = find_agent(&state.store, bot).await?;
+    let id = request
+        .get("thread")
+        .and_then(Value::as_str)
+        .ok_or(("bad_request", "A thread id is required.".into()))?;
+    if !state.store.state.lock().await.threads.iter().any(|thread| {
+        thread.id == id && thread.agent_id.as_deref() == Some(agent.id.as_str())
+    }) {
+        return Err(("not_found", "Thread not found.".into()));
+    }
+    let objective = request
+        .get("objective")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let check = request.get("check").and_then(Value::as_str).map(str::to_owned);
+    let max_turns = request.get("max_turns").and_then(Value::as_u64).unwrap_or(20) as u32;
+    let goal = crate::api::set_thread_goal(state, id, objective, check, max_turns)
+        .await
+        .map_err(|error| ("bad_request", error.to_string()))?;
+    Ok(json!({"goal":goal}))
+}
+
+async fn thread_clear_goal(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let bot = bot_param(request)?;
+    let agent = find_agent(&state.store, bot).await?;
+    let id = request
+        .get("thread")
+        .and_then(Value::as_str)
+        .ok_or(("bad_request", "A thread id is required.".into()))?;
+    if !state.store.state.lock().await.threads.iter().any(|thread| {
+        thread.id == id && thread.agent_id.as_deref() == Some(agent.id.as_str())
+    }) {
+        return Err(("not_found", "Thread not found.".into()));
+    }
+    let goal = crate::api::clear_thread_goal(state, id)
+        .await
+        .map_err(|error| ("internal", error.to_string()))?;
+    Ok(json!({"goal":goal}))
+}
+
+async fn thread_set_check_loop(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let bot = bot_param(request)?;
+    let agent = find_agent(&state.store, bot).await?;
+    let id = request
+        .get("thread")
+        .and_then(Value::as_str)
+        .ok_or(("bad_request", "A thread id is required.".into()))?;
+    if !state.store.state.lock().await.threads.iter().any(|thread| {
+        thread.id == id && thread.agent_id.as_deref() == Some(agent.id.as_str())
+    }) {
+        return Err(("not_found", "Thread not found.".into()));
+    }
+    let enabled = request.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    crate::api::set_thread_check_loop(state, id, enabled)
+        .await
+        .map_err(|error| ("internal", error.to_string()))?;
+    Ok(json!({"enabled":enabled}))
+}
+
+async fn thread_resume(
+    state: &AppState,
+    runtime: &BridgeRuntime,
+    outgoing: &mpsc::UnboundedSender<Message>,
+    request: &Value,
+) -> Result<Value, BridgeError> {
+    let bot = bot_param(request)?;
+    let agent = find_agent(&state.store, bot.clone()).await?;
+    let id = request
+        .get("thread")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or(("bad_request", "A thread id is required.".into()))?;
+    {
+        let stored = state.store.state.lock().await;
+        if !stored.threads.iter().any(|thread| {
+            thread.id == id && thread.agent_id.as_deref() == Some(agent.id.as_str())
+        }) {
+            return Err(("not_found", "Thread not found.".into()));
+        }
+    }
+    {
+        let mut inner = runtime.inner.lock().await;
+        if inner.active.contains(id) {
+            return Err(("busy", "This chat is already running.".into()));
+        }
+        inner.active.insert(id.to_owned());
+    }
+    let receiver = match crate::api::resume_bridge_thread(state, id).await {
+        Ok(receiver) => receiver,
+        Err(error) => {
+            runtime.inner.lock().await.active.remove(id);
+            return Err(("bad_request", error));
+        }
+    };
+    tokio::spawn(run_turns(
+        state.clone(),
+        runtime.clone(),
+        outgoing.clone(),
+        PendingTurn {
+            bot,
+            thread_id: id.to_owned(),
+            receiver,
+        },
+    ));
+    Ok(json!({}))
+}
+
+async fn thread_dismiss_run(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let bot = bot_param(request)?;
+    let agent = find_agent(&state.store, bot).await?;
+    let id = request
+        .get("thread")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or(("bad_request", "A thread id is required.".into()))?;
+    let mut stored = state.store.state.lock().await;
+    let thread = stored
+        .threads
+        .iter_mut()
+        .find(|thread| thread.id == id && thread.agent_id.as_deref() == Some(agent.id.as_str()))
+        .ok_or(("not_found", "Thread not found.".into()))?;
+    thread.run = None;
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| ("internal", error.to_string()))?;
+    Ok(json!({}))
 }
 
 async fn thread_open(
@@ -2045,7 +2249,11 @@ async fn thread_open(
             crate::store::Mode::Plan => "plan",
             crate::store::Mode::Creator => "creator"
         },
-        "auto_approve":thread.auto_approve,
+        "auto_approve":thread.autonomy == crate::store::Autonomy::High,
+        "autonomy":thread.autonomy,
+        "run":thread.run,
+        "goal":thread.goal,
+        "check_loop":thread.check_loop,
         "shared":thread.shared,
         "todos":thread.todos.iter().map(|todo| json!({
             "text":todo.text,
@@ -2071,6 +2279,7 @@ async fn opened_messages(data_dir: &Path, thread: &Thread) -> crate::Result<Vec<
                 "role":message.role,
                 "text":message.content,
                 "ts":message.created_at as f64 / 1000.0,
+                "auto":message.auto,
                 "duration_ms":message.duration_ms,
                 "tools":message.tools,
                 "changes":message.changes
@@ -2661,9 +2870,13 @@ async fn chat_open(state: &AppState, request: &Value) -> Result<Value, (&'static
     let model = route.map(|route| route.model.clone()).unwrap_or_default();
     let session = thread.id.clone();
     let mut result = json!({
-        "session_id":session,"messages":[],"running":false,
+        "session_id":session,"messages":[],"running":thread.run.as_ref().is_some_and(|run| run.status == "running"),
+        "run":thread.run.clone(),
+        "goal":thread.goal.clone(),
+        "check_loop":thread.check_loop,
         "model":model,"provider":provider,"reasoning":"","reasoning_wire":"",
-        "auto_approve":thread.auto_approve,
+        "auto_approve":thread.autonomy == crate::store::Autonomy::High,
+        "autonomy":thread.autonomy,
         "shared":thread.shared,
         "worktree":thread.worktree,
         "compare_group":thread.compare_group,
@@ -2726,9 +2939,40 @@ fn translate_core_event(
     let text = |key: &str| source.get(key).and_then(Value::as_str).unwrap_or("");
     let event = |name: &str| json!({"event":name,"bot":bot});
     match text("type") {
-        "user" => Vec::new(),
+        "user" => {
+            let message = source.get("message").cloned().unwrap_or(Value::Null);
+            if message.get("auto").and_then(Value::as_bool) != Some(true) {
+                return Vec::new();
+            }
+            let mut value = event("thread.auto_message");
+            value["message"] = message;
+            vec![value]
+        }
+        "turn_start" => vec![event("turn.start")],
+        "diagnostics" => {
+            let mut value = event("thread.diagnostics");
+            value["command"] = source.get("command").cloned().unwrap_or(Value::Null);
+            value["count"] = source.get("count").cloned().unwrap_or(Value::Null);
+            value["lines"] = source.get("lines").cloned().unwrap_or_else(|| json!([]));
+            value["skipped"] = source.get("skipped").cloned().unwrap_or(Value::Bool(false));
+            value["failed"] = source.get("failed").cloned().unwrap_or(Value::Bool(false));
+            vec![value]
+        }
+        "goal" => {
+            let mut value = event("thread.goal");
+            value["goal"] = source.get("goal").cloned().unwrap_or(Value::Null);
+            vec![value]
+        }
         "delta" => {
             let mut value = event("delta");
+            value["text"] = source
+                .get("text")
+                .cloned()
+                .unwrap_or(Value::String(String::new()));
+            vec![value]
+        }
+        "status" => {
+            let mut value = event("status");
             value["text"] = source
                 .get("text")
                 .cloned()
@@ -2751,13 +2995,17 @@ fn translate_core_event(
             let mut value = event("tool.start");
             value["tool_id"] = json!(id);
             value["name"] = json!(name);
-            value["detail"] = json!(
-                source
-                    .get("args")
-                    .cloned()
-                    .unwrap_or(Value::Null)
-                    .to_string()
-            );
+            value["detail"] = if name == "browser" {
+                json!("Using the browser")
+            } else {
+                json!(
+                    source
+                        .get("args")
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                        .to_string()
+                )
+            };
             vec![value]
         }
         "tool_result" => {
@@ -2773,6 +3021,11 @@ fn translate_core_event(
                 && let Some(url) = crate::api::first_project_url(text("output"))
             {
                 value["url"] = json!(url);
+            }
+            if name == "browser"
+                && let Some(artifact) = text("output").strip_prefix("Saved screenshot ")
+            {
+                value["artifact"] = json!(artifact);
             }
             if !ok {
                 value["error"] = json!(text("output"));
@@ -2824,15 +3077,37 @@ fn translate_core_event(
             value["timeout_s"] = json!(600);
             vec![value]
         }
+        "run_state" => {
+            let mut value = event("thread.run");
+            value["run"] = source.get("run").cloned().unwrap_or(Value::Null);
+            vec![value]
+        }
+        "retry" => {
+            let mut value = event("status");
+            value["text"] = source
+                .get("text")
+                .cloned()
+                .unwrap_or(Value::String("Network hiccup, retrying".into()));
+            vec![value]
+        }
+        "paused" => {
+            let mut status = event("status");
+            status["text"] = json!(format!("Paused: {}", text("reason")));
+            let mut ended = event("turn.end");
+            ended["outcome"] = json!("error");
+            vec![status, ended]
+        }
         "fallback" => {
             let mut value = event("status");
             value["fallback"] = json!(true);
-            value["text"] = json!(format!(
-                "Switching from {} to fallback model {}: {}",
-                text("provider_name"),
-                text("model"),
-                text("error")
-            ));
+            value["text"] = source.get("text").cloned().unwrap_or_else(|| {
+                json!(format!(
+                    "Switching from {} to fallback model {}: {}",
+                    text("provider_name"),
+                    text("model"),
+                    text("error")
+                ))
+            });
             vec![value]
         }
         "done" => {
@@ -3652,14 +3927,20 @@ mod tests {
         .expect("approval response");
 
         assert!(approved.await.expect("approval decision"));
-        assert!(crate::api::thread_auto_approve(&state, "thread").await);
+        assert_eq!(
+            crate::api::thread_autonomy(&state, "thread").await,
+            crate::store::Autonomy::High
+        );
         thread_set_auto_approve(
             &state,
             &json!({"bot":"bot","thread":"thread","auto_approve":false}),
         )
         .await
         .expect("turn off thread access");
-        assert!(!crate::api::thread_auto_approve(&state, "thread").await);
+        assert_eq!(
+            crate::api::thread_autonomy(&state, "thread").await,
+            crate::store::Autonomy::Low
+        );
         let stored = state.store.state.lock().await;
         assert!(!stored.threads[0].auto_approve);
         drop(stored);
@@ -3670,6 +3951,35 @@ mod tests {
         )
         .expect("state JSON");
         assert_eq!(persisted["threads"][0]["auto_approve"], false);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn thread_set_autonomy_persists_levels_and_legacy_output() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let (state, server) =
+            mock_chat_state(data.path(), project.path(), Vec::new()).await;
+        let created = thread_create(&state, &json!({"bot":"bot","title":"Research"}))
+            .await
+            .expect("thread create");
+        let id = created["thread"].as_str().expect("thread id");
+        let response = thread_set_autonomy(
+            &state,
+            &json!({"bot":"bot","thread":id,"autonomy":"medium"}),
+        )
+        .await
+        .expect("set autonomy");
+        assert_eq!(response["autonomy"], "medium");
+        assert_eq!(response["auto_approve"], false);
+        let stored = state.store.state.lock().await;
+        let thread = stored
+            .threads
+            .iter()
+            .find(|thread| thread.id == id)
+            .expect("created thread");
+        assert_eq!(thread.autonomy, crate::store::Autonomy::Medium);
+        assert!(!thread.auto_approve);
         server.abort();
     }
 
@@ -3690,7 +4000,10 @@ mod tests {
         .await
         .expect_err("unknown approval");
         assert_eq!(error.0, "not_found");
-        assert!(!crate::api::thread_auto_approve(&state, "thread").await);
+        assert_eq!(
+            crate::api::thread_autonomy(&state, "thread").await,
+            crate::store::Autonomy::Low
+        );
         assert!(
             !state
                 .session_auto_approve
@@ -3715,6 +4028,7 @@ mod tests {
                 id: id.into(),
                 role: role.into(),
                 content: String::new(),
+                auto: false,
                 provider_id: None,
                 provider_name: None,
                 model: None,
@@ -3757,6 +4071,7 @@ mod tests {
             id: format!("{provider}-{model}"),
             role: "assistant".into(),
             content: String::new(),
+            auto: false,
             provider_id: Some(provider.into()),
             provider_name: None,
             model: Some(model.into()),
@@ -3853,6 +4168,8 @@ mod tests {
                 models: vec!["m".into()],
                 prices: Default::default(),
                 cli: None,
+                pool: None,
+                limits: None,
             });
             stored.threads.push(thread);
         }
@@ -4129,6 +4446,17 @@ mod tests {
         assert_eq!(
             translate_core_event(
                 "capri",
+                &json!({"type":"goal","goal":{"objective":"ship it","status":"active"}}),
+                &mut tool_names
+            ),
+            vec![json!({
+                "event":"thread.goal","bot":"capri",
+                "goal":{"objective":"ship it","status":"active"}
+            })]
+        );
+        assert_eq!(
+            translate_core_event(
+                "capri",
                 &json!({"type":"delta","text":"hello"}),
                 &mut tool_names
             ),
@@ -4232,6 +4560,56 @@ mod tests {
     }
 
     #[test]
+    fn core_retry_pause_and_pool_fallback_events_are_presented() {
+        let mut tool_names = HashMap::new();
+        assert_eq!(
+            translate_core_event(
+                "capri",
+                &json!({"type":"run_state","run":{"status":"paused","reason":"sign in"}}),
+                &mut tool_names,
+            ),
+            vec![json!({
+                "event":"thread.run","bot":"capri","run":{"status":"paused","reason":"sign in"}
+            })]
+        );
+        assert_eq!(
+            translate_core_event(
+                "capri",
+                &json!({"type":"retry","text":"Network hiccup, retrying (1/3)"}),
+                &mut tool_names,
+            ),
+            vec![json!({
+                "event":"status","bot":"capri","text":"Network hiccup, retrying (1/3)"
+            })]
+        );
+        assert_eq!(
+            translate_core_event(
+                "capri",
+                &json!({"type":"paused","reason":"Provider needs you to sign in again"}),
+                &mut tool_names,
+            ),
+            vec![
+                json!({"event":"status","bot":"capri","text":"Paused: Provider needs you to sign in again"}),
+                json!({"event":"turn.end","bot":"capri","outcome":"error"})
+            ]
+        );
+        assert_eq!(
+            translate_core_event(
+                "capri",
+                &json!({
+                    "type":"fallback",
+                    "pool":true,
+                    "text":"Switching account: Primary hit its limit"
+                }),
+                &mut tool_names,
+            ),
+            vec![json!({
+                "event":"status","bot":"capri","fallback":true,"text":"Switching account: Primary hit its limit"
+            })]
+        );
+    }
+
+    #[test]
     fn attachment_base64_is_validated_and_decoded() {
         assert_eq!(decode_base64("aGVsbG8=").expect("valid base64"), b"hello");
         assert!(decode_base64("aGVsbG8").is_err());
@@ -4283,6 +4661,7 @@ mod tests {
             [
                 "turn.start",
                 "bot.status",
+                "thread.run",
                 "status",
                 "tool.start",
                 "tool.end",
@@ -4290,6 +4669,7 @@ mod tests {
                 "message",
                 "status",
                 "turn.end",
+                "thread.run",
                 "bot.status"
             ]
         );
@@ -4323,12 +4703,29 @@ mod tests {
             .expect("thread list");
         assert_eq!(listed["threads"].as_array().expect("threads").len(), 1);
         assert_eq!(listed["threads"][0]["auto_approve"], true);
+        {
+            let mut stored = state.store.state.lock().await;
+            let thread = stored.threads.iter_mut().find(|thread| thread.id == id).expect("thread");
+            thread.goal = Some(crate::store::Goal {
+                objective: "finish research".into(),
+                check: Some("cargo test".into()),
+                max_turns: 10,
+                turns: 2,
+                status: crate::store::GoalStatus::Active,
+                last_check: None,
+            });
+            thread.check_loop = true;
+            state.store.save(&stored).await.expect("save thread settings");
+        }
         let opened = thread_open(&state, &runtime, &json!({"bot":"bot","thread":id}))
             .await
             .expect("thread open");
         assert_eq!(opened["thread"], id);
         assert_eq!(opened["model"], "m");
         assert_eq!(opened["auto_approve"], true);
+        assert_eq!(opened["goal"]["objective"], "finish research");
+        assert_eq!(opened["goal"]["check"], "cargo test");
+        assert_eq!(opened["check_loop"], true);
         let persisted = crate::store::Store::open(&directory.path().join("data"))
             .await
             .expect("reopen state");
@@ -4377,6 +4774,8 @@ mod tests {
                 models: vec!["first-model".into()],
                 prices: Default::default(),
                 cli: None,
+                pool: None,
+                limits: None,
             });
         }
 
@@ -4419,6 +4818,7 @@ mod tests {
             crate::store::ProjectScripts {
                 setup: "echo setup-ok".into(),
                 run: String::new(),
+                check: None,
             },
         );
 
@@ -4520,19 +4920,23 @@ mod tests {
                 "message.queued",
                 "turn.start",
                 "bot.status",
+                "thread.run",
                 "status",
                 "delta",
                 "message",
                 "status",
                 "turn.end",
+                "thread.run",
                 "message.taken",
                 "turn.start",
                 "bot.status",
+                "thread.run",
                 "status",
                 "delta",
                 "message",
                 "status",
                 "turn.end",
+                "thread.run",
                 "bot.status"
             ]
         );

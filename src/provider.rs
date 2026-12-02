@@ -32,6 +32,8 @@ pub struct ProviderView {
     pub models: Vec<String>,
     pub prices: BTreeMap<String, ModelPrice>,
     pub cli: Option<String>,
+    pub pool: Option<String>,
+    pub limits: Option<crate::store::ProviderLimits>,
     pub available: bool,
 }
 
@@ -47,6 +49,8 @@ impl ProviderView {
             models: provider.models.clone(),
             prices: provider.prices.clone(),
             cli: provider.cli.clone(),
+            pool: provider.pool.clone(),
+            limits: provider.limits.clone(),
             available,
         }
     }
@@ -195,6 +199,8 @@ pub fn cli_providers() -> Vec<(Provider, bool)> {
                     models: vec!["default".into()],
                     prices: Default::default(),
                     cli: Some(preset.id.into()),
+                    pool: None,
+                    limits: None,
                 },
                 available,
             )
@@ -474,6 +480,11 @@ pub async fn stream_agent_step(
         .map_err(|error| request_error(&error, &host))?;
     let status = response.status();
     if !status.is_success() {
+        let retry_after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let body = response
             .text()
             .await
@@ -482,6 +493,7 @@ pub async fn stream_agent_step(
             status.as_u16(),
             &body,
             provider.api_key.as_deref(),
+            retry_after,
         ));
     }
 
@@ -1342,10 +1354,16 @@ pub(crate) fn upstream_error(status: u16, body: &str, api_key: Option<&str>) -> 
     Error::Upstream(upstream_error_message(status, body, api_key))
 }
 
-fn provider_status_error(status: u16, body: &str, api_key: Option<&str>) -> Error {
+fn provider_status_error(
+    status: u16,
+    body: &str,
+    api_key: Option<&str>,
+    retry_after: Option<String>,
+) -> Error {
     Error::ProviderStatus {
         status,
         message: upstream_error_message(status, body, api_key),
+        retry_after,
     }
 }
 
@@ -1760,6 +1778,8 @@ mod tests {
             models: Vec::new(),
             prices: BTreeMap::from([("model".into(), ModelPrice { input_per_mtok: 4.0, output_per_mtok: 8.0 })]),
             cli: None,
+            pool: None,
+            limits: None,
         };
         let fetched = BTreeMap::from([("model".into(), ModelPrice { input_per_mtok: 1.0, output_per_mtok: 2.0 })]);
         assert_eq!(model_price(&provider, "model", Some(&fetched)), provider.prices.get("model").copied());

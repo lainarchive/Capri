@@ -12,10 +12,24 @@ type Provider = {
   has_key: boolean;
   models: string[];
   prices: Record<string, { input_per_mtok: number; output_per_mtok: number }>;
+  pool?: string | null;
+  limits?: { five_hour_tokens?: number | null; weekly_tokens?: number | null } | null;
 };
 
 export type OllamaStatus = { running: boolean; models: string[] };
 type LocalProvider = { id: "ollama" | "lmstudio" | "vllm"; running: boolean; base_url: string; models: string[] };
+type PoolMember = {
+  id: string;
+  name: string;
+  enabled: boolean;
+  five_hour_tokens: number;
+  weekly_tokens: number;
+  limits?: { five_hour_tokens?: number | null; weekly_tokens?: number | null } | null;
+  cooldown_remaining_ms?: number | null;
+  reset_at_ms?: number | null;
+  runs_out_in_ms?: number | null;
+};
+type Pool = { name: string; members: PoolMember[] };
 
 type Draft = {
   kind: "openai" | "anthropic";
@@ -27,10 +41,13 @@ type Draft = {
   price_model: string;
   price_input: string;
   price_output: string;
+  pool: string;
+  limit_five_hour: string;
+  limit_weekly: string;
 };
 const blank: Draft = {
   kind: "openai", name: "", enabled: true, base_url: "", api_key: "", models: "",
-  price_model: "", price_input: "", price_output: "",
+  price_model: "", price_input: "", price_output: "", pool: "", limit_five_hour: "", limit_weekly: "",
 };
 
 export async function refreshBotsAfterProviderMutation(change: () => Promise<unknown>): Promise<void> {
@@ -49,14 +66,20 @@ export function ProvidersPage() {
   const [pullModel, setPullModel] = useState("");
   const [ollamaBusy, setOllamaBusy] = useState(false);
   const [localProviders, setLocalProviders] = useState<LocalProvider[]>([]);
+  const [pools, setPools] = useState<Pool[]>([]);
+  const [now, setNow] = useState(Date.now());
   const [localBusy, setLocalBusy] = useState<string | null>(null);
   const load = async () => setProviders((await capriApi<Provider[]>("GET", "/api/providers")).filter((provider) => provider.kind !== "cli"));
   const loadOllama = async () => setOllama(await capriApi<OllamaStatus>("GET", "/api/ollama"));
   const loadLocalProviders = async () => setLocalProviders(await capriApi<LocalProvider[]>("GET", "/api/local-providers"));
+  const loadPools = async () => setPools((await capriApi<{ pools: Pool[] }>("GET", "/api/pools")).pools);
   useEffect(() => {
     void load().catch((reason: unknown) => setError(String(reason)));
     void loadOllama().catch((reason: unknown) => setOllamaError(String(reason)));
     void loadLocalProviders().catch((reason: unknown) => setError(String(reason)));
+    void loadPools().catch((reason: unknown) => setError(String(reason)));
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
   }, []);
   const set = <K extends keyof Draft>(key: K, value: Draft[K]) => setDraft((current) => ({ ...current, [key]: value }));
   const save = async () => {
@@ -69,6 +92,11 @@ export function ProvidersPage() {
         enabled: draft.enabled,
         base_url: draft.base_url.trim(),
         models: draft.models.split(",").map((model) => model.trim()).filter(Boolean),
+        pool: draft.pool.trim(),
+        limits: {
+          five_hour_tokens: parseTokenLimit(draft.limit_five_hour),
+          weekly_tokens: parseTokenLimit(draft.limit_weekly),
+        },
         ...(draft.api_key.trim() ? { api_key: draft.api_key } : {}),
         ...(editing ? { prices: editedProviderPrices() } : {}),
       };
@@ -80,6 +108,7 @@ export function ProvidersPage() {
       setDraft(blank);
       setEditing(null);
       await load();
+      await loadPools();
     } catch (reason) {
       setError(String(reason));
     } finally {
@@ -117,6 +146,9 @@ export function ProvidersPage() {
       price_model: priceModel,
       price_input: price ? String(price.input_per_mtok) : "",
       price_output: price ? String(price.output_per_mtok) : "",
+      pool: provider.pool ?? "",
+      limit_five_hour: provider.limits?.five_hour_tokens ? String(provider.limits.five_hour_tokens) : "",
+      limit_weekly: provider.limits?.weekly_tokens ? String(provider.limits.weekly_tokens) : "",
     });
   };
   const remove = async (provider: Provider) => {
@@ -124,6 +156,7 @@ export function ProvidersPage() {
     try {
       await capriApi("DELETE", `/api/providers/${encodeURIComponent(provider.id)}`);
       await load();
+      await loadPools();
       } catch (reason) {
         setError(String(reason));
     }
@@ -144,6 +177,7 @@ export function ProvidersPage() {
         capriApi("PATCH", `/api/providers/${encodeURIComponent(provider.id)}`, { enabled: !provider.enabled }),
       );
       await load();
+      await loadPools();
     } catch (reason) {
       setError(String(reason));
     }
@@ -230,6 +264,14 @@ export function ProvidersPage() {
         <div className="st-row"><div className="st-k"><b>{t("provider.baseUrl")}</b></div><div className="st-v"><input className="bots-q" aria-label={t("provider.baseUrl")} type="url" value={draft.base_url} onChange={(event) => set("base_url", event.target.value)} /></div></div>
         <div className="st-row"><div className="st-k"><b>{t("provider.apiKey")}</b><span>{editing ? (editedProvider?.has_key ? t("provider.keySet") : t("provider.keyNotSet")) : t("provider.writeOnly")}</span></div><div className="st-v st-pair"><input className="bots-q" aria-label={t("provider.apiKey")} type="password" autoComplete="new-password" value={draft.api_key} onChange={(event) => set("api_key", event.target.value)} />{editing && editedProvider?.has_key && <button className="st-btn" type="button" onClick={() => void clearKey()}>{t("provider.clearKey")}</button>}</div></div>
         <div className="st-row"><div className="st-k"><b>{t("provider.models")}</b><span>{t("provider.modelsHint")}</span></div><div className="st-v"><input className="bots-q" aria-label={t("provider.models")} value={draft.models} onChange={(event) => set("models", event.target.value)} /></div></div>
+        <div className="st-row"><div className="st-k"><b>{t("provider.pool")}</b></div><div className="st-v"><input className="bots-q" aria-label={t("provider.pool")} value={draft.pool} onChange={(event) => set("pool", event.target.value)} /></div></div>
+        <div className="st-row">
+          <div className="st-k"><b>{t("provider.tokenLimits")}</b></div>
+          <div className="st-v st-pair">
+            <input className="bots-q" aria-label={t("provider.limit5h")} placeholder={t("provider.limit5h")} type="number" min="1" step="1" value={draft.limit_five_hour} onChange={(event) => set("limit_five_hour", event.target.value)} />
+            <input className="bots-q" aria-label={t("provider.limitWeekly")} placeholder={t("provider.limitWeekly")} type="number" min="1" step="1" value={draft.limit_weekly} onChange={(event) => set("limit_weekly", event.target.value)} />
+          </div>
+        </div>
         {editing && draft.models.split(",").map((model) => model.trim()).filter(Boolean).length > 0 && (
           <div className="st-row">
             <div className="st-k"><b>{t("provider.pricePerMtok")}</b><span>{t("provider.priceHint")}</span></div>
@@ -258,6 +300,32 @@ export function ProvidersPage() {
         <div className="st-row"><div className="st-k"><b>{t("provider.enabled")}</b></div><div className="st-v"><label><input type="checkbox" checked={draft.enabled} onChange={(event) => set("enabled", event.target.checked)} /> {draft.enabled ? t("provider.enabledOn") : t("provider.enabledOff")}</label></div></div>
         <div className="st-row"><div className="st-k" /><div className="st-v st-pair"><button className="st-btn" type="button" disabled={busy || !draft.name.trim() || !draft.base_url.trim()} onClick={() => void save()}>{editing ? t("provider.save") : t("provider.add")}</button>{editing && <button className="st-btn" type="button" onClick={() => { setDraft(blank); setEditing(null); }}>{t("provider.cancel")}</button>}</div></div>
       </div>
+      {pools.length > 0 && (
+        <>
+          <div className="st-gh">{t("provider.pools")}</div>
+          <div className="st-grp" data-testid="provider-pools">
+            {pools.map((pool) => (
+              <div className="pool-card" key={pool.name}>
+                <b>{pool.name}</b>
+                {pool.members.map((member) => (
+                  <div className="pool-member" key={member.id}>
+                    <div className="pool-member-head">
+                      <span>{member.name}</span>
+                      {!member.enabled && <small>{t("provider.enabledOff")}</small>}
+                      {member.reset_at_ms != null && member.reset_at_ms > now && (
+                        <small>{t("provider.cooldown", { time: formatPoolTime(member.reset_at_ms - now) })}</small>
+                      )}
+                    </div>
+                    <PoolUsage label={t("provider.usage5h")} used={member.five_hour_tokens} limit={member.limits?.five_hour_tokens ?? null} />
+                    <PoolUsage label={t("provider.usageWeekly")} used={member.weekly_tokens} limit={member.limits?.weekly_tokens ?? null} />
+                    {member.runs_out_in_ms != null && <small>{t("provider.runsOut", { time: formatPoolTime(member.runs_out_in_ms) })}</small>}
+                  </div>
+                ))}
+              </div>
+            ))}
+          </div>
+        </>
+      )}
       <div className="st-gh">{t("provider.configured")}</div>
       <div className="st-grp">
         {providers.map((provider) => (
@@ -270,6 +338,30 @@ export function ProvidersPage() {
       </div>
     </div>
   );
+}
+
+function PoolUsage({ label, used, limit }: { label: string; used: number; limit: number | null }) {
+  const percent = limit && limit > 0 ? Math.min(100, (used / limit) * 100) : 0;
+  return (
+    <div className="pool-usage">
+      <div><span>{label}</span><span>{limit ? `${used.toLocaleString()} / ${limit.toLocaleString()}` : used.toLocaleString()}</span></div>
+      {limit && <div className="pool-track"><span style={{ width: `${percent}%` }} /></div>}
+    </div>
+  );
+}
+
+function formatPoolTime(milliseconds: number): string {
+  const seconds = Math.max(0, Math.ceil(milliseconds / 1000));
+  if (seconds >= 3600) return `${Math.floor(seconds / 3600)}h ${Math.ceil((seconds % 3600) / 60)}m`;
+  if (seconds >= 60) return `${Math.ceil(seconds / 60)}m`;
+  return `${seconds}s`;
+}
+
+function parseTokenLimit(value: string): number | null {
+  if (!value.trim()) return null;
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) throw new Error(t("provider.limitInvalid"));
+  return parsed;
 }
 
 export function OllamaCard({

@@ -8,6 +8,8 @@ const run = (state: AppState, evs: BridgeEvent[]) =>
 
 describe("a browser step", () => {
   it("reads as the label the model wrote, or a plain line without one", () => {
+    expect(browserLine("browser", undefined, "open https://example.com", false)).toBe("Used the browser");
+    expect(browserLine("browser", undefined, "open https://example.com", false)).toBe("Used the browser");
     expect(browserLine("browser_exec", undefined, "Searching Amazon for paper towels", false)).toBe("Searching Amazon for paper towels");
     expect(browserLine("browser_exec", undefined, "", false)).toBe("Used the browser");
     expect(browserLine("browser_exec", undefined, "  ", true)).toBe("Using the browser");

@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import { RestartAction, RestartLine } from "../../sidebar/RestartLine";
 import type { Bot } from "../../lib/protocol";
-import { answerSlot, answerSoFar, askOpen, selectTimeline, turnHasActivity, useStore, type TimelineItem, type Turn } from "../../state/store";
+import { answerSlot, answerSoFar, askOpen, selectTimeline, turnHasActivity, useStore, type TimelineItem, type Turn, type TypecheckItem } from "../../state/store";
 import { slots } from "../../features";
 import { dayLabel, hhmm, sameDay } from "../../app/time";
 import { Bubble } from "./Bubble";
@@ -31,6 +31,21 @@ import { DiffView } from "../activity/Work";
 
 /** A time label goes in when the day changes, or after a quiet gap within the same day. */
 const GAP = 30 * 60;
+
+export function TypecheckCard({ item }: { item: TypecheckItem }) {
+  return (
+    <section className="typecheck-card" data-testid="typecheck-card">
+      <strong>{item.skipped ? "Check skipped: needs Medium or High autonomy" : item.failed && item.count === 0 ? "Check failed (not in files you changed)" : item.count ? `Typecheck: ${item.count} problems` : "Typecheck clean ✓"}</strong>
+      <code>{item.command}</code>
+      {item.lines.length > 0 && (
+        <details>
+          <summary>Show output</summary>
+          <pre>{item.lines.join("\n")}</pre>
+        </details>
+      )}
+    </section>
+  );
+}
 
 function divider(prev: TimelineItem | undefined, cur: TimelineItem): string | null {
   if (!prev || !sameDay(prev.ts, cur.ts)) return dayLabel(cur.ts);
@@ -397,9 +412,9 @@ export function Timeline({
             {it.id === slotId && !aboveLine && typingRow}
             {label && <div className="day">{label}</div>}
             {aboveLine && it.id === liveId && typingRow}
-            <div className={`row row-${it.kind === "progress" ? "assistant" : it.kind}${liveLine ? " live-line" : ""}${!liveLine && i !== lastRenderedItem ? " content-skip" : ""}`} data-kind={it.kind} {...(it.kind === "user" ? { "data-item": it.id } : {})}>
+            <div className={`row row-${it.kind === "progress" ? "assistant" : it.kind}${it.kind === "user" && it.auto ? " row-auto" : ""}${liveLine ? " live-line" : ""}${!liveLine && i !== lastRenderedItem ? " content-skip" : ""}`} data-kind={it.kind} {...(it.kind === "user" ? { "data-item": it.id } : {})}>
               {liveFace && <LiveFace bot={bot.name} face={face} on={!asking} />}
-              {render(it, label ? undefined : items[i - 1], i)}
+              {it.kind === "typecheck" ? <TypecheckCard item={it} /> : render(it, label ? undefined : items[i - 1], i)}
             </div>
           </Fragment>
         );

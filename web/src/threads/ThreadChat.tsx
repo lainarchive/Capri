@@ -18,6 +18,8 @@ import { StatusGlyph } from "./StatusGlyph";
 import { TerminalToggle } from "../chat/parts/TerminalToggle";
 import { slots } from "../features";
 import { ThreadReview } from "./ThreadReview";
+import { ThreadRunBanner } from "./ThreadRunBanner";
+import { ThreadGoalBanner } from "./ThreadGoalBanner";
 import { TeamShareToggle } from "../team/TeamShareToggle";
 
 export function ThreadChat({ bot, thread, hideHeader = false }: { bot: Bot; thread: string; hideHeader?: boolean }) {
@@ -92,6 +94,13 @@ export function ThreadChat({ bot, thread, hideHeader = false }: { bot: Bot; thre
           <strong>{setupNotice.status}</strong>
           {setupNotice.output && <pre>{setupNotice.output}</pre>}
         </div>}
+        {row?.run && <ThreadRunBanner
+          run={row.run}
+          onResume={() => void s.resumeThread(bot.name, thread)}
+          onDismiss={() => void s.dismissThreadRun(bot.name, thread)}
+          testId="thread-run-banner"
+        />}
+        {chat?.goal && <ThreadGoalBanner goal={chat.goal} onStop={() => void s.clearThreadGoal(bot.name, thread)} />}
         {reviewMode && row?.cwd ? <ThreadReview bot={bot.name} thread={thread} /> : <>
         <Timeline
           bot={as}

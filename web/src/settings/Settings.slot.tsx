@@ -8,6 +8,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import "./settings.css";
 import type { SlotProps } from "../features";
 import type { Bot, ModelOptions } from "../lib/protocol";
+import { capriApi } from "../lib/capriApi";
 import { getStore, notifyEnabled, notifyErrorsEnabled, setNotifyEnabled, setNotifyErrorsEnabled, useStore } from "../state/store";
 import { addToList } from "../addbot/bots";
 import { appSounds, setSoundsEnabled, soundsEnabled } from "../lib/sounds";
@@ -26,6 +27,7 @@ import { awakeEnabled, closeHides, isMacPlatform, setAwakeEnabled, setCloseHides
 import { AgentsPage } from "./agents/AgentsPage";
 import { ProvidersPage } from "./providers/ProvidersPage";
 import { McpPage } from "./providers/McpPage";
+import { BrowserPage } from "./browser/BrowserPage";
 import { ComputerPage } from "./computer/ComputerPage";
 import { VoicePage } from "./voice/VoicePage";
 import { PhonePage } from "./phone/PhonePage";
@@ -52,8 +54,10 @@ const APP_PAGES: { id: string; label: Key }[] = [
   { id: "terminal", label: "set.terminal" },
   { id: "agents", label: "set.agents" },
   { id: "providers", label: "set.providers" },
+  { id: "sandbox", label: "set.sandbox" },
   { id: "voice", label: "set.voice" },
   { id: "mcp", label: "set.mcp" },
+  { id: "browser", label: "set.browser" },
   { id: "phone", label: "set.phone" },
   { id: "devin", label: "set.devin" },
   { id: "team", label: "set.team" },
@@ -240,8 +244,12 @@ export default function Settings({ page }: SlotProps["settings"]) {
           <AgentsPage />
         ) : current === "providers" ? (
           <ProvidersPage />
+        ) : current === "sandbox" ? (
+          <SandboxPage />
         ) : current === "mcp" ? (
           <McpPage />
+        ) : current === "browser" ? (
+          <BrowserPage />
         ) : current === "voice" ? (
           <VoicePage />
         ) : current === "phone" ? (
@@ -678,6 +686,12 @@ function GeneralPage() {
     <div className="st-page">
       <div className="st-gh st-gh0">{t("set.appearance")}</div>
       <Appearance />
+      <div className="st-gh">{t("set.general")}</div>
+      <div className="st-grp">
+        <Row title={t("set.autoResume")} hint={t("set.autoResumeHint")}>
+          <AutoResumeToggle />
+        </Row>
+      </div>
       <div className="st-gh">{t("setup.section")}</div>
       <div className="st-grp">
         <Row title={t("setup.runAgain")} hint={t("setup.runAgainHint")}>
@@ -745,6 +759,140 @@ function GeneralPage() {
         <ReportRow />
         <TraceRow />
       </div>
+    </div>
+  );
+}
+
+function AutoResumeToggle() {
+  const [enabled, setEnabled] = useState(true);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let active = true;
+    void capriApi<{ auto_resume: boolean }>("GET", "/api/settings/general")
+      .then((settings) => {
+        if (active) setEnabled(settings.auto_resume);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+  return (
+    <Toggle
+      on={enabled}
+      label={t("set.autoResume")}
+      disabled={busy}
+      onChange={(next) => {
+        setBusy(true);
+        void capriApi<{ auto_resume: boolean }>("PUT", "/api/settings/general", { auto_resume: next })
+          .then((settings) => setEnabled(settings.auto_resume))
+          .finally(() => setBusy(false));
+      }}
+      testId="set-auto-resume"
+    />
+  );
+}
+
+type SandboxSettings = { enabled: boolean; runtime: string; image: string; network: boolean };
+
+function SandboxPage() {
+  const [settings, setSettings] = useState<SandboxSettings | null>(null);
+  const [image, setImage] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [testStatus, setTestStatus] = useState("");
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let active = true;
+    void capriApi<SandboxSettings>("GET", "/api/sandbox")
+      .then((value) => {
+        if (!active) return;
+        setSettings(value);
+        setImage(value.image);
+      })
+      .catch((reason) => {
+        if (active) setError(String(reason));
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+  const save = async (next: SandboxSettings) => {
+    setBusy(true);
+    setError("");
+    try {
+      const saved = await capriApi<SandboxSettings>("PUT", "/api/sandbox", next);
+      setSettings(saved);
+      setImage(saved.image);
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const test = async () => {
+    setBusy(true);
+    setTestStatus("");
+    setError("");
+    try {
+      await capriApi("POST", "/api/sandbox/test");
+      setTestStatus(t("set.sandboxTestOk"));
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="st-page">
+      <div className="st-gh st-gh0">{t("set.sandbox")}</div>
+      <div className="st-grp">
+        <Row title={t("set.sandboxEnabled")} hint={t("set.sandboxEnabledHint")}>
+          <Toggle
+            on={settings?.enabled ?? false}
+            label={t("set.sandboxEnabled")}
+            disabled={!settings || busy}
+            onChange={(enabled) => settings && void save({ ...settings, enabled })}
+            testId="sandbox-enabled"
+          />
+        </Row>
+        <Row title={t("set.sandboxRuntime")}>
+          <Value>{settings?.runtime || t("set.sandboxNotFound")}</Value>
+        </Row>
+        <Row title={t("set.sandboxImage")}>
+          <span className="sb-image">
+            <input
+              value={image}
+              onChange={(event) => setImage(event.target.value)}
+              aria-label={t("set.sandboxImage")}
+              disabled={!settings || busy}
+              data-testid="sandbox-image"
+            />
+            <button
+              type="button"
+              className="st-btn"
+              disabled={!settings || busy || !image.trim()}
+              onClick={() => settings && void save({ ...settings, image })}
+            >
+              {t("set.save")}
+            </button>
+          </span>
+        </Row>
+        <Row title={t(settings?.network ? "set.sandboxNetworkOn" : "set.sandboxNetworkOff")} hint={t("set.sandboxNetworkHint")}>
+          <Toggle
+            on={settings?.network ?? false}
+            label={t("set.sandboxNetwork")}
+            disabled={!settings || busy}
+            onChange={(network) => settings && void save({ ...settings, network })}
+            testId="sandbox-network"
+          />
+        </Row>
+        <Row title={t("set.sandboxTest")} hint={testStatus}>
+          <button type="button" className="st-btn" disabled={!settings || busy} onClick={() => void test()}>
+            {t("set.test")}
+          </button>
+        </Row>
+      </div>
+      {error && <div className="st-note sb-error" role="alert">{error}</div>}
     </div>
   );
 }

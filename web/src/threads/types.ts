@@ -1,6 +1,6 @@
 // Bridge ops and events of threads under a bot (bridge `thread.*`). Kept here, not in lib/protocol.ts, so this lane
 // merges cleanly beside the others; the shapes are the bridge's (omher_bridge.py op_thread_*).
-import type { DiffFile, LostTurn } from "../lib/protocol";
+import type { DiffFile, LostTurn, ThreadGoal } from "../lib/protocol";
 
 /** One thread as `thread.list` / `thread.create` give it. `thread` is Hermes' stored session id (stable across
  *  restarts); its events arrive tagged `session: <thread>` and land in the store under `fold:<bot>:<thread>`. */
@@ -16,6 +16,10 @@ export interface ThreadRow {
   /** An approval or question of it waits (as the bridge saw it). */
   needs: boolean;
   auto_approve?: boolean;
+  autonomy?: "off" | "low" | "medium" | "high";
+  run?: { started_at: number; status: "running" | "interrupted" | "paused"; reason?: string | null; resumes: number } | null;
+  goal?: ThreadGoal | null;
+  check_loop?: boolean;
   shared?: boolean;
   port?: number | null;
   provider?: string;
@@ -45,6 +49,8 @@ export interface ThreadOpenResult {
     turn_diffs?: DiffFile[];
   }[];
   running: boolean;
+  goal?: ThreadGoal | null;
+  check_loop?: boolean;
   /** Turns of this thread Hermes lost in a restart (as `chat.open`'s). */
   lost?: LostTurn[];
   model: string;
@@ -53,6 +59,8 @@ export interface ThreadOpenResult {
   todos?: import("../lib/protocol").PlanItem[];
   mode?: import("../lib/protocol").ChatMode;
   auto_approve?: boolean;
+  autonomy?: "off" | "low" | "medium" | "high";
+  run?: { started_at: number; status: "running" | "interrupted" | "paused"; reason?: string | null; resumes: number } | null;
   compare_group?: string | null;
   worktree?: { repo: string; branch: string; path: string; base: string } | null;
 }
@@ -68,6 +76,12 @@ export interface ThreadOps {
   "thread.list": { params: { bot: string }; result: { threads: ThreadRow[] } };
   "thread.open": { params: { bot: string; thread: string }; result: ThreadOpenResult };
   "thread.set_auto_approve": { params: { bot: string; thread: string; auto_approve: boolean }; result: { auto_approve: boolean } };
+  "thread.set_autonomy": { params: { bot: string; thread: string; autonomy: "off" | "low" | "medium" | "high" }; result: { auto_approve: boolean; autonomy: "off" | "low" | "medium" | "high" } };
+  "thread.set_goal": { params: { bot: string; thread: string; objective: string; check?: string | null; max_turns?: number }; result: { goal: ThreadGoal } };
+  "thread.clear_goal": { params: { bot: string; thread: string }; result: { goal: ThreadGoal } };
+  "thread.set_check_loop": { params: { bot: string; thread: string; enabled: boolean }; result: { enabled: boolean } };
+  "thread.resume": { params: { bot: string; thread: string }; result: Record<string, never> };
+  "thread.dismiss_run": { params: { bot: string; thread: string }; result: Record<string, never> };
   "thread.remove": { params: { bot: string; thread: string }; result: { thread: string; archived: boolean; kept_worktree?: string } };
   "git.status": { params: { bot: string; thread: string }; result: GitStatus };
   "git.diff": { params: { bot: string; thread: string; path?: string }; result: { diff: string } };
@@ -82,6 +96,7 @@ export interface ThreadOps {
 }
 
 export type ThreadEvent =
+  | { event: "thread.run"; bot: string; thread: string; run: ThreadRow["run"] }
   | { event: "thread.added"; bot: string; thread: string; title: string; parent_thread_id?: string | null }
   | { event: "thread.removed"; bot: string; thread: string }
   /** The bot's main-chat answer (`message`) held an ```omher-thread``` block: the bridge opened `thread` for it and
@@ -94,7 +109,7 @@ export type ThreadEvent =
    *  but its task could not be sent there (`stage` send, `thread` set): the main chat says so, with Hermes' reason. */
   | { event: "thread.split_failed"; bot: string; title: string; message: string; stage: "create" | "send"; error: string; thread?: string };
 
-const THREAD_EVENTS = new Set(["thread.added", "thread.removed", "thread.split", "thread.route", "thread.split_failed"]);
+const THREAD_EVENTS = new Set(["thread.added", "thread.removed", "thread.run", "thread.split", "thread.route", "thread.split_failed"]);
 
 /** A `thread.*` frame (not in lib/protocol's BridgeEvent union), or null. */
 export function threadEvent(ev: { event: string }): ThreadEvent | null {
