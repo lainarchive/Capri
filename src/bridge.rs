@@ -3183,9 +3183,22 @@ mod tests {
         assert_eq!(close_frame[0] & 0x0f, 0x08);
     }
 
+    #[tokio::test]
+    async fn plugin_store_catalog_offers_a_release_over_an_installed_prerelease() {
+        let data = tempfile::tempdir().expect("data directory");
+        let store = Store::open(data.path()).await.expect("store");
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/plugins/word-count");
         plugin::install(&store, &example, false)
             .await
             .expect("install example");
+        let manifest_path = data.path().join("plugins/word-count/capri-plugin.json");
+        let mut manifest: Value =
+            serde_json::from_slice(&tokio::fs::read(&manifest_path).await.expect("manifest"))
+                .expect("manifest JSON");
+        manifest["version"] = json!("1.0.0-rc.1");
+        tokio::fs::write(&manifest_path, manifest.to_string())
+            .await
+            .expect("write prerelease manifest");
         let app = Router::new().route(
             "/index.json",
             get(|| async {
@@ -3213,7 +3226,7 @@ mod tests {
         let catalog = plugin_store_catalog_at(&store, &format!("http://{address}/index.json"))
             .await
             .expect("catalog");
-        assert_eq!(catalog["entries"][0]["installed_version"], "1.0.0");
+        assert_eq!(catalog["entries"][0]["installed_version"], "1.0.0-rc.1");
         assert_eq!(
             catalog["entries"][0]["update_available"].as_bool(),
             Some(true)

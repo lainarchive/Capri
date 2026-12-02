@@ -29,14 +29,24 @@ const errorMessage = (reason: unknown) =>
 const countLabel = (count: number, one: Key, many: Key) => t(count === 1 ? one : many, { n: count });
 
 function versionNewer(candidate: string, installed: string) {
+  const versionParts = (version: string): [string, string | null] => {
+    const separator = version.search(/[-+]/);
+    if (separator < 0) return [version, null];
+    const core = version.slice(0, separator);
+    return version[separator] === "-"
+      ? [core, version.slice(separator + 1).split("+", 1)[0] ?? ""]
+      : [core, null];
+  };
   const numericParts = (version: string) => {
     const parts = version.split(".");
     return parts.every((part) => /^[0-9]+$/.test(part))
       ? parts.map((part) => part.replace(/^0+(?=\d)/, ""))
       : null;
   };
-  const candidateParts = numericParts(candidate);
-  const installedParts = numericParts(installed);
+  const [candidateCore, candidatePrerelease] = versionParts(candidate);
+  const [installedCore, installedPrerelease] = versionParts(installed);
+  const candidateParts = numericParts(candidateCore);
+  const installedParts = numericParts(installedCore);
   if (!candidateParts || !installedParts) return candidate !== installed;
 
   for (let index = 0; index < Math.max(candidateParts.length, installedParts.length); index += 1) {
@@ -45,7 +55,8 @@ function versionNewer(candidate: string, installed: string) {
     if (candidatePart.length !== installedPart.length) return candidatePart.length > installedPart.length;
     if (candidatePart !== installedPart) return candidatePart > installedPart;
   }
-  return false;
+  if (candidatePrerelease === null) return installedPrerelease !== null;
+  return installedPrerelease !== null && candidatePrerelease > installedPrerelease;
 }
 
 export function createPluginPageActions(store: PluginPageStore) {

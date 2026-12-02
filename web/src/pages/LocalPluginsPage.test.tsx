@@ -181,6 +181,64 @@ describe("Plugins page", () => {
     expect(markup).not.toContain("Update to v1.9.0");
   });
 
+  it("does not offer a prerelease over an installed release", () => {
+    const panel = PluginStorePanel({
+      entries: [{ ...storeEntry, version: "1.0.0-rc.1" }],
+      plugins: [{ ...plugin, version: "1.0.0" }],
+      loading: false,
+      error: "",
+      busy: false,
+      installingId: null,
+      onInstall: vi.fn(),
+      onRetry: vi.fn(),
+    });
+
+    const markup = renderToStaticMarkup(panel);
+    expect(markup).toContain("Installed");
+    expect(markup).not.toContain("Update to v1.0.0-rc.1");
+  });
+
+  it("offers prerelease and release updates in version order", () => {
+    const release = PluginStorePanel({
+      entries: [{ ...storeEntry, version: "1.0.0" }],
+      plugins: [{ ...plugin, version: "1.0.0-rc.1" }],
+      loading: false,
+      error: "",
+      busy: false,
+      installingId: null,
+      onInstall: vi.fn(),
+      onRetry: vi.fn(),
+    });
+    const prerelease = PluginStorePanel({
+      entries: [{ ...storeEntry, version: "1.0.0-rc.2" }],
+      plugins: [{ ...plugin, version: "1.0.0-rc.1" }],
+      loading: false,
+      error: "",
+      busy: false,
+      installingId: null,
+      onInstall: vi.fn(),
+      onRetry: vi.fn(),
+    });
+
+    expect(renderToStaticMarkup(release)).toContain("Update to v1.0.0");
+    expect(renderToStaticMarkup(prerelease)).toContain("Update to v1.0.0-rc.2");
+  });
+
+  it("offers non-numeric versions as updates without treating them as downgrades", () => {
+    const panel = PluginStorePanel({
+      entries: [{ ...storeEntry, version: "beta.1" }],
+      plugins: [{ ...plugin, version: "beta.2" }],
+      loading: false,
+      error: "",
+      busy: false,
+      installingId: null,
+      onInstall: vi.fn(),
+      onRetry: vi.fn(),
+    });
+
+    expect(renderToStaticMarkup(panel)).toContain("Update to vbeta.1");
+  });
+
   it("shows Install after another client removes a plugin before Store reopens", async () => {
     const cachedEntry = { ...storeEntry, installed_version: "1.0.0" };
     const store = {

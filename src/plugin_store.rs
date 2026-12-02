@@ -99,6 +99,7 @@ pub async fn install(
         .into_iter()
         .find(|plugin| plugin.id == entry.id)
         && version_newer(&installed.version, &entry.version)
+        && !version_newer(&entry.version, &installed.version)
     {
         return Err(PluginStoreError::Invalid(format!(
             "Installed version {} is newer than the store's {}.",
@@ -206,6 +207,26 @@ fn validate_entry(entry: &StoreEntry) -> Result<(), PluginStoreError> {
 }
 
 pub(crate) fn version_newer(candidate: &str, installed: &str) -> bool {
+    fn parts(version: &str) -> (&str, Option<&str>) {
+        let Some((index, separator)) = version
+            .char_indices()
+            .find(|(_, character)| matches!(*character, '-' | '+'))
+        else {
+            return (version, None);
+        };
+        let core = &version[..index];
+        if separator == '-' {
+            let suffix = &version[index + 1..];
+            let prerelease = match suffix.split_once('+') {
+                Some((prerelease, _)) => prerelease,
+                None => suffix,
+            };
+            (core, Some(prerelease))
+        } else {
+            (core, None)
+        }
+    }
+
     fn numeric_parts(version: &str) -> Option<Vec<&str>> {
         let parts = version.split('.').collect::<Vec<_>>();
         parts
@@ -213,22 +234,24 @@ pub(crate) fn version_newer(candidate: &str, installed: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
             .then_some(parts)
     }
+    let (candidate_core, candidate_prerelease) = parts(candidate);
+    let (installed_core, installed_prerelease) = parts(installed);
     let (Some(candidate_parts), Some(installed_parts)) =
-        (numeric_parts(candidate), numeric_parts(installed))
+        (numeric_parts(candidate_core), numeric_parts(installed_core))
     else {
         return candidate != installed;
     };
     for index in 0..candidate_parts.len().max(installed_parts.len()) {
-        let candidate_part = candidate_parts
-            .get(index)
-            .copied()
-            .unwrap_or("0")
-            .trim_start_matches('0');
-        let installed_part = installed_parts
-            .get(index)
-            .copied()
-            .unwrap_or("0")
-            .trim_start_matches('0');
+        let candidate_part = match candidate_parts.get(index) {
+            Some(part) => *part,
+            None => "0",
+        }
+        .trim_start_matches('0');
+        let installed_part = match installed_parts.get(index) {
+            Some(part) => *part,
+            None => "0",
+        }
+        .trim_start_matches('0');
         let candidate_part = if candidate_part.is_empty() {
             "0"
         } else {
@@ -246,7 +269,11 @@ pub(crate) fn version_newer(candidate: &str, installed: &str) -> bool {
             return candidate_part > installed_part;
         }
     }
-    false
+    match (candidate_prerelease, installed_prerelease) {
+        (None, Some(_)) => true,
+        (Some(_), None) | (None, None) => false,
+        (Some(candidate), Some(installed)) => candidate > installed,
+    }
 }
 
 fn valid_store_id(id: &str) -> bool {
@@ -459,10 +486,19 @@ mod tests {
     }
 
     #[test]
-    fn version_newer_compares_numeric_parts_and_falls_back_for_non_numeric_versions() {
+    fn version_newer_compares_numeric_parts_and_prereleases() {
         assert!(version_newer("1.10.0", "1.9.0"));
         assert!(!version_newer("1.0", "1.0.0"));
+        assert!(version_newer("1.0.0", "1.0.0-rc.1"));
+        assert!(version_newer("1.0.0-rc.2", "1.0.0-rc.1"));
+        assert!(!version_newer("1.0.0-rc.1", "1.0.0"));
+        assert!(!version_newer("1.0.0+build.2", "1.0.0+build.1"));
+    }
+
+    #[test]
+    fn version_newer_falls_back_for_non_numeric_versions() {
         assert!(version_newer("beta.2", "beta.1"));
+        assert!(version_newer("beta.1", "beta.2"));
         assert!(!version_newer("beta.1", "beta.1"));
     }
 
@@ -497,6 +533,50 @@ mod tests {
         );
         assert_staging_is_empty(store.data_dir()).await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn release_and_non_numeric_versions_are_not_refused_as_downgrades() {
+        for (installed_version, store_version) in [("1.0.0-rc.1", "1.0.0"), ("beta.2", "beta.1")] {
+            let installed_manifest = sample_manifest("word-count", installed_version);
+            let store_manifest = sample_manifest("word-count", store_version);
+            let (base, server) = mock_store(vec![
+                ("/installed.json", installed_manifest.clone()),
+                ("/store.json", store_manifest.clone()),
+                ("/count.mjs", COUNT_SCRIPT.to_vec()),
+            ])
+            .await;
+            let data = tempfile::tempdir().expect("data directory");
+            let store = Store::open(data.path()).await.expect("store");
+            let mut installed_entry = entry(
+                &base,
+                &[
+                    ("/installed.json", &installed_manifest),
+                    ("/count.mjs", COUNT_SCRIPT),
+                ],
+            );
+            installed_entry.files[0].path = MANIFEST_NAME.into();
+            installed_entry.version = installed_version.into();
+            install(&store, &Client::new(), &installed_entry)
+                .await
+                .expect("install existing version");
+
+            let mut store_entry = entry(
+                &base,
+                &[
+                    ("/store.json", &store_manifest),
+                    ("/count.mjs", COUNT_SCRIPT),
+                ],
+            );
+            store_entry.files[0].path = MANIFEST_NAME.into();
+            store_entry.version = store_version.into();
+            install(&store, &Client::new(), &store_entry)
+                .await
+                .expect("install store version");
+            let plugins = plugin::list(&store).await.expect("list installed plugins");
+            assert_eq!(plugins[0].version, store_version);
+            server.abort();
+        }
     }
 
     #[tokio::test]
