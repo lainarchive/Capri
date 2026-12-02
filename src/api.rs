@@ -7360,6 +7360,7 @@ mod tests {
         let (_data, state, mut thread) =
             test_post_turn_state(Some(project.path()), "still working").await;
         thread.check_loop = true;
+        thread.autonomy = Autonomy::High;
         thread.goal = Some(crate::store::Goal {
             objective: "finish the feature".into(),
             check: None,
@@ -7424,8 +7425,11 @@ mod tests {
         )
         .await;
         assert!(matches!(result, PostTurnResult::None));
-        let event: Value = serde_json::from_str(&receiver.recv().await.expect("diagnostic"))
-            .expect("diagnostic JSON");
+        let raw = receiver.recv().await.expect("diagnostic");
+        let event: Value = serde_json::from_str(
+            raw.strip_prefix("data: ").expect("event data").trim(),
+        )
+        .expect("diagnostic JSON");
         assert_eq!(event["skipped"], true);
         assert_eq!(event["lines"], json!([]));
         assert!(
@@ -7462,8 +7466,11 @@ mod tests {
         )
         .await;
         assert!(matches!(result, PostTurnResult::None));
-        let event: Value = serde_json::from_str(&receiver.recv().await.expect("diagnostic"))
-            .expect("diagnostic JSON");
+        let raw = receiver.recv().await.expect("diagnostic");
+        let event: Value = serde_json::from_str(
+            raw.strip_prefix("data: ").expect("event data").trim(),
+        )
+        .expect("diagnostic JSON");
         assert_eq!(event["skipped"], true);
         let stored = state.store.state.lock().await;
         let goal = stored.threads[0].goal.as_ref().expect("goal");
@@ -7504,8 +7511,11 @@ mod tests {
         )
         .await;
         assert!(matches!(result, PostTurnResult::None));
-        let event: Value = serde_json::from_str(&receiver.recv().await.expect("diagnostic"))
-            .expect("diagnostic JSON");
+        let raw = receiver.recv().await.expect("diagnostic");
+        let event: Value = serde_json::from_str(
+            raw.strip_prefix("data: ").expect("event data").trim(),
+        )
+        .expect("diagnostic JSON");
         assert_eq!(event["failed"], true);
         assert_eq!(event["count"], 0);
         assert!(event["lines"].as_array().is_some_and(|lines| !lines.is_empty()));
@@ -7607,6 +7617,7 @@ mod tests {
         let (_data, state, mut thread) =
             test_post_turn_state(Some(project.path()), "still working").await;
         thread.check_loop = true;
+        thread.autonomy = Autonomy::High;
         thread.check_rounds = 3;
         {
             let mut stored = state.store.state.lock().await;
@@ -7638,6 +7649,7 @@ mod tests {
         let (_data, state, mut thread) =
             test_post_turn_state(Some(project.path()), "done").await;
         thread.check_loop = false;
+        thread.autonomy = Autonomy::High;
         thread.goal = Some(crate::store::Goal {
             objective: "finish the feature".into(),
             check: Some("true".into()),
