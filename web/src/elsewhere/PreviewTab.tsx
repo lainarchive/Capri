@@ -6,6 +6,7 @@ import { useStore } from "../state/store";
 import { IconButton, Spinner } from "../ui";
 import "./preview.css";
 
+const STALE_SAVE_MESSAGE = "This file changed since you opened it. Reload to see the new version.";
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
 function localUrl(value: string): boolean {
@@ -46,6 +47,7 @@ export function PreviewTab({ bot }: { bot: Bot }) {
   const [error, setError] = useState("");
   const [editing, setEditing] = useState(false);
   const [content, setContent] = useState("");
+  const [etag, setEtag] = useState("");
   const [reload, setReload] = useState(0);
   const [frameError, setFrameError] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -76,6 +78,7 @@ export function PreviewTab({ bot }: { bot: Bot }) {
     setSource("");
     setContentType("");
     setContent("");
+    setEtag("");
     setEditing(false);
     setLoading(false);
     if (/^https?:\/\//i.test(url)) {
@@ -90,9 +93,10 @@ export function PreviewTab({ bot }: { bot: Bot }) {
     }
     setLoading(true);
     void capriApiRaw(`/api/threads/${encodeURIComponent(thread)}/raw?path=${encodeURIComponent(url)}`)
-      .then(({ bytes, contentType: type }) => {
+      .then(({ bytes, contentType: type, etag: fileEtag }) => {
         if (!live) return;
         setContentType(type);
+        setEtag(fileEtag ?? "");
         objectUrl = URL.createObjectURL(new Blob([bytes], { type }));
         setSource(objectUrl);
         if (type.startsWith("text/") || type === "application/json") setContent(new TextDecoder().decode(bytes));
@@ -119,11 +123,12 @@ export function PreviewTab({ bot }: { bot: Bot }) {
   const save = async () => {
     if (!thread) return;
     try {
-      await capriApi("PUT", `/api/threads/${encodeURIComponent(thread)}/raw?path=${encodeURIComponent(url)}`, { content });
+      await capriApi("PUT", `/api/threads/${encodeURIComponent(thread)}/raw?path=${encodeURIComponent(url)}`, { content, expected_etag: etag });
       setEditing(false);
       setReload((value) => value + 1);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
+      const message = reason instanceof Error ? reason.message : String(reason);
+      setError(message.includes("409") ? STALE_SAVE_MESSAGE : message);
     }
   };
 
@@ -146,7 +151,14 @@ export function PreviewTab({ bot }: { bot: Bot }) {
       {!desktop && /^https?:\/\//i.test(url) && localUrl(url) && <p className="preview-note">Dev server previews work in the desktop app.</p>}
       {editing ? (
         <div className="preview-frame">
-          {error && <p role="alert" className="preview-error">{error}</p>}
+          {error && <div role="alert" className="preview-error">
+            {error}
+            {error === STALE_SAVE_MESSAGE && <button type="button" className="st-btn" onClick={() => {
+              setError("");
+              setEditing(false);
+              setReload((value) => value + 1);
+            }}>Reload</button>}
+          </div>}
           <textarea className="preview-editor" spellCheck={false} value={content} onChange={(event) => setContent(event.target.value)} />
         </div>
       ) : (

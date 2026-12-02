@@ -18,6 +18,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 use tokio::{io::AsyncReadExt, process::Command};
@@ -56,6 +57,7 @@ fn new_team_thread_locks() -> TeamThreadLocks {
 pub struct AppState {
     pub(crate) store: Store,
     client: reqwest::Client,
+    raw_file_lock: Arc<tokio::sync::Mutex<()>>,
     team_client: reqwest::Client,
     team_locks: TeamThreadLocks,
     running: Arc<Mutex<HashMap<String, CancellationToken>>>,
@@ -79,6 +81,7 @@ impl AppState {
         Ok(Self {
             store,
             client,
+            raw_file_lock: Arc::new(tokio::sync::Mutex::new(())),
             team_client,
             team_locks: new_team_thread_locks(),
             running: Arc::new(Mutex::new(HashMap::new())),
@@ -109,6 +112,7 @@ impl AppState {
         Self {
             store,
             client: reqwest::Client::new(),
+            raw_file_lock: Arc::new(tokio::sync::Mutex::new(())),
             team_client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(15))
                 .redirect(reqwest::redirect::Policy::none())
@@ -270,6 +274,7 @@ impl IntoResponse for ApiError {
             Error::Invalid(message) => (StatusCode::BAD_REQUEST, message, None),
             Error::NotFound(message) => (StatusCode::NOT_FOUND, message, None),
             Error::Busy(message) => (StatusCode::CONFLICT, message, None),
+            Error::StaleFile(message) => (StatusCode::CONFLICT, message, None),
             Error::ConversationChanged => (
                 StatusCode::CONFLICT,
                 "Capri's conversation changed — paste the new session ID in Settings > Devin.".into(),
@@ -1640,6 +1645,7 @@ async fn get_thread_raw(
     let bytes = tokio::fs::read(path.clone())
         .await
         .map_err(|_| Error::Invalid("Project file could not be read.".into()))?;
+    let etag = format!("{:x}", Sha256::digest(&bytes));
     let mut response = Response::new(Body::from(bytes));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -1653,12 +1659,18 @@ async fn get_thread_raw(
         "x-content-type-options",
         header::HeaderValue::from_static("nosniff"),
     );
+    response.headers_mut().insert(
+        header::ETAG,
+        header::HeaderValue::from_str(&etag)
+            .map_err(|_| Error::Invalid("Invalid file ETag.".into()))?,
+    );
     Ok(response)
 }
 
 #[derive(Deserialize)]
 struct RawWrite {
     content: String,
+    expected_etag: String,
 }
 
 async fn put_thread_raw(
@@ -1670,6 +1682,7 @@ async fn put_thread_raw(
     if input.content.len() > 2 * 1024 * 1024 {
         return Err(Error::Invalid("Edited files must be 2 MB or smaller.".into()).into());
     }
+    let _write_guard = state.raw_file_lock.lock().await;
     let project = thread_project_dir(&state, &id).await?;
     let relative = Path::new(&query.path);
     if relative.is_absolute()
@@ -1698,6 +1711,15 @@ async fn put_thread_raw(
                 Error::Invalid("File path must stay under the project folder.".into()).into(),
             );
         }
+    }
+    let current = tokio::fs::read(&target)
+        .await
+        .map_err(|_| Error::NotFound("Project file not found.".into()))?;
+    if format!("{:x}", Sha256::digest(&current)) != input.expected_etag {
+        return Err(Error::StaleFile(
+            "This file changed since you opened it. Reload to see the new version.".into(),
+        )
+        .into());
     }
     if !matches!(
         raw_content_type(&target),
@@ -4799,6 +4821,8 @@ mod tests {
             response.headers()[header::CONTENT_TYPE],
             "text/html; charset=utf-8"
         );
+        let etag = response.headers()[header::ETAG].to_str().expect("etag");
+        assert_eq!(etag, format!("{:x}", Sha256::digest(b"<h1>preview</h1>")));
         assert_eq!(
             response.headers()["content-security-policy"],
             "sandbox allow-scripts"
@@ -4819,6 +4843,49 @@ mod tests {
             .await
             .expect("escape response");
         assert_eq!(escaped.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn raw_preview_rejects_stale_writes_with_conflict() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        tokio::fs::write(project.path().join("note.txt"), "current")
+            .await
+            .expect("file");
+        let store = Store::open(data.path()).await.expect("store");
+        let thread = Thread::new(
+            "preview".into(),
+            Some(project.path().to_string_lossy().into_owned()),
+            Vec::new(),
+        );
+        store.state.lock().await.threads.push(thread.clone());
+        let app = router(store, vec!["localhost".into()]).expect("API router");
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/threads/{}/raw?path=note.txt", thread.id))
+                    .header(axum::http::header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"content":"stale","expected_etag":"wrong"}).to_string()))
+                    .expect("stale write"),
+            )
+            .await
+            .expect("stale response");
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("conflict body");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).expect("conflict JSON")["error"],
+            "This file changed since you opened it. Reload to see the new version."
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(project.path().join("note.txt"))
+                .await
+                .expect("unchanged file"),
+            "current"
+        );
     }
 
     #[cfg(unix)]
@@ -4860,6 +4927,9 @@ mod tests {
     async fn raw_preview_put_writes_under_project_and_rejects_escape() {
         let data = tempfile::tempdir().expect("data directory");
         let project = tempfile::tempdir().expect("project directory");
+        tokio::fs::write(project.path().join("page.html"), "old")
+            .await
+            .expect("existing file");
         let store = Store::open(data.path()).await.expect("store");
         let thread = Thread::new(
             "preview".into(),
@@ -4876,7 +4946,13 @@ mod tests {
                     .uri(format!("/api/threads/{}/raw?path=page.html", thread.id))
                     .header(axum::http::header::HOST, "localhost")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"content":"<h1>saved</h1>"}"#))
+                    .body(Body::from(
+                        json!({
+                            "content": "<h1>saved</h1>",
+                            "expected_etag": format!("{:x}", Sha256::digest(b"old"))
+                        })
+                        .to_string(),
+                    ))
                     .expect("write request"),
             )
             .await
@@ -4898,7 +4974,9 @@ mod tests {
                     ))
                     .header(axum::http::header::HOST, "localhost")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"content":"outside"}"#))
+                    .body(Body::from(
+                        r#"{"content":"outside","expected_etag":"stale"}"#,
+                    ))
                     .expect("escape write request"),
             )
             .await
@@ -5032,6 +5110,7 @@ mod tests {
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            ..AppState::test(store.clone())
         };
 
         assert!(!thread_auto_approve(&state, "thread").await);
@@ -5288,6 +5367,7 @@ mod tests {
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                ..AppState::test(store.clone())
             });
         let response = app
             .oneshot(
@@ -5394,6 +5474,7 @@ mod tests {
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                ..AppState::test(store.clone())
             });
         let response = app
             .oneshot(
@@ -5558,6 +5639,7 @@ mod tests {
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                ..AppState::test(store.clone())
             },
             thread,
             vec![RouteEntry {
@@ -5691,6 +5773,7 @@ data: [DONE]
                 approvals: Arc::clone(&approvals),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                ..AppState::test(store.clone())
             },
             thread,
             route,
@@ -5834,6 +5917,7 @@ data: [DONE]
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                ..AppState::test(store.clone())
             },
             thread,
             vec![RouteEntry {
@@ -6950,6 +7034,7 @@ data: [DONE]
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            ..AppState::test(store.clone())
         };
         let mut notes = Vec::new();
         let tools = agent_toolset(&state, None, Mode::Plan, &mut notes).await;
@@ -7032,6 +7117,7 @@ data: [DONE]
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            ..AppState::test(store.clone())
         };
 
         rewind_bridge_thread(&state, "thread")
@@ -7257,6 +7343,7 @@ data: [DONE]
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            ..AppState::test(store.clone())
         };
         let project = tempfile::tempdir().expect("project directory");
         let project_dir = project.path().to_string_lossy().into_owned();
@@ -7421,6 +7508,7 @@ data: [DONE]
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            ..AppState::test(store.clone())
         };
         let provider = Provider {
             id: "provider".into(),
@@ -7571,6 +7659,7 @@ data: [DONE]
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            ..AppState::test(store.clone())
         };
         let mut notes = Vec::new();
         let toolset = agent_toolset(
@@ -7752,6 +7841,7 @@ data: [DONE]
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            ..AppState::test(store.clone())
         };
         let (sender, _receiver) = mpsc::unbounded_channel();
         run_route(state, thread, route, sender, CancellationToken::new()).await;
@@ -7821,6 +7911,7 @@ data: [DONE]
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            ..AppState::test(store.clone())
         };
         let provider = Provider {
             id: "provider".into(),

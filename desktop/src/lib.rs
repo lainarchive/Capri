@@ -105,7 +105,10 @@ async fn capri_api(
 }
 
 #[tauri::command]
-async fn capri_api_raw(shell: State<'_, Shell>, path: String) -> Result<(String, Vec<u8>), String> {
+async fn capri_api_raw(
+    shell: State<'_, Shell>,
+    path: String,
+) -> Result<(String, Option<String>, Vec<u8>), String> {
     shell.capri_api.request_bytes(&path).await
 }
 

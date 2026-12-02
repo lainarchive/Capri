@@ -62,7 +62,7 @@ impl Api {
         }
     }
 
-    pub(crate) async fn request_bytes(&self, path: &str) -> Result<(String, Vec<u8>), String> {
+    pub(crate) async fn request_bytes(&self, path: &str) -> Result<(String, Option<String>, Vec<u8>), String> {
         if !api_path_allowed(path) {
             return Err("Capri API paths must start with /api/.".into());
         }
@@ -84,12 +84,17 @@ impl Api {
             .and_then(|value| value.to_str().ok())
             .unwrap_or("application/octet-stream")
             .to_owned();
+        let etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let bytes = response
             .bytes()
             .await
             .map_err(|error| error.to_string())?
             .to_vec();
-        Ok((content_type, bytes))
+        Ok((content_type, etag, bytes))
     }
 
     pub(crate) async fn has_endpoint_provider(&self) -> bool {
