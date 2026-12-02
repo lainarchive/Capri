@@ -62,6 +62,13 @@ export async function connectProviderWithModels(
   return refreshed;
 }
 
+export function canContinueFromProviderStep(
+  providerId: string | null,
+  connectedProvider: SetupProvider | null,
+): boolean {
+  return providerId !== null && connectedProvider !== null;
+}
+
 const doneValue = () => {
   try {
     return localStorage.getItem(SETUP_DONE_KEY);
@@ -177,7 +184,6 @@ export function SetupWizard() {
       } else {
         const refreshed = await connectProviderWithModels(draft, providerId, (saved) => {
           setProviderId(saved.id);
-          setConnectedProvider(saved);
           setProviders((current) => [...current.filter((provider) => provider.id !== saved.id), saved]);
         });
         setConnectedProvider(refreshed);
@@ -351,7 +357,7 @@ export function SetupWizard() {
             <button
               className="setup-primary"
               type="button"
-              disabled={step === 1 && !providerId}
+              disabled={step === 1 && !canContinueFromProviderStep(providerId, connectedProvider)}
               onClick={() => dispatchWizard("next")}
             >
               {t("setup.next")}

@@ -5,8 +5,18 @@ const { capriApi, reloadBots } = vi.hoisted(() => ({ capriApi: vi.fn(), reloadBo
 vi.mock("../lib/capriApi", () => ({ capriApi }));
 vi.mock("../state/store", () => ({ getStore: () => ({ actions: { reloadBots } }) }));
 
-import { connectProviderWithModels, providerDraftForPreset } from "./SetupWizard";
-import { markSetupDone, setupWizardReducer, shouldAutoShowSetup, type SetupWizardState } from "./setup";
+import {
+  canContinueFromProviderStep,
+  connectProviderWithModels,
+  providerDraftForPreset,
+} from "./SetupWizard";
+import {
+  markSetupDone,
+  setupWizardReducer,
+  shouldAutoShowSetup,
+  type SetupProvider,
+  type SetupWizardState,
+} from "./setup";
 
 describe("first-run setup", () => {
   beforeEach(() => {
@@ -103,5 +113,38 @@ describe("first-run setup", () => {
     });
     expect(capriApi).toHaveBeenNthCalledWith(2, "POST", "/api/providers/provider-1/models");
     expect(capriApi.mock.calls.some(([method, path]) => method === "POST" && path === "/api/providers")).toBe(false);
+  });
+
+  it("keeps Next locked after model discovery fails and unlocks on a PATCH retry", async () => {
+    const saved: SetupProvider = { id: "provider-1", kind: "openai", name: "OpenRouter", enabled: true, models: [] };
+    const refreshed = { ...saved, models: ["deepseek"] };
+    let providerId: string | null = null;
+    let connectedProvider: SetupProvider | null = null;
+    let modelsAttempts = 0;
+    capriApi.mockImplementation(async (method: string, path: string) => {
+      if (path === "/api/providers" && method === "POST") return saved;
+      if (path === "/api/providers/provider-1" && method === "PATCH") return saved;
+      if (path === "/api/providers/provider-1/models") {
+        modelsAttempts += 1;
+        if (modelsAttempts === 1) {
+          throw new Error("401 Unauthorized");
+        }
+        return refreshed;
+      }
+      throw new Error(`Unexpected API request: ${method} ${path}`);
+    });
+    const onSaved = (provider: SetupProvider) => { providerId = provider.id; };
+    const draft = { name: saved.name, kind: "openai" as const, base_url: "https://openrouter.ai/api/v1", api_key: "secret" };
+
+    await expect(connectProviderWithModels(draft, providerId, onSaved)).rejects.toThrow("401 Unauthorized");
+    expect(providerId).toBe(saved.id);
+    expect(connectedProvider).toBeNull();
+    expect(canContinueFromProviderStep(providerId, connectedProvider)).toBe(false);
+
+    connectedProvider = await connectProviderWithModels(draft, providerId, onSaved);
+
+    expect(canContinueFromProviderStep(providerId, connectedProvider)).toBe(true);
+    expect(capriApi.mock.calls.filter(([method, path]) => method === "POST" && path === "/api/providers")).toHaveLength(1);
+    expect(capriApi.mock.calls.filter(([method, path]) => method === "PATCH" && path === "/api/providers/provider-1")).toHaveLength(1);
   });
 });
