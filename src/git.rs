@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     path::{Component, Path, PathBuf},
-    process::Output,
+    process::{Output, Stdio},
 };
 
 use serde_json::{Value, json};
@@ -31,6 +31,25 @@ async fn checked(directory: &Path, args: &[&str]) -> Result<Output> {
 
 fn text(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+async fn empty_tree(directory: &Path) -> Result<String> {
+    let mut child = Command::new("git")
+        .arg("--literal-pathspecs")
+        .arg("mktree")
+        .current_dir(directory)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    drop(child.stdin.take());
+    let output = child.wait_with_output().await?;
+    if !output.status.success() {
+        return Err(Error::Upstream(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    Ok(text(&output))
 }
 
 pub async fn create_worktree(
@@ -249,10 +268,11 @@ fn line_count(data: &[u8]) -> u64 {
 pub async fn diff(project: &Path, path: Option<&str>) -> Result<String> {
     let (root, project) = repo_paths(project).await?;
     let scope = project_scope(&root, &project)?;
-    if let Some(path) = path {
+    let requested_path = path;
+    if let Some(path) = requested_path {
         project_path(&project, path).await?;
     }
-    let path = path.unwrap_or(&scope);
+    let path = requested_path.unwrap_or(&scope);
     let mut result = if run(&root, &["rev-parse", "--verify", "HEAD"]).await?.status.success() {
         text(&checked(&root, &["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--", path]).await?)
     } else {
@@ -262,7 +282,10 @@ pub async fn diff(project: &Path, path: Option<&str>) -> Result<String> {
         [staged, unstaged].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n")
     };
     let (_, entries) = status_entries(&root, &scope).await?;
-    for (_, file, _) in entries.into_iter().filter(|(state, file, _)| state == "??" && path == file.as_str()) {
+    for (_, file, _) in entries
+        .into_iter()
+        .filter(|(state, file, _)| state == "??" && requested_path.is_none_or(|path| path == file.as_str()))
+    {
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
         let output = run(&root, &["diff", "--no-index", "--no-ext-diff", "--no-textconv", "--", null, &file]).await?;
         if output.status.code().is_some_and(|code| code > 1) {
@@ -528,6 +551,18 @@ mod tests {
         git(repository.path(), &["init", "-q"]).await;
         let branch = git(repository.path(), &["symbolic-ref", "--short", "HEAD"]).await;
         assert_eq!(status(repository.path()).await.expect("status")["branch"], branch);
+    }
+
+    #[tokio::test]
+    async fn diff_shows_staged_files_before_the_first_commit() {
+        let repository = tempfile::tempdir().expect("repository");
+        git(repository.path(), &["init", "-q"]).await;
+        fs::write(repository.path().join("new.txt"), "first line\n")
+            .await
+            .expect("file");
+        git(repository.path(), &["add", "new.txt"]).await;
+
+        assert!(diff(repository.path(), None).await.expect("initial diff").contains("+first line"));
     }
 
     #[tokio::test]
