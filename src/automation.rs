@@ -319,7 +319,11 @@ async fn run_automation(store: Store, automation: Automation) {
         &state,
         &thread_id,
         PostMessage {
-            content: match automation.memory.as_deref().filter(|memory| !memory.is_empty()) {
+            content: match automation
+                .memory
+                .as_deref()
+                .filter(|memory| !memory.is_empty())
+            {
                 Some(memory) => format!(
                     "Notes from your previous run:\n{memory}\n\n{}",
                     automation.prompt
@@ -439,9 +443,7 @@ fn completion_result(
     } else if goal_required {
         match goal_status {
             Some(GoalStatus::Met) => Some(("met", reply)),
-            Some(GoalStatus::Exhausted) => {
-                Some(("exhausted", "Automation goal exhausted.".into()))
-            }
+            Some(GoalStatus::Exhausted) => Some(("exhausted", "Automation goal exhausted.".into())),
             Some(GoalStatus::Stopped) => Some(("stopped", "Automation goal stopped.".into())),
             Some(GoalStatus::Active) | None => None,
         }

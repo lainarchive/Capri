@@ -6625,7 +6625,10 @@ async fn git_status_snapshot(project_dir: &str) -> Option<GitStatusSnapshot> {
         return None;
     }
     let mut prefix = prefix.stdout;
-    while prefix.last().is_some_and(|byte| matches!(byte, b'\n' | b'\r')) {
+    while prefix
+        .last()
+        .is_some_and(|byte| matches!(byte, b'\n' | b'\r'))
+    {
         prefix.pop();
     }
     Some(GitStatusSnapshot {
@@ -6658,7 +6661,10 @@ async fn wrote_files_from_tools(
     git_status_at_start: Option<&GitStatusSnapshot>,
 ) -> Vec<String> {
     let mut files = Vec::new();
-    for tool in tools.iter().filter(|tool| matches!(tool.name.as_str(), "write_file" | "edit")) {
+    for tool in tools
+        .iter()
+        .filter(|tool| matches!(tool.name.as_str(), "write_file" | "edit"))
+    {
         let Some(path) = tool
             .args
             .get("path")
@@ -6873,23 +6879,24 @@ async fn post_turn(
                 };
                 {
                     let mut stored = state.store.state.lock().await;
-                    if let Some(current) = stored.threads.iter_mut().find(|row| row.id == thread_id) {
-                        if let Some(message) = current.messages.iter_mut().rev().find(|message| message.role == "assistant") {
+                    if let Some(current) = stored.threads.iter_mut().find(|row| row.id == thread_id)
+                    {
+                        if let Some(message) = current
+                            .messages
+                            .iter_mut()
+                            .rev()
+                            .find(|message| message.role == "assistant")
+                        {
                             let title = if failed && count == 0 {
                                 "Check failed (not in files you changed)".to_owned()
                             } else {
                                 format!("Typecheck: {count} problems")
                             };
-                            message.notes.push(format!(
-                                "{title}\nCommand: {command}\n{}",
-                                lines.join("\n")
-                            ));
+                            message
+                                .notes
+                                .push(format!("{title}\nCommand: {command}\n{}", lines.join("\n")));
                         }
-                        current.check_rounds = if count == 0 {
-                            0
-                        } else {
-                            current.check_rounds
-                        };
+                        current.check_rounds = if count == 0 { 0 } else { current.check_rounds };
                         let _ = state.store.save(&stored).await;
                     }
                 }
@@ -6900,7 +6907,9 @@ async fn post_turn(
                 if count > 0 {
                     if thread.check_rounds < 3 {
                         let mut stored = state.store.state.lock().await;
-                        if let Some(current) = stored.threads.iter_mut().find(|row| row.id == thread_id) {
+                        if let Some(current) =
+                            stored.threads.iter_mut().find(|row| row.id == thread_id)
+                        {
                             current.check_rounds = thread.check_rounds.saturating_add(1);
                             let _ = state.store.save(&stored).await;
                         }
@@ -7193,8 +7202,9 @@ mod tests {
         std::fs::write(project.path().join("pre-dirty.ts"), "const before = true;")
             .expect("pre-dirty file");
         let project_dir = project.path().to_string_lossy().into_owned();
-        let git_status_at_start =
-            git_status_snapshot(&project_dir).await.expect("initial git status");
+        let git_status_at_start = git_status_snapshot(&project_dir)
+            .await
+            .expect("initial git status");
         std::fs::write(project.path().join("created by command.ts"), "const x = 1;")
             .expect("write command output");
         std::fs::create_dir(project.path().join("src")).expect("src directory");
@@ -7216,12 +7226,8 @@ mod tests {
                 output: String::new(),
             },
         ];
-        let files = wrote_files_from_tools(
-            &tools,
-            Some(&project_dir),
-            Some(&git_status_at_start),
-        )
-        .await;
+        let files =
+            wrote_files_from_tools(&tools, Some(&project_dir), Some(&git_status_at_start)).await;
         assert_eq!(
             files
                 .iter()
@@ -7245,14 +7251,18 @@ mod tests {
             .expect("git init");
         assert!(init.status.success());
         let project_dir = project.to_string_lossy().into_owned();
-        let git_status_at_start =
-            git_status_snapshot(&project_dir).await.expect("initial git status");
+        let git_status_at_start = git_status_snapshot(&project_dir)
+            .await
+            .expect("initial git status");
 
         std::fs::create_dir(project.join("src")).expect("src directory");
         std::fs::write(project.join("src/inside.ts"), "const inside = true;")
             .expect("project file");
-        std::fs::write(repository.path().join("outside.ts"), "const outside = true;")
-            .expect("outside file");
+        std::fs::write(
+            repository.path().join("outside.ts"),
+            "const outside = true;",
+        )
+        .expect("outside file");
         let tools = vec![ToolRun {
             id: "run".into(),
             name: "run_command".into(),
@@ -7261,12 +7271,8 @@ mod tests {
             output: String::new(),
         }];
 
-        let files = wrote_files_from_tools(
-            &tools,
-            Some(&project_dir),
-            Some(&git_status_at_start),
-        )
-        .await;
+        let files =
+            wrote_files_from_tools(&tools, Some(&project_dir), Some(&git_status_at_start)).await;
         assert_eq!(files, vec!["src/inside.ts"]);
     }
 
