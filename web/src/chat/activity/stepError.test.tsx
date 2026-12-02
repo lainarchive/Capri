@@ -102,6 +102,22 @@ describe("a failed step's row", () => {
   });
 });
 
+describe("browser screenshot thumbnails", () => {
+  it("shows a screenshot on its browser step", () => {
+    const html = renderToStaticMarkup(
+      <StepRow
+        step={step({ name: "browser", detail: "screenshot", artifact: "shot-123.png" })}
+        live={false}
+        now={T0 + 5000}
+        bot="kami"
+        shot="data:image/png;base64,iVBORw0KGgo="
+      />,
+    );
+    expect(html).toContain('data-testid="activity-step-shot"');
+    expect(html).toContain('src="data:image/png;base64,iVBORw0KGgo="');
+  });
+});
+
 describe("the Error block", () => {
   const lines = Array.from({ length: 10 }, (_, i) => `line ${i + 1}`).join("\n");
   const block = (text: string) =>

@@ -471,6 +471,49 @@
   flex: 1;
   min-width: 0;
 }
+.thread-goal-banner {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 6px 10px;
+  margin: 8px 12px 0;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--accent);
+  border-radius: var(--r-sm);
+  background: var(--glass, var(--raise));
+  color: var(--body);
+  font-size: 12px;
+}
+.thread-goal-banner > div:first-child {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+  min-width: 0;
+}
+.thread-goal-banner strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+}
+.thread-goal-status {
+  color: var(--muted);
+  text-transform: capitalize;
+}
+.thread-goal-banner details {
+  grid-column: 1 / -1;
+}
+.thread-goal-banner pre {
+  max-height: 120px;
+  overflow: auto;
+  margin: 5px 0 0;
+  white-space: pre-wrap;
+  color: var(--muted);
+  font: 11px/1.4 var(--mono);
+}
+.thread-goal-banner button {
+  align-self: start;
+}
 /* a new thread's one empty line, in the timeline where "Say hi to <bot>" stands in a main chat (it used to sit above
    the composer while "Say hi" stayed at the top: two different empty lines in one view) */
 .thread > .th-empty {

@@ -11,6 +11,7 @@ export function ThreadAccess({ bot, thread }: { bot: string; thread: string }) {
   const row = s.threads[bot]?.find((item) => item.thread === thread);
   const mainChat = s.chats[bot]?.sessionId === thread ? s.chats[bot] : undefined;
   const autonomy = row?.autonomy ?? mainChat?.autonomy ?? ((row?.auto_approve ?? mainChat?.auto_approve) ? "high" : "low");
+  const checkLoop = row?.check_loop ?? mainChat?.checkLoop ?? true;
   const exists = !!row || !!mainChat;
   const [sandboxEnabled, setSandboxEnabled] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -61,6 +62,15 @@ export function ThreadAccess({ bot, thread }: { bot: string; thread: string }) {
         ))}
         {autonomy === "high" && sandboxEnabled && <small className="codex-sandboxed">{t("codex.sandboxed")}</small>}
       </div>
+      <label className="codex-check-loop" title="Run the project's check after edited files change">
+        <input
+          type="checkbox"
+          checked={checkLoop}
+          disabled={busy || !exists}
+          onChange={(event) => void s.setThreadCheckLoop(bot, thread, event.target.checked).catch((reason) => setError(String(reason)))}
+        />
+        Check after edits
+      </label>
       <small className="codex-cli-disclaimer">{t("codex.cliDisclaimer")}</small>
       {error && <span className="codex-access-error" role="alert">{error}</span>}
     </div>

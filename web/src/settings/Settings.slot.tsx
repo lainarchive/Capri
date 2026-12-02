@@ -27,6 +27,7 @@ import { awakeEnabled, closeHides, isMacPlatform, setAwakeEnabled, setCloseHides
 import { AgentsPage } from "./agents/AgentsPage";
 import { ProvidersPage } from "./providers/ProvidersPage";
 import { McpPage } from "./providers/McpPage";
+import { BrowserPage } from "./browser/BrowserPage";
 import { ComputerPage } from "./computer/ComputerPage";
 import { VoicePage } from "./voice/VoicePage";
 import { PhonePage } from "./phone/PhonePage";
@@ -56,6 +57,7 @@ const APP_PAGES: { id: string; label: Key }[] = [
   { id: "sandbox", label: "set.sandbox" },
   { id: "voice", label: "set.voice" },
   { id: "mcp", label: "set.mcp" },
+  { id: "browser", label: "set.browser" },
   { id: "phone", label: "set.phone" },
   { id: "devin", label: "set.devin" },
   { id: "team", label: "set.team" },
@@ -246,6 +248,8 @@ export default function Settings({ page }: SlotProps["settings"]) {
           <SandboxPage />
         ) : current === "mcp" ? (
           <McpPage />
+        ) : current === "browser" ? (
+          <BrowserPage />
         ) : current === "voice" ? (
           <VoicePage />
         ) : current === "phone" ? (

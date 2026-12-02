@@ -55,6 +55,7 @@ pub async fn open_state(data_dir: &Path) -> Result<api::AppState> {
                 replace_from: None,
                 attachments: Vec::new(),
                 images: Vec::new(),
+                auto: false,
             },
         )
         .await
@@ -305,6 +306,7 @@ mod tests {
             id: "previous-user".into(),
             role: "user".into(),
             content: "Work on the project".into(),
+            auto: false,
             provider_id: None,
             provider_name: None,
             model: None,

@@ -1,3 +1,44 @@
+.goal-sheet {
+  display: grid;
+  gap: 12px;
+}
+.goal-sheet label {
+  display: grid;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.goal-sheet input,
+.goal-sheet textarea {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  padding: 9px 10px;
+  color: var(--ink);
+  background: var(--glass, var(--raise));
+  font: inherit;
+}
+.goal-sheet textarea { min-height: 72px; resize: vertical; }
+.goal-sheet-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.codex-check-loop {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.automation-memory {
+  margin-top: 8px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--glass, var(--raise));
+}
+.automation-memory pre {
+  max-height: 120px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
 /* Chat: header, timeline (filled bubbles), composer. */
 .chat-empty {
   flex: 1;
@@ -237,6 +278,47 @@
 .row-assistant + .row-away,
 .row-activity + .row-assistant {
   margin-top: -12px;
+}
+.msg-auto {
+  margin: 6px 0;
+  padding: 8px 12px;
+  border-left: 2px solid color-mix(in srgb, var(--accent) 50%, transparent);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.msg-auto > span {
+  display: block;
+  color: var(--fg);
+  font-weight: 600;
+  margin-bottom: 2px;
+}
+.typecheck-card {
+  max-width: 760px;
+  margin: 6px 0 10px 38px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--raise);
+  display: grid;
+  gap: 6px;
+  color: var(--fg);
+  font-size: 12px;
+}
+.typecheck-card code,
+.typecheck-card pre {
+  color: var(--muted);
+  font-family: var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.typecheck-card details summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+.typecheck-card pre {
+  max-height: 240px;
+  overflow: auto;
 }
 
 /* the activity line and approval/question cards start at the bot bubbles' text column, not at the

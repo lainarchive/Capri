@@ -3100,6 +3100,7 @@ export const en = {
   "items.poolLeft": "waiting on usage limit · {left} left",
   "items.poolReady": "waiting on usage limit · ready again",
   "set.mcp": "MCP",
+  "set.browser": "Browser",
   "provider.title": "Providers",
   "provider.pool": "Pool",
   "provider.pools": "Subscription pools",

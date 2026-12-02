@@ -204,6 +204,7 @@ export interface Msg {
   role: "user" | "assistant";
   text: string;
   ts: number;
+  auto?: boolean;
   /** user rows sent with "Reply there": the thread the person pointed the bot at. */
   reply_to?: ReplyRef | null;
   /** assistant rows: the answer to an automation's delivered result (its inbound row is not sent). */
@@ -330,6 +331,8 @@ export interface Automation {
   bot: string;
   schedule: string;
   mode: "plan" | "build";
+  goal_check?: string | null;
+  memory?: string | null;
   enabled: boolean;
   last_run: number | null;
   next_run: number | null;
@@ -729,6 +732,8 @@ export interface ChatOpenResult {
   messages: Msg[];
   running: boolean;
   run?: { started_at: number; status: "running" | "interrupted" | "paused"; reason?: string | null; resumes: number } | null;
+  goal?: ThreadGoal | null;
+  check_loop?: boolean;
   auto_approve?: boolean;
   autonomy?: "off" | "low" | "medium" | "high";
   /** Turns of this chat Hermes lost in a restart: the chat is paused until they are discarded. */
@@ -742,6 +747,15 @@ export interface ChatOpenResult {
   todos?: PlanItem[];
   worktree?: { repo: string; branch: string; path: string; base: string } | null;
   compare_group?: string | null;
+}
+
+export interface ThreadGoal {
+  objective: string;
+  check?: string | null;
+  max_turns: number;
+  turns: number;
+  status: "active" | "met" | "stopped" | "exhausted";
+  last_check?: string | null;
 }
 
 /** A Hermes chat the bridge created in a picked folder (SESSIONS > oh-my-hermes). */
@@ -809,12 +823,13 @@ export interface OpMap {
   /** Every bot's cron jobs, each tagged with its bot (read from files; no gateway). */
   "automations.list": { params: Record<string, never>; result: { automations: Automation[] } };
   "automations.add": {
-    params: { bot: string; name: string; schedule: string; prompt: string; mode?: "plan" | "build" };
+    params: { bot: string; name: string; schedule: string; prompt: string; mode?: "plan" | "build"; goal_check?: string | null };
     result: { id: string; automation: Automation };
   };
   "automations.pause": { params: { id: string }; result: { id: string; enabled: boolean } };
   "automations.resume": { params: { id: string }; result: { id: string; enabled: boolean } };
   "automations.remove": { params: { id: string }; result: { id: string } };
+  "automations.clear_memory": { params: { id: string }; result: { id: string } };
   "automations.run_now": { params: { id: string }; result: { id: string } };
   "plugins.list": { params: { bot?: string }; result: { plugins: PluginManagerEntry[] } };
   "plugins.catalog": { params: Record<string, never>; result: PluginStoreCatalog };
@@ -1186,6 +1201,12 @@ export type AskSubagent = { id: string; name: string };
 
 export type BridgeEvent =
   | (EventBase & { event: "turn.start" })
+  | (EventBase & {
+      event: "thread.auto_message";
+      message: { id: string; role: "user"; content: string; created_at: number; auto: true };
+    })
+  | (EventBase & { event: "thread.diagnostics"; command: string; count: number; lines: string[] })
+  | (EventBase & { event: "thread.goal"; goal: ThreadGoal | null })
   /** What Hermes now says of the chat's lost turns (`session.info`'s `pending`): one discarded elsewhere, or a new one. */
   | (EventBase & { event: "chat.lost"; lost: LostTurn[] })
   /** `retry`: the agent tries the turn again by itself (OmO's `auto_retry_start`); the line says which try.
@@ -1208,7 +1229,7 @@ export type BridgeEvent =
   /** `error`: a failed step's reason, the end of its result as Hermes gave it, masked and clipped by the bridge to its
    *  last 400 lines and 16 KB (BOUNDARY rule 57; `error_cut` when earlier text was left out). Never on a step that
    *  succeeded, nor on a browser or computer step. */
-  | (EventBase & { event: "tool.end"; tool_id: string; name: string; ok: boolean; ms: number; error?: string; error_cut?: boolean; url?: string })
+  | (EventBase & { event: "tool.end"; tool_id: string; name: string; ok: boolean; ms: number; error?: string; error_cut?: boolean; url?: string; artifact?: string })
   /** A message_agent step's delivery, right after its end (rule 59): its id and Hermes' status (`failed` for a send
    *  that sent nothing, with no id and Hermes' short `reason`; `ambiguous` when it may not have been delivered;
    *  `partial` for a message to several bots that some of them did not get), and

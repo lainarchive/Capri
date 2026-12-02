@@ -42,6 +42,8 @@ pub struct State {
     pub team: Option<TeamSettings>,
     #[serde(default)]
     pub sandbox: SandboxSettings,
+    #[serde(default)]
+    pub browser: BrowserSettings,
     #[serde(default = "default_auto_resume")]
     pub auto_resume: bool,
 }
@@ -63,6 +65,7 @@ impl Default for State {
             devin: None,
             team: None,
             sandbox: SandboxSettings::default(),
+            browser: BrowserSettings::default(),
             auto_resume: true,
         }
     }
@@ -109,6 +112,20 @@ impl Default for SandboxSettings {
             network: false,
         }
     }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct BrowserSettings {
+    pub engine: BrowserEngine,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BrowserEngine {
+    #[default]
+    Chrome,
+    Lightpanda,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -296,6 +313,8 @@ pub struct ThreadWorktree {
 pub struct ProjectScripts {
     pub setup: String,
     pub run: String,
+    #[serde(default)]
+    pub check: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -329,6 +348,8 @@ pub struct ChatMessage {
     pub duration_ms: Option<u64>,
     #[serde(default)]
     pub notes: Vec<String>,
+    #[serde(default)]
+    pub auto: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolRun>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -383,6 +404,12 @@ pub struct Thread {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<RunMark>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<Goal>,
+    #[serde(default = "default_true")]
+    pub check_loop: bool,
+    #[serde(default)]
+    pub check_rounds: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compare_group: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub todos: Vec<TodoItem>,
@@ -411,6 +438,9 @@ impl Thread {
             port: None,
             setup_notice: None,
             run: None,
+            goal: None,
+            check_loop: true,
+            check_rounds: 0,
             compare_group: None,
             todos: Vec::new(),
             route,
@@ -419,6 +449,39 @@ impl Thread {
             updated_at: now,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GoalStatus {
+    #[default]
+    Active,
+    Met,
+    Stopped,
+    Exhausted,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Goal {
+    pub objective: String,
+    #[serde(default)]
+    pub check: Option<String>,
+    #[serde(default = "default_goal_max_turns")]
+    pub max_turns: u32,
+    #[serde(default)]
+    pub turns: u32,
+    #[serde(default)]
+    pub status: GoalStatus,
+    #[serde(default)]
+    pub last_check: Option<String>,
+}
+
+fn default_goal_max_turns() -> u32 {
+    20
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone)]
@@ -598,7 +661,11 @@ mod tests {
             let mut state = store.state.lock().await;
             state.project_scripts.insert(
                 "/project".into(),
-                ProjectScripts { setup: "npm install".into(), run: "npm run dev".into() },
+                ProjectScripts {
+                    setup: "npm install".into(),
+                    run: "npm run dev".into(),
+                    check: None,
+                },
             );
             state.threads.push(thread);
             store.save(&state).await.expect("save state");

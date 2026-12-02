@@ -23,6 +23,7 @@ export function AutomationsPage() {
   const [prompt, setPrompt] = useState("");
   const [schedule, setSchedule] = useState("daily 09:00");
   const [mode, setMode] = useState<"plan" | "build">("plan");
+  const [goalCheck, setGoalCheck] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -38,9 +39,10 @@ export function AutomationsPage() {
     setBusy("new");
     setError(null);
     try {
-      await s.addAutomation({ bot, name: name.trim(), prompt: prompt.trim(), schedule: schedule.trim(), mode });
+      await s.addAutomation({ bot, name: name.trim(), prompt: prompt.trim(), schedule: schedule.trim(), mode, goal_check: goalCheck.trim() || null });
       setName("");
       setPrompt("");
+      setGoalCheck("");
       setAdding(false);
     } catch (reason) {
       setError(errorLine(reason, "Capri"));
@@ -90,6 +92,7 @@ export function AutomationsPage() {
                 </select>
               </label>
               <label>{t("auto.prompt")}<textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} rows={3} required /></label>
+              <label>Check command<textarea value={goalCheck} onChange={(event) => setGoalCheck(event.target.value)} rows={2} /></label>
               <div className="pg-btns">
                 <button type="button" className="pg-btn" onClick={() => setAdding(false)}>{t("page.cancel")}</button>
                 <button type="submit" className="pg-btn pri" disabled={busy === "new"}>{busy === "new" ? t("auto.saving") : t("auto.save")}</button>
@@ -114,6 +117,8 @@ export function AutomationsPage() {
                         <span className={`automation-status${automation.enabled ? " on" : ""}`}>{automation.last_status ?? (automation.enabled ? t("auto.statusScheduled") : t("auto.statusPaused"))}</span>
                       </div>
                       <p>{automation.prompt}</p>
+                      {automation.goal_check && <p className="automation-meta">Goal check: {automation.goal_check}</p>}
+                      {automation.memory && <div className="automation-memory"><strong>Remember last run</strong><pre>{automation.memory}</pre><button type="button" className="pg-btn" onClick={() => void s.clearAutomationMemory(automation.id)}>Clear</button></div>}
                       {automation.last_error && <p className="automation-error" role="alert" data-testid={`automation-error-${automation.id}`}>{automation.last_error}</p>}
                       <div className="automation-meta">
                         <span>{owner?.display_name ?? automation.bot}</span>

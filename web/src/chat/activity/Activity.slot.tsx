@@ -1,7 +1,7 @@
 // The one activity line per turn (design rule 6). Tool/skill calls never get their own timeline rows:
 // while the turn runs, this line's text slides up in place; when it ends it collapses to
 // "Worked for 2m 41s · 6 steps" and a click opens one detail row per step.
-import { useState, type KeyboardEvent } from "react";
+import { useEffect, useState, type KeyboardEvent } from "react";
 import type { SlotProps } from "../../features";
 import { activityText, askOpen, ERRORS_KEPT, getStore, liveLabel, subagentEnded, THINKING, useStore, WORKING, type Step, type Turn } from "../../state/store";
 import { ChevronRight, Spinner } from "../../ui";
@@ -14,6 +14,7 @@ import { COMPUTER_TOOL, computerLine } from "./computerSteps";
 import { browserLine, isBrowserSentence } from "./browserSteps";
 import { Lightbox } from "../parts/Media";
 import { savePreviewUrl } from "../../threads/preview";
+import { capriApiRaw } from "../../lib/capriApi";
 import { ERROR_OPEN_CAP, ERROR_SHOWN, StepText } from "./StepText";
 import "./activity.css";
 
@@ -174,21 +175,40 @@ function stoppedTime(step: Step, ms: number): string {
 /** The screenshot a browser or computer step captured (rule 53): a small thumbnail that opens the image lightbox. The
  *  lightbox keeps the image it opened with until the person closes it, even when the page's bound (SHOTS_TOTAL) drops
  *  the thumbnail meanwhile; StepRow renders this for every step so it stays mounted then. */
-function StepShot({ url, line }: { url?: string; line: string }) {
+function StepShot({ url, artifact, thread, line }: { url?: string; artifact?: string; thread?: string; line: string }) {
   const [viewing, setViewing] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState<string>();
+  useEffect(() => {
+    if (url || !artifact || !thread) return;
+    let live = true;
+    let created: string | undefined;
+    void capriApiRaw(`/api/threads/${encodeURIComponent(thread)}/artifacts/${encodeURIComponent(artifact)}`)
+      .then(({ bytes, contentType }) => {
+        if (!live) return;
+        created = URL.createObjectURL(new Blob([bytes], { type: contentType }));
+        setLoaded(created);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+      if (created) URL.revokeObjectURL(created);
+      setLoaded(undefined);
+    };
+  }, [url, artifact, thread]);
+  const source = url ?? loaded;
   const name = tr("act.shot", { step: line });
   return (
     <>
-      {url && (
+      {source && (
         <button
           type="button"
           className="act-shot"
           data-testid="activity-step-shot"
           aria-label={tr("act.shotOpen", { step: line })}
           title={name}
-          onClick={() => setViewing(url)}
+          onClick={() => setViewing(source)}
         >
-          <img src={url} alt="" draggable={false} />
+          <img src={source} alt="" draggable={false} />
         </button>
       )}
       {viewing && <Lightbox url={viewing} name={name} onClose={() => setViewing(null)} />}
@@ -234,7 +254,7 @@ export function StepRow({
       : isBrowserSentence(step.name)
         ? browserLine(step.name, step.action, step.detail, false)
         : null;
-  const pic = <StepShot url={shot} line={cu ?? (step.detail ? `${stepVerb(step.name)} ${step.detail}` : stepVerb(step.name))} />;
+  const pic = <StepShot url={shot} artifact={step.artifact} thread={store.chats[bot ?? ""]?.sessionId ?? undefined} line={cu ?? (step.detail ? `${stepVerb(step.name)} ${step.detail}` : stepVerb(step.name))} />;
   const row = (
     <div
       className={`act-step${failed ? " fail" : ""}${stopped ? " stopped" : ""}${opens ? " has-diff" : ""}${diffOpen ? " open" : ""}`}

@@ -37,6 +37,10 @@ pub struct Automation {
     pub schedule: String,
     #[serde(default)]
     pub mode: AutomationMode,
+    #[serde(default)]
+    pub goal_check: Option<String>,
+    #[serde(default)]
+    pub memory: Option<String>,
     #[serde(default = "enabled")]
     pub enabled: bool,
     #[serde(default)]
@@ -291,6 +295,16 @@ async fn run_automation(store: Store, automation: Automation) {
         thread.agent_id = Some(agent.id);
         thread.automation_id = Some(automation.id.clone());
         thread.mode = automation.mode.into();
+        if let Some(check) = automation.goal_check.as_ref() {
+            thread.goal = Some(crate::store::Goal {
+                objective: automation.prompt.clone(),
+                check: Some(check.clone()),
+                max_turns: 20,
+                turns: 0,
+                status: crate::store::GoalStatus::Active,
+                last_check: None,
+            });
+        }
         let id = thread.id.clone();
         stored.threads.push(thread.clone());
         if store.save(&stored).await.is_err() {
@@ -314,11 +328,18 @@ async fn run_automation(store: Store, automation: Automation) {
         &state,
         &thread_id,
         PostMessage {
-            content: automation.prompt.clone(),
+            content: match automation.memory.as_deref().filter(|memory| !memory.is_empty()) {
+                Some(memory) => format!(
+                    "Notes from your previous run:\n{memory}\n\n{}",
+                    automation.prompt
+                ),
+                None => automation.prompt.clone(),
+            },
             route: None,
             replace_from: None,
             attachments: Vec::new(),
             images: Vec::new(),
+            auto: false,
         },
     )
     .await
@@ -403,6 +424,17 @@ async fn finish(
 ) {
     {
         let mut stored = store.state.lock().await;
+        let memory = thread_id
+            .as_deref()
+            .and_then(|thread_id| stored.threads.iter().find(|thread| thread.id == thread_id))
+            .and_then(|thread| {
+                thread
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == "assistant")
+            })
+            .map(|message| message.content.chars().take(2_000).collect::<String>());
         if let Some(current) = stored
             .automations
             .iter_mut()
@@ -410,6 +442,7 @@ async fn finish(
         {
             current.last_status = Some(status.to_owned());
             current.last_error = (status == "error").then(|| summary.clone());
+            current.memory = memory;
             let _ = store.save(&stored).await;
         }
     }
@@ -547,6 +580,8 @@ mod tests {
             schedule: schedule.into(),
             mode: AutomationMode::Plan,
             enabled,
+            goal_check: None,
+            memory: None,
             last_run: None,
             next_run: Some(next_run),
             last_status: None,

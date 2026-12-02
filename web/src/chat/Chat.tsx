@@ -10,6 +10,7 @@ import { LostTurnBlock } from "./parts/LostTurnBlock";
 import { t } from "../i18n";
 import { ThreadChat } from "../threads/ThreadChat";
 import { ThreadRunBanner } from "../threads/ThreadRunBanner";
+import { ThreadGoalBanner } from "../threads/ThreadGoalBanner";
 import { CompareView } from "../threads/CompareView";
 import { slots } from "../features";
 
@@ -69,6 +70,7 @@ export function Chat() {
           onDismiss={() => void s.dismissThreadRun(bot.name, chat.sessionId!)}
           testId="main-chat-run-banner"
         />}
+        {chat?.goal && chat.sessionId && <ThreadGoalBanner goal={chat.goal} onStop={() => void s.clearThreadGoal(bot.name, chat.sessionId!)} />}
         <Timeline bot={bot} />
         {/* Hermes lost a turn of this chat when it stopped mid-turn: the chat is paused until the person discards it */}
         <LostTurnBlock bot={bot.name} name={bot.display_name} chat={chat} offline={bot.status === "offline"} />

@@ -102,6 +102,7 @@ export interface Step {
   /** The step's `error` was dropped: only the newest ERRORS_KEPT failed steps of a chat keep theirs. */
   errorDropped?: boolean;
   url?: string;
+  artifact?: string;
 }
 
 export interface Turn {
@@ -180,6 +181,8 @@ export type MessageItem = {
   id: string;
   ts: number;
   text: string;
+  /** Capri-generated continuation or status row. */
+  auto?: boolean;
   /** Assistant row's turn, for Codex's changed-files card. */
   turnId?: string;
   /** assistant rows only: the answer to an automation's delivered result, drawn under a "Watch · <name>" line. */
@@ -405,6 +408,7 @@ const TEAMMATE_KINDS: ReadonlySet<ChatItem["kind"]> = new Set(["botAsk", "botRep
 
 export type ChatItem =
   | MessageItem
+  | TypecheckItem
   | ActivityItem
   | ApprovalItem
   | ClarifyItem
@@ -421,6 +425,15 @@ export type ChatItem =
   | BotInItem
   | ProcessDoneItem;
 export type TimelineItem = ChatItem;
+
+export type TypecheckItem = {
+  kind: "typecheck";
+  id: string;
+  ts: number;
+  command: string;
+  count: number;
+  lines: string[];
+};
 
 /** The chat key of the bot a teammate message names (`ref`, a profile as the bridge that read it knows it), when that
  *  bot is in the sidebar's list of bots: a bot on another computer names its own computer's profiles, so they are
@@ -550,6 +563,8 @@ export interface Chat {
   todos?: PlanItem[];
   run?: ChatOpenResult["run"];
   runAt?: number;
+  goal?: ChatOpenResult["goal"];
+  checkLoop?: boolean;
   loaded: boolean;
   sessionId: string | null;
   turnSeq: number;
@@ -1251,6 +1266,9 @@ function transcriptActivity(message: Msg): ActivityItem | null {
   const steps: Step[] = (message.tools ?? []).map((tool, i) => {
     const args = tool.args && typeof tool.args === "object" ? tool.args as Record<string, unknown> : {};
     const detail = [args.path, args.command, args.query, args.pattern].find((value) => typeof value === "string");
+    const artifact = tool.name === "browser" && typeof tool.output === "string"
+      ? tool.output.match(/^Saved screenshot (shot-\d+\.png)$/)?.[1]
+      : undefined;
     return {
       id: tool.id || `transcript:${message.id}:${i}`,
       name: tool.name,
@@ -1258,6 +1276,7 @@ function transcriptActivity(message: Msg): ActivityItem | null {
       startedAt,
       endedAt: at,
       ok: tool.ok,
+      ...(artifact ? { artifact } : {}),
       ...(!tool.ok && tool.output ? { error: tool.output } : {}),
     };
   });
@@ -1322,6 +1341,7 @@ function applyOpened(chat: Chat, opened: ChatOpenResult, now: number, bot: strin
     id: m.id,
     ts: m.ts,
     text: m.text,
+    ...(m.auto ? { auto: true } : {}),
     ...(m.reply_to ? { reply: replyOf(m.reply_to) } : {}),
     ...(m.watch ? { watch: m.watch } : {}),
     ...(m.steered && m.role === "user" ? { steered: true, ...(m.steer_reply ? { steerReply: m.steer_reply } : {}) } : {}),
@@ -1408,6 +1428,8 @@ function applyOpened(chat: Chat, opened: ChatOpenResult, now: number, bot: strin
     todos: res.todos ?? chat.todos ?? [],
     run: runUpdatedAfterOpen ? chat.run : opened.run ?? null,
     runAt: runUpdatedAfterOpen ? chat.runAt : now,
+    goal: opened.goal ?? null,
+    checkLoop: opened.check_loop ?? chat.checkLoop ?? true,
     loaded: true,
     sessionId: res.session_id,
     stale: false,
@@ -1531,6 +1553,8 @@ export type Action =
   | { type: "thread.autoApprove"; bot: string; thread: string; autoApprove: boolean }
   | { type: "thread.autonomy"; bot: string; thread: string; autonomy: "off" | "low" | "medium" | "high" }
   | { type: "thread.run"; bot: string; thread: string; run: ThreadRow["run"]; now: number }
+  | { type: "thread.goal"; bot: string; thread: string; goal: ChatOpenResult["goal"] }
+  | { type: "thread.checkLoop"; bot: string; thread: string; enabled: boolean }
   /** One thread joined (made here, or the bot opened one) or changed (named, active). */
   | { type: "thread.upsert"; bot: string; row: ThreadRow }
   /** A thread was archived: its row, its chat and the asks in it go. */
@@ -1765,7 +1789,7 @@ function reduceEvent(state: AppState, ev: BridgeEvent, now: number): AppState {
         const next = marked(
           patchTurn(c, (t) => ({
             ...t,
-            steps: t.steps.map((s) => (s.id === ev.tool_id ? { ...s, endedAt: now, ok: ev.ok, ...(ev.url ? { url: ev.url } : {}), ...err } : s)),
+            steps: t.steps.map((s) => (s.id === ev.tool_id ? { ...s, endedAt: now, ok: ev.ok, ...(ev.url ? { url: ev.url } : {}), ...(ev.artifact ? { artifact: ev.artifact } : {}), ...err } : s)),
           })),
         );
         return err.error ? keptErrors(next) : next;
@@ -1863,6 +1887,32 @@ function reduceEvent(state: AppState, ev: BridgeEvent, now: number): AppState {
         const msg: MessageItem = { kind: "assistant", id, ts: now / 1000, text: ev.text, command: ev.command || "/" };
         const slot = answerSlot(c);
         return withItems(c, [...c.items.slice(0, slot), msg, ...c.items.slice(slot)]);
+      });
+    case "thread.auto_message":
+      return touchChat(state, bot, (c) => {
+        const message = ev.message;
+        const item: MessageItem = {
+          kind: "user",
+          id: message.id,
+          ts: message.created_at / 1000,
+          text: message.content,
+          auto: true,
+        };
+        return withItems(c, [...c.items, item]);
+      });
+    case "thread.goal":
+      return touchChat(state, bot, (c) => ({ ...c, goal: ev.goal }));
+    case "thread.diagnostics":
+      return touchChat(state, bot, (c) => {
+        const item: TypecheckItem = {
+          kind: "typecheck",
+          id: `typecheck-${now}-${c.items.length}`,
+          ts: now / 1000,
+          command: ev.command,
+          count: ev.count,
+          lines: ev.lines,
+        };
+        return withItems(c, [...c.items, item]);
       });
     case "message": {
       let added = false;
@@ -2178,6 +2228,28 @@ export function reduce(state: AppState, a: Action): AppState {
           [a.bot]: (state.threads[a.bot] ?? []).map((row) =>
             row.thread === a.thread ? { ...row, run: a.run } : row,
           ),
+        },
+      };
+    case "thread.goal":
+      return {
+        ...state,
+        chats: state.chats[a.bot]?.sessionId === a.thread
+          ? { ...state.chats, [a.bot]: { ...state.chats[a.bot]!, goal: a.goal } }
+          : state.chats,
+        threads: {
+          ...state.threads,
+          [a.bot]: (state.threads[a.bot] ?? []).map((row) => row.thread === a.thread ? { ...row, goal: a.goal } : row),
+        },
+      };
+    case "thread.checkLoop":
+      return {
+        ...state,
+        chats: state.chats[a.bot]?.sessionId === a.thread
+          ? { ...state.chats, [a.bot]: { ...state.chats[a.bot]!, checkLoop: a.enabled } }
+          : state.chats,
+        threads: {
+          ...state.threads,
+          [a.bot]: (state.threads[a.bot] ?? []).map((row) => row.thread === a.thread ? { ...row, check_loop: a.enabled } : row),
         },
       };
     case "thread.upsert": {
@@ -2877,6 +2949,7 @@ export interface Actions {
   /** The bot's own `cron.manage` through the bridge: pause, resume or remove one job, or add one. Rejects with
    *  the bridge's error (Hermes' own text when it refused). */
   automationDo(bot: string, job: string, action: "pause" | "resume" | "remove"): Promise<void>;
+  clearAutomationMemory(id: string): Promise<void>;
   addAutomation(p: OpMap["automations.add"]["params"]): Promise<OpMap["automations.add"]["result"]>;
   runAutomation(id: string): Promise<void>;
   pluginsToggle(bot: string, id: string, enabled: boolean): Promise<OpMap["plugins.toggle"]["result"]>;
@@ -3036,6 +3109,9 @@ export interface Actions {
   loadThreads(bot: string): Promise<void>;
   setThreadAutoApprove(bot: string, thread: string, autoApprove: boolean): Promise<void>;
   setThreadAutonomy(bot: string, thread: string, autonomy: "off" | "low" | "medium" | "high"): Promise<void>;
+  setThreadGoal(bot: string, thread: string, objective: string, check: string | null, maxTurns: number): Promise<void>;
+  clearThreadGoal(bot: string, thread: string): Promise<void>;
+  setThreadCheckLoop(bot: string, thread: string, enabled: boolean): Promise<void>;
   resumeThread(bot: string, thread: string): Promise<boolean>;
   dismissThreadRun(bot: string, thread: string): Promise<void>;
   /** A new, empty thread under `bot`, opened in the main column (the composer takes focus). */
@@ -4110,6 +4186,10 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       await bridge.request(op, { id: job });
       await loadAutomations();
     },
+    async clearAutomationMemory(id) {
+      await bridge.request("automations.clear_memory", { id });
+      await loadAutomations();
+    },
     async addAutomation(p) {
       const r = await bridge.request("automations.add", p);
       await loadAutomations();
@@ -4401,6 +4481,18 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
     async setThreadAutonomy(bot, thread, autonomy) {
       const result = await threadReq("thread.set_autonomy", { bot, thread, autonomy });
       dispatch({ type: "thread.autonomy", bot, thread, autonomy: result.autonomy });
+    },
+    async setThreadGoal(bot, thread, objective, check, maxTurns) {
+      const result = await threadReq("thread.set_goal", { bot, thread, objective, check, max_turns: maxTurns });
+      dispatch({ type: "thread.goal", bot, thread, goal: result.goal });
+    },
+    async clearThreadGoal(bot, thread) {
+      const result = await threadReq("thread.clear_goal", { bot, thread });
+      dispatch({ type: "thread.goal", bot, thread, goal: result.goal });
+    },
+    async setThreadCheckLoop(bot, thread, enabled) {
+      await threadReq("thread.set_check_loop", { bot, thread, enabled });
+      dispatch({ type: "thread.checkLoop", bot, thread, enabled });
     },
     async resumeThread(bot, thread) {
       const row = (state.threads[bot] ?? []).find((item) => item.thread === thread);

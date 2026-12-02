@@ -1,6 +1,6 @@
 // Bridge ops and events of threads under a bot (bridge `thread.*`). Kept here, not in lib/protocol.ts, so this lane
 // merges cleanly beside the others; the shapes are the bridge's (omher_bridge.py op_thread_*).
-import type { DiffFile, LostTurn } from "../lib/protocol";
+import type { DiffFile, LostTurn, ThreadGoal } from "../lib/protocol";
 
 /** One thread as `thread.list` / `thread.create` give it. `thread` is Hermes' stored session id (stable across
  *  restarts); its events arrive tagged `session: <thread>` and land in the store under `fold:<bot>:<thread>`. */
@@ -18,6 +18,8 @@ export interface ThreadRow {
   auto_approve?: boolean;
   autonomy?: "off" | "low" | "medium" | "high";
   run?: { started_at: number; status: "running" | "interrupted" | "paused"; reason?: string | null; resumes: number } | null;
+  goal?: ThreadGoal | null;
+  check_loop?: boolean;
   shared?: boolean;
   port?: number | null;
   provider?: string;
@@ -47,6 +49,8 @@ export interface ThreadOpenResult {
     turn_diffs?: DiffFile[];
   }[];
   running: boolean;
+  goal?: ThreadGoal | null;
+  check_loop?: boolean;
   /** Turns of this thread Hermes lost in a restart (as `chat.open`'s). */
   lost?: LostTurn[];
   model: string;
@@ -73,6 +77,9 @@ export interface ThreadOps {
   "thread.open": { params: { bot: string; thread: string }; result: ThreadOpenResult };
   "thread.set_auto_approve": { params: { bot: string; thread: string; auto_approve: boolean }; result: { auto_approve: boolean } };
   "thread.set_autonomy": { params: { bot: string; thread: string; autonomy: "off" | "low" | "medium" | "high" }; result: { auto_approve: boolean; autonomy: "off" | "low" | "medium" | "high" } };
+  "thread.set_goal": { params: { bot: string; thread: string; objective: string; check?: string | null; max_turns?: number }; result: { goal: ThreadGoal } };
+  "thread.clear_goal": { params: { bot: string; thread: string }; result: { goal: ThreadGoal } };
+  "thread.set_check_loop": { params: { bot: string; thread: string; enabled: boolean }; result: { enabled: boolean } };
   "thread.resume": { params: { bot: string; thread: string }; result: Record<string, never> };
   "thread.dismiss_run": { params: { bot: string; thread: string }; result: Record<string, never> };
   "thread.remove": { params: { bot: string; thread: string }; result: { thread: string; archived: boolean; kept_worktree?: string } };
