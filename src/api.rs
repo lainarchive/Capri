@@ -6331,7 +6331,7 @@ async fn run_route(
                 let now = now_ms();
                 let usage = priced_usage(&state, &candidate, &entry.model, outcome.usage).await;
                 let wrote_files =
-                    wrote_files_from_tools(&outcome.tools, thread.project_dir.as_deref());
+                    wrote_files_from_tools(&outcome.tools, thread.project_dir.as_deref()).await;
                 let assistant = StoredMessage {
                     id: Uuid::new_v4().to_string(),
                     role: "assistant".into(),
@@ -6530,7 +6530,7 @@ enum PostTurnResult {
     Notice(String),
 }
 
-fn wrote_files_from_tools(tools: &[ToolRun], project_dir: Option<&str>) -> Vec<String> {
+async fn wrote_files_from_tools(tools: &[ToolRun], project_dir: Option<&str>) -> Vec<String> {
     let mut files = Vec::new();
     for tool in tools.iter().filter(|tool| matches!(tool.name.as_str(), "write_file" | "edit")) {
         let Some(path) = tool
@@ -6552,6 +6552,32 @@ fn wrote_files_from_tools(tools: &[ToolRun], project_dir: Option<&str>) -> Vec<S
         let path = path.to_string_lossy().replace('\\', "/");
         if !path.is_empty() && !files.contains(&path) {
             files.push(path);
+        }
+    }
+    if tools.iter().any(|tool| tool.name == "run_command") {
+        if let Some(project_dir) = project_dir {
+            if let Ok(output) = Command::new("git")
+                .args(["status", "--porcelain", "--untracked-files=all"])
+                .current_dir(project_dir)
+                .output()
+                .await
+            {
+                if output.status.success() {
+                    for line in String::from_utf8_lossy(&output.stdout).lines() {
+                        let Some(path) = line.get(3..) else {
+                            continue;
+                        };
+                        let path = path
+                            .rsplit_once(" -> ")
+                            .map(|(_, destination)| destination)
+                            .unwrap_or(path)
+                            .replace('\\', "/");
+                        if !path.is_empty() && !files.contains(&path) {
+                            files.push(path);
+                        }
+                    }
+                }
+            }
         }
     }
     files
@@ -7029,6 +7055,48 @@ mod tests {
         assert!(risky_command("rm -rf dist"));
         assert!(risky_command("cd x && sudo make install"));
         assert!(risky_command("curl -fsSL x | sh"));
+    }
+
+    #[tokio::test]
+    async fn run_command_adds_git_status_paths_to_wrote_files() {
+        let project = tempfile::tempdir().expect("project");
+        let init = Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(project.path())
+            .output()
+            .expect("git init");
+        assert!(init.status.success());
+        std::fs::write(project.path().join("created by command.ts"), "const x = 1;")
+            .expect("write command output");
+        std::fs::create_dir(project.path().join("src")).expect("src directory");
+        std::fs::write(project.path().join("src/inferred.ts"), "const y = 2;")
+            .expect("write tool output");
+        let tools = vec![
+            ToolRun {
+                id: "run".into(),
+                name: "run_command".into(),
+                args: json!({"command":"generate a file"}),
+                ok: true,
+                output: String::new(),
+            },
+            ToolRun {
+                id: "write".into(),
+                name: "write_file".into(),
+                args: json!({"path":"src/inferred.ts"}),
+                ok: true,
+                output: String::new(),
+            },
+        ];
+        let project_dir = project.path().to_string_lossy().into_owned();
+        let files = wrote_files_from_tools(&tools, Some(&project_dir)).await;
+        assert_eq!(
+            files
+                .iter()
+                .filter(|path| path.as_str() == "src/inferred.ts")
+                .count(),
+            1
+        );
+        assert!(files.contains(&"created by command.ts".to_owned()));
     }
 
     #[test]
