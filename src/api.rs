@@ -6611,14 +6611,27 @@ struct GitStatusSnapshot {
     records: Vec<Vec<u8>>,
 }
 
+fn git_path_argv(subcommand: &str, args: &[&str]) -> Vec<String> {
+    let mut argv = vec![
+        "-c".to_owned(),
+        "core.fsmonitor=false".to_owned(),
+        subcommand.to_owned(),
+    ];
+    argv.extend(args.iter().map(|arg| (*arg).to_owned()));
+    argv
+}
+
 async fn git_status_snapshot(project_dir: &str) -> Option<GitStatusSnapshot> {
     let (prefix, status) = tokio::join!(
         Command::new("git")
-            .args(["rev-parse", "--show-prefix"])
+            .args(git_path_argv("rev-parse", &["--show-prefix"]))
             .current_dir(project_dir)
             .output(),
         Command::new("git")
-            .args(["status", "--porcelain=v1", "--untracked-files=all", "-z"])
+            .args(git_path_argv(
+                "status",
+                &["--porcelain=v1", "--untracked-files=all", "-z"],
+            ))
             .current_dir(project_dir)
             .output()
     );
@@ -7236,6 +7249,30 @@ mod tests {
         );
         assert!(files.contains(&"created by command.ts".to_owned()));
         assert!(!files.contains(&"pre-dirty.ts".to_owned()));
+    }
+
+    #[test]
+    fn git_path_argv_disables_fsmonitor_before_each_subcommand() {
+        assert_eq!(
+            git_path_argv("rev-parse", &["--show-prefix"]),
+            ["-c", "core.fsmonitor=false", "rev-parse", "--show-prefix"]
+                .map(str::to_owned)
+        );
+        assert_eq!(
+            git_path_argv(
+                "status",
+                &["--porcelain=v1", "--untracked-files=all", "-z"],
+            ),
+            [
+                "-c",
+                "core.fsmonitor=false",
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+                "-z",
+            ]
+            .map(str::to_owned)
+        );
     }
 
     #[tokio::test]
