@@ -6951,41 +6951,56 @@ async fn post_turn(
     };
     goal.turns = goal.turns.saturating_add(1);
     let result = if let Some(check) = goal.check.as_deref().filter(|check| !check.trim().is_empty()) {
-        emit(sender, json!({"type":"status","text":"Running check…"}));
-        let output = if let Some(project_dir) = thread.project_dir.as_deref() {
-            run_project_command_for_thread_with_timeout(
-                state,
-                &thread,
-                project_dir,
-                check,
-                cancellation,
-                Duration::from_secs(10 * 60),
-            )
-            .await
-        } else {
-            Err(Error::Invalid("A goal check requires a project folder.".into()))
-        };
-        if cancellation.is_cancelled() {
-            return PostTurnResult::None;
-        }
-        let successful = output.is_ok();
-        let output = match output {
-            Ok(output) => output,
-            Err(error) => error.to_string(),
-        };
-        goal.last_check = Some(tail_lines(&output, 40));
-        if successful {
-            goal.status = crate::store::GoalStatus::Met;
-            PostTurnResult::Notice(format!("Goal met ✓ ({check} passed)"))
-        } else if goal.turns >= goal.max_turns.max(1) {
-            goal.status = crate::store::GoalStatus::Exhausted;
-            PostTurnResult::Notice("Goal exhausted at the turn limit.".into())
-        } else {
-            PostTurnResult::Continue(format!(
-                "Goal not met yet. `{check}` failed:\n{}\nKeep working toward: {}",
-                goal.last_check.as_deref().unwrap_or_default(),
-                goal.objective
-            ))
+        match thread
+            .project_dir
+            .as_deref()
+            .filter(|project_dir| Path::new(project_dir).is_dir())
+        {
+            None => {
+                goal.status = crate::store::GoalStatus::Stopped;
+                goal.last_check = Some("Project folder missing; goal stopped".into());
+                PostTurnResult::Notice("Project folder missing; goal stopped".into())
+            }
+            Some(project_dir) => {
+                emit(sender, json!({"type":"status","text":"Running check…"}));
+                let output = run_project_command_for_thread_with_timeout(
+                    state,
+                    &thread,
+                    project_dir,
+                    check,
+                    cancellation,
+                    Duration::from_secs(10 * 60),
+                )
+                .await;
+                if cancellation.is_cancelled() {
+                    return PostTurnResult::None;
+                }
+                if !Path::new(project_dir).is_dir() {
+                    goal.status = crate::store::GoalStatus::Stopped;
+                    goal.last_check = Some("Project folder missing; goal stopped".into());
+                    PostTurnResult::Notice("Project folder missing; goal stopped".into())
+                } else {
+                    let successful = output.is_ok();
+                    let output = match output {
+                        Ok(output) => output,
+                        Err(error) => error.to_string(),
+                    };
+                    goal.last_check = Some(tail_lines(&output, 40));
+                    if successful {
+                        goal.status = crate::store::GoalStatus::Met;
+                        PostTurnResult::Notice(format!("Goal met ✓ ({check} passed)"))
+                    } else if goal.turns >= goal.max_turns.max(1) {
+                        goal.status = crate::store::GoalStatus::Exhausted;
+                        PostTurnResult::Notice("Goal exhausted at the turn limit.".into())
+                    } else {
+                        PostTurnResult::Continue(format!(
+                            "Goal not met yet. `{check}` failed:\n{}\nKeep working toward: {}",
+                            goal.last_check.as_deref().unwrap_or_default(),
+                            goal.objective
+                        ))
+                    }
+                }
+            }
         }
     } else if goal_complete(final_content) {
         goal.status = crate::store::GoalStatus::Met;
@@ -7658,6 +7673,58 @@ mod tests {
         assert_eq!(goal.status, crate::store::GoalStatus::Met);
         assert_eq!(goal.turns, 1);
         assert!(goal.last_check.as_deref().unwrap_or_default().contains("goal-check-passed"));
+    }
+
+    #[tokio::test]
+    async fn post_turn_stops_goal_when_project_folder_is_missing() {
+        let project = tempfile::tempdir().expect("project");
+        let missing_project = project.path().join("deleted");
+        let (_data, state, mut thread) =
+            test_post_turn_state(Some(project.path()), "still working").await;
+        thread.check_loop = false;
+        thread.project_dir = Some(missing_project.to_string_lossy().into_owned());
+        thread.goal = Some(crate::store::Goal {
+            objective: "finish the feature".into(),
+            check: Some("echo should-not-run".into()),
+            max_turns: 20,
+            turns: 0,
+            status: crate::store::GoalStatus::Active,
+            last_check: None,
+        });
+        state.store.state.lock().await.threads[0] = thread.clone();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let result = post_turn(
+            &state,
+            &thread.id,
+            Vec::new(),
+            &sender,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            PostTurnResult::Notice(notice) if notice == "Project folder missing; goal stopped"
+        ));
+        let raw = receiver.try_recv().expect("goal event");
+        let event: Value = serde_json::from_str(
+            raw.strip_prefix("data: ").expect("event data").trim(),
+        )
+        .expect("goal event JSON");
+        assert_eq!(event["type"], "goal");
+        assert_eq!(event["goal"]["status"], "stopped");
+        assert_eq!(
+            event["goal"]["last_check"],
+            "Project folder missing; goal stopped"
+        );
+        assert!(receiver.try_recv().is_err());
+        let stored = state.store.state.lock().await;
+        let goal = stored.threads[0].goal.as_ref().expect("goal");
+        assert_eq!(goal.status, crate::store::GoalStatus::Stopped);
+        assert_eq!(
+            goal.last_check.as_deref(),
+            Some("Project folder missing; goal stopped")
+        );
+        assert_eq!(goal.turns, 1);
     }
 
     #[tokio::test]
