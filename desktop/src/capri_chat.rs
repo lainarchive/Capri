@@ -119,9 +119,7 @@ pub(crate) fn api_path_allowed(path: &str) -> bool {
             .chars()
             .any(|character| matches!(character, '#' | '\\'))
         && !has_parent_traversal(route)
-        && !route
-            .split('/')
-            .any(|segment| matches!(segment, "." | ".."))
+        && !route.split('/').any(|segment| matches!(segment, "." | ".."))
         && query_allowed
 }
 
@@ -140,14 +138,10 @@ fn allowed_query(route: &str, query: &str) -> bool {
     while index < bytes.len() {
         let byte = bytes[index];
         if byte.is_ascii_alphanumeric()
-            || matches!(
-                byte,
-                b'-' | b'_' | b'.' | b'~' | b'!' | b'*' | b'\'' | b'(' | b')'
-            )
+            || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'!' | b'*' | b'\'' | b'(' | b')')
         {
             index += 1;
-        } else if byte == b'%'
-            && index + 2 < bytes.len()
+        } else if byte == b'%' && index + 2 < bytes.len()
             && bytes[index + 1].is_ascii_hexdigit()
             && bytes[index + 2].is_ascii_hexdigit()
         {
@@ -843,15 +837,9 @@ mod tests {
         assert!(!super::api_path_allowed("/api/%2E.%2e/settings"));
         assert!(!super::api_path_allowed("/api/%252e%252e/settings"));
         assert!(super::api_path_allowed("/api/providers"));
-        assert!(super::api_path_allowed(
-            "/api/devin/messages?after=cursor-1"
-        ));
-        assert!(super::api_path_allowed(
-            "/api/devin/messages?after=cursor%3D1"
-        ));
-        assert!(!super::api_path_allowed(
-            "/api/devin/messages?after=one&after=two"
-        ));
+        assert!(super::api_path_allowed("/api/devin/messages?after=cursor-1"));
+        assert!(super::api_path_allowed("/api/devin/messages?after=cursor%3D1"));
+        assert!(!super::api_path_allowed("/api/devin/messages?after=one&after=two"));
         assert!(!super::api_path_allowed("/api/providers?after=cursor"));
         assert!(!super::api_path_allowed("/api/devin/messages?after=%xx"));
     }

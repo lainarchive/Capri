@@ -264,10 +264,15 @@ mod tests {
         let state = open_state(&directory.path().join("data"))
             .await
             .expect("shared state");
-        let first =
-            router(state.clone(), directory.path(), Vec::new(), None, None).expect("first router");
-        let second =
-            router(state, directory.path(), Vec::new(), None, None).expect("second router");
+        let first = router(
+            state.clone(),
+            directory.path(),
+            Vec::new(),
+            None,
+            None)
+        .expect("first router");
+        let second = router(state, directory.path(), Vec::new(), None, None)
+            .expect("second router");
 
         let response = first
             .oneshot(

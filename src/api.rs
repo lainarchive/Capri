@@ -29,9 +29,9 @@ use crate::{
     Error, Result, mcp,
     provider::{self, ChatMessage, ProviderKind, ProviderView},
     store::{
-        Agent, ChatMessage as StoredMessage, DevinSettings, Effort, Image, McpServer, McpTransport,
-        Mode, Provider, RouteEntry, Store, TeamSettings, Thread, ToolRun, Usage, VoiceSettings,
-        now_ms,
+        Agent, ChatMessage as StoredMessage, Effort, Image, McpServer, McpTransport, Mode,
+        DevinSettings, Provider, RouteEntry, Store, TeamSettings, Thread, ToolRun, Usage,
+        VoiceSettings, now_ms,
     },
 };
 
@@ -45,7 +45,8 @@ const TEAM_MESSAGE_LIMIT: usize = 2_000;
 type ApprovalKey = (String, String);
 pub(crate) type ApprovalMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sender<bool>>>>;
 type ClarificationMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sender<String>>>>;
-type TeamThreadLocks = Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+type TeamThreadLocks =
+    Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
 
 fn new_team_thread_locks() -> TeamThreadLocks {
     Arc::new(tokio::sync::Mutex::new(HashMap::new()))
@@ -271,21 +272,14 @@ impl IntoResponse for ApiError {
             Error::Busy(message) => (StatusCode::CONFLICT, message, None),
             Error::ConversationChanged => (
                 StatusCode::CONFLICT,
-                "Capri's conversation changed — paste the new session ID in Settings > Devin."
-                    .into(),
+                "Capri's conversation changed — paste the new session ID in Settings > Devin.".into(),
                 Some("conversation_changed"),
             ),
             Error::Upstream(message) => (StatusCode::BAD_GATEWAY, message, None),
             Error::ProviderStatus { message, .. } => (StatusCode::BAD_GATEWAY, message, None),
-            Error::Http(_) => (
-                StatusCode::BAD_GATEWAY,
-                "Provider request failed.".into(),
-                None,
+            Error::Http(_) => (StatusCode::BAD_GATEWAY, "Provider request failed.".into(), None,
             ),
-            Error::Io(_) | Error::Json(_) => (
-                StatusCode::BAD_GATEWAY,
-                "Storage operation failed.".into(),
-                None,
+            Error::Io(_) | Error::Json(_) => (StatusCode::BAD_GATEWAY, "Storage operation failed.".into(), None,
             ),
         };
         let body = match code {
@@ -320,7 +314,8 @@ async fn ollama_pull(
     State(state): State<AppState>,
     Json(input): Json<OllamaPull>,
 ) -> std::result::Result<Json<crate::ollama::Status>, ApiError> {
-    Ok(Json(crate::ollama::pull(&state.store, &input.model).await?))
+    Ok(Json(
+        crate::ollama::pull(&state.store, &input.model).await?))
 }
 
 async fn list_providers(State(state): State<AppState>) -> Json<Vec<ProviderView>> {
@@ -330,16 +325,13 @@ async fn list_providers(State(state): State<AppState>) -> Json<Vec<ProviderView>
         .filter(|provider| provider.kind != ProviderKind::Cli)
         .map(provider::view)
         .collect();
-    views.extend(
-        provider::cli_providers()
+    views.extend(provider::cli_providers().iter().map(|(builtin, available)| {
+        let configured = providers
             .iter()
-            .map(|(builtin, available)| {
-                let configured = providers
-                    .iter()
-                    .find(|provider| provider.id == builtin.id)
-                    .unwrap_or(builtin);
-                ProviderView::from_provider(configured, *available)
-            }),
+            .find(|provider| provider.id == builtin.id)
+            .unwrap_or(builtin);
+        ProviderView::from_provider(configured, *available)
+    }),
     );
     Json(views)
 }
@@ -489,7 +481,10 @@ impl TeamSettingsView {
 async fn get_team_settings(State(state): State<AppState>) -> Json<TeamSettingsView> {
     let stored = state.store.state.lock().await;
     let shared_count = stored.threads.iter().filter(|thread| thread.shared).count();
-    Json(TeamSettingsView::new(stored.team.as_ref(), shared_count, 0))
+    Json(TeamSettingsView::new(
+        stored.team.as_ref(),
+        shared_count,
+        0))
 }
 
 #[derive(Deserialize)]
@@ -697,8 +692,7 @@ async fn test_team_server(
             input.token
         };
         if token.is_empty() {
-            return Err(
-                Error::Invalid("Add a team server token in Settings > Team.".into()).into(),
+            return Err(Error::Invalid("Add a team server token in Settings > Team.".into()).into(),
             );
         }
         TeamSettings {
@@ -783,23 +777,25 @@ async fn update_thread_sharing(
     let thread_lock = team_thread_lock(&state, &id).await;
     let _thread_guard = thread_lock.lock().await;
     if input.shared {
-        let (settings, thread) =
-            {
-                let mut stored = state.store.state.lock().await;
-                let settings =
-                    validate_configured_team_settings(stored.team.clone().ok_or_else(|| {
+        let (settings, thread) = {
+            let mut stored = state.store.state.lock().await;
+            let settings = validate_configured_team_settings(
+                stored
+                    .team
+                    .clone()
+                    .ok_or_else(|| {
                         Error::Invalid("Configure Team in Settings > Team.".into())
                     })?)?;
-                let thread = stored
-                    .threads
-                    .iter_mut()
-                    .find(|thread| thread.id == id)
-                    .ok_or_else(|| Error::NotFound("Thread not found.".into()))?;
-                thread.shared = true;
-                let thread = thread.clone();
-                state.store.save(&stored).await?;
-                (settings, thread)
-            };
+            let thread = stored
+                .threads
+                .iter_mut()
+                .find(|thread| thread.id == id)
+                .ok_or_else(|| Error::NotFound("Thread not found.".into()))?;
+            thread.shared = true;
+            let thread = thread.clone();
+            state.store.save(&stored).await?;
+            (settings, thread)
+        };
         push_team_thread(&state, &settings, &thread).await?;
     } else {
         let settings = {
@@ -923,12 +919,7 @@ async fn push_shared_team_thread(state: &AppState, id: &str) -> Result<()> {
     let _thread_guard = thread_lock.lock().await;
     let (thread, settings) = {
         let stored = state.store.state.lock().await;
-        let Some(thread) = stored
-            .threads
-            .iter()
-            .find(|thread| thread.id == id)
-            .cloned()
-        else {
+        let Some(thread) = stored.threads.iter().find(|thread| thread.id == id).cloned() else {
             return Ok(());
         };
         if !thread.shared {
@@ -1164,10 +1155,8 @@ async fn patch_provider(
             || input.models.is_some()
             || input.prices.is_some()
         {
-            return Err(Error::Invalid(
-                "Only the enabled state can be changed for a CLI provider.".into(),
-            )
-            .into());
+            return Err(Error::Invalid("Only the enabled state can be changed for a CLI provider.".into(),
+            ).into());
         }
         let view = update_cli_provider(&mut stored.providers, &id, input.enabled)
             .ok_or_else(|| Error::NotFound("Provider not found.".into()))?;
@@ -1283,9 +1272,7 @@ async fn refresh_models(
         current.models = models;
         provider::view(current)
     };
-    stored
-        .model_context_lengths
-        .insert(id.clone(), context_lengths);
+    stored.model_context_lengths.insert(id.clone(), context_lengths);
     stored.model_prices.insert(id, prices);
     state.store.save(&stored).await?;
     Ok(Json(view))
@@ -2943,7 +2930,12 @@ async fn request_user_answer(
 }
 
 pub(crate) async fn thread_auto_approve(state: &AppState, thread_id: &str) -> bool {
-    if state.session_auto_approve.lock().await.contains(thread_id) {
+    if state
+        .session_auto_approve
+        .lock()
+        .await
+        .contains(thread_id)
+    {
         return true;
     }
     state
@@ -2993,9 +2985,7 @@ fn truncate_read_file(mut output: String) -> String {
     output
 }
 
-pub(crate) async fn canonical_project_path(
-    project_dir: &str,
-    input: &str,
+pub(crate) async fn canonical_project_path(project_dir: &str, input: &str,
 ) -> Result<(PathBuf, PathBuf)> {
     let path = Path::new(input);
     if path.is_absolute() {
@@ -4630,13 +4620,8 @@ async fn run_route(
             }
             Err(failure) => {
                 if failure.stopped {
-                    let usage = priced_usage(
-                        &state,
-                        &candidate,
-                        &entry.model,
-                        failure.usage.map(|usage| *usage),
-                    )
-                    .await;
+                    let usage = priced_usage(&state, &candidate, &entry.model, failure.usage.map(|usage| *usage),
+                    ).await;
                     save_stopped_message(
                         &state,
                         StoppedRun {
@@ -4658,13 +4643,8 @@ async fn run_route(
                 notes.push(format!("{}: {error}", candidate.name));
                 if failure.tools_ran {
                     let now = now_ms();
-                    let usage = priced_usage(
-                        &state,
-                        &candidate,
-                        &entry.model,
-                        failure.usage.map(|usage| *usage),
-                    )
-                    .await;
+                    let usage = priced_usage(&state, &candidate, &entry.model, failure.usage.map(|usage| *usage),
+                    ).await;
                     let assistant = StoredMessage {
                         id: Uuid::new_v4().to_string(),
                         role: "assistant".into(),
@@ -4731,12 +4711,10 @@ async fn priced_usage(
     let mut usage = usage?;
     let stored = state.store.state.lock().await;
     let fetched = stored.model_prices.get(&provider.id);
-    let input = usage
-        .billed_input
-        .map(std::num::NonZeroU64::get)
-        .unwrap_or(usage.input);
+    let input = usage.billed_input.map(std::num::NonZeroU64::get).unwrap_or(usage.input);
     usage.cost = provider::model_price(provider, model, fetched).map(|price| {
-        (input as f64 * price.input_per_mtok + usage.output as f64 * price.output_per_mtok)
+        (input as f64 * price.input_per_mtok
+            + usage.output as f64 * price.output_per_mtok)
             / 1_000_000.0
     });
     Some(usage)
@@ -4751,11 +4729,7 @@ fn record_step_usage(total: &mut Option<Usage>, input: u64, output: u64) {
     });
     usage.input = input;
     usage.output = usage.output.saturating_add(output);
-    let billed_input = usage
-        .billed_input
-        .map(std::num::NonZeroU64::get)
-        .unwrap_or_default()
-        .saturating_add(input);
+    let billed_input = usage.billed_input.map(std::num::NonZeroU64::get).unwrap_or_default().saturating_add(input);
     usage.billed_input = std::num::NonZeroU64::new(billed_input);
 }
 
@@ -4784,16 +4758,12 @@ mod tests {
     #[test]
     fn cli_provider_toggle_persists_and_controls_route_availability() {
         let mut providers = Vec::new();
-        assert!(
-            update_cli_provider(&mut providers, "cli:claude", Some(false))
-                .is_some_and(|view| !view.enabled)
-        );
+        assert!(update_cli_provider(&mut providers, "cli:claude", Some(false))
+            .is_some_and(|view| !view.enabled));
         assert!(route_provider(&providers, "cli:claude").is_none());
 
-        assert!(
-            update_cli_provider(&mut providers, "cli:claude", Some(true))
-                .is_some_and(|view| view.enabled)
-        );
+        assert!(update_cli_provider(&mut providers, "cli:claude", Some(true))
+            .is_some_and(|view| view.enabled));
         assert_eq!(providers.len(), 1);
         assert!(route_provider(&providers, "cli:claude").is_some());
     }
@@ -4958,9 +4928,7 @@ mod tests {
             "backup".into(),
             BTreeMap::from([(
                 "model".into(),
-                ModelPrice {
-                    input_per_mtok: 10.0,
-                    output_per_mtok: 20.0,
+                ModelPrice { input_per_mtok: 10.0, output_per_mtok: 20.0,
                 },
             )]),
         );
@@ -4979,11 +4947,7 @@ mod tests {
             &AppState::test(store),
             &provider,
             "model",
-            Some(Usage {
-                input: 1_000,
-                output: 500,
-                cost: None,
-                billed_input: None,
+            Some(Usage { input: 1_000, output: 500, cost: None, billed_input: None,
             }),
         )
         .await
@@ -4999,9 +4963,7 @@ mod tests {
             "provider".into(),
             BTreeMap::from([(
                 "model".into(),
-                ModelPrice {
-                    input_per_mtok: 1.0,
-                    output_per_mtok: 0.0,
+                ModelPrice { input_per_mtok: 1.0, output_per_mtok: 0.0,
                 },
             )]),
         );
@@ -6250,17 +6212,13 @@ data: [DONE]
         assert!(serialized.len() <= TEAM_PAYLOAD_MAX_BYTES);
         assert!(messages.len() <= TEAM_MESSAGE_LIMIT);
         assert_eq!(messages.last().expect("newest")["id"], "message-2199");
-        assert!(
-            messages.last().expect("newest")["content"]
-                .as_str()
-                .expect("content")
-                .ends_with(TEAM_MESSAGE_TRUNCATION)
-        );
-        assert!(
-            messages
-                .iter()
-                .all(|message| { message["content"].as_str().expect("content").len() < 64 * 1024 })
-        );
+        assert!(messages.last().expect("newest")["content"]
+            .as_str()
+            .expect("content")
+            .ends_with(TEAM_MESSAGE_TRUNCATION));
+        assert!(messages.iter().all(|message| {
+            message["content"].as_str().expect("content").len() < 64 * 1024
+        }));
     }
 
     #[derive(Clone)]
@@ -6403,10 +6361,7 @@ data: [DONE]
         assert_eq!(saved["unshared"], 1);
         assert_eq!(saved["shared_count"], 0);
         let stored = store.state.lock().await;
-        assert_eq!(
-            stored.team.as_ref().unwrap().server_url,
-            "https://new.example"
-        );
+        assert_eq!(stored.team.as_ref().unwrap().server_url, "https://new.example");
         assert!(!stored.threads[0].shared);
     }
 
@@ -6474,13 +6429,9 @@ data: [DONE]
         let lock = team_thread_lock(&state, "thread").await;
         let guard = lock.lock().await;
         let mut unshare = tokio::spawn(async move {
-            api_request(
-                app,
-                "PUT",
-                "/api/threads/thread/share",
-                Some(json!({"shared":false})),
+            api_request(app, "PUT", "/api/threads/thread/share", Some(json!({"shared":false})),
             )
-            .await
+                .await
         });
         assert!(
             tokio::time::timeout(Duration::from_millis(20), &mut unshare)
@@ -6488,8 +6439,9 @@ data: [DONE]
                 .is_err()
         );
         let push_state = state.clone();
-        let mut push =
-            tokio::spawn(async move { push_shared_team_thread(&push_state, "thread").await });
+        let mut push = tokio::spawn(async move {
+            push_shared_team_thread(&push_state, "thread").await
+        });
         assert!(
             tokio::time::timeout(Duration::from_millis(20), &mut push)
                 .await
