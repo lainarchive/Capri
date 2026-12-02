@@ -183,7 +183,7 @@ function create([{ Terminal }, { FitAddon }]: Xterm, key: number, want: string |
 /** The history key of pane `key`. */
 const histKey = (key: number) => `panel-${key}`;
 
-async function start(key: number, p: PanelTerm, want: string | null, restored: boolean, gh?: { host: string | null }, port?: number | null): Promise<void> {
+async function start(key: number, p: PanelTerm, want: string | null, restored: boolean, gh?: { host: string | null }, port?: number | null, runLine?: string): Promise<void> {
   const host = getShellHost();
   // a tab put back after a restart shows what it showed before first, dimmed, under a divider
   if (restored) {
@@ -237,7 +237,8 @@ async function start(key: number, p: PanelTerm, want: string | null, restored: b
         p.owed = 0;
         setPaneCwd(key, started.cwd);
         p.cwd ??= started.cwd;
-        if (started.resumeLine) typeResume(key, p, started.id, started.resumeLine);
+        const line = runLine ?? started.resumeLine;
+        if (line) typeResume(key, p, started.id, line);
       },
       (e) => {
         p.ended = true;
@@ -246,9 +247,7 @@ async function start(key: number, p: PanelTerm, want: string | null, restored: b
     );
 }
 
-/** Type Program Resume's `line` (omher's own program and a one-use launch file the shell made, never the command)
- *  into pane `key`'s shell `id` once, when the shell is ready and is itself in front. Dropped, never typed late, when
- *  the person typed first, the shell ended or the pane closed. */
+/** Type a one-use line into pane `key`'s shell once, when it is ready and in front. Dropped if the person typed first. */
 function typeResume(key: number, p: PanelTerm, id: number, line: string): void {
   let quiet: ReturnType<typeof setTimeout> | null = null;
   const still = () => terms.get(key) === p && p.id === id && !p.ended && !p.typed;
@@ -276,7 +275,7 @@ function typeResume(key: number, p: PanelTerm, id: number, line: string): void {
 }
 
 /** Put pane `key`'s terminal into `box` (made and its shell started the first time). Returns what takes it out. */
-export function attachTerm(key: number, want: string | null, box: HTMLElement, mode: "dark" | "light", restored = false, gh?: { host: string | null }, port?: number | null): () => void {
+export function attachTerm(key: number, want: string | null, box: HTMLElement, mode: "dark" | "light", restored = false, gh?: { host: string | null }, port?: number | null, runLine?: string): () => void {
   look = mode;
   let gone = false;
   let detach: (() => void) | null = null;
@@ -292,7 +291,7 @@ export function attachTerm(key: number, want: string | null, box: HTMLElement, m
     }
     applyLook(pt.term, termTheme(look, readTermSettings()), readTermSettings());
     refit(pt);
-    if (fresh) void start(key, pt, want, restored, gh, port);
+    if (fresh) void start(key, pt, want, restored, gh, port, runLine);
     const ro = new ResizeObserver(() => refit(pt));
     ro.observe(box);
     // and when its cells change size (the GPU renderer arrived after this fit, or went)

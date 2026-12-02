@@ -21,6 +21,7 @@ export interface TermPane {
   /** the folder the shell started in, once it has */
   cwd: string | null;
   port?: number | null;
+  runLine?: string;
   /** the folder its shell last reported (OSC 7): only names the pane, never kept or used to start a shell */
   said?: string;
   /** the CLI in the shell's foreground (`session-fg`), null for the shell itself */
@@ -181,6 +182,16 @@ function putTab(tab: TermTab, patch: Partial<TermPanelState> = {}): void {
 export function addTerminalTab(): void {
   const pane: TermPane = { id: ++nextPane, want: state.cwd, cwd: null, port: state.port };
   const tab: TermTab = { key: ++nextKey, want: state.cwd, cwd: null, port: state.port, layout: { pane: pane.id }, panes: [pane], focus: pane.id };
+  set({ tabs: [...state.tabs, tab], active: tab.key, open: true, mounted: true, focus: state.focus + 1 });
+}
+
+/** Open a thread's shell and type its saved command once; the command never enters terminal tab storage. */
+export function runTerminalCommand(command: string, cwd: string | null, port: number | null): void {
+  const line = command.trim();
+  if (!line) return;
+  const want = cwd?.trim() || null;
+  const pane: TermPane = { id: ++nextPane, want, cwd: null, port, runLine: line };
+  const tab: TermTab = { key: ++nextKey, want, cwd: null, port, layout: { pane: pane.id }, panes: [pane], focus: pane.id };
   set({ tabs: [...state.tabs, tab], active: tab.key, open: true, mounted: true, focus: state.focus + 1 });
 }
 

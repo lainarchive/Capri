@@ -8,6 +8,7 @@ import type { DiffFile } from "../lib/protocol";
 import { DiffView } from "../chat/activity/Work";
 import { DiffCommentBar } from "./DiffCommentBar";
 import { savePreviewUrl } from "./preview";
+import { runTerminalCommand } from "../terminal/state";
 
 export function parseReviewDiff(path: string, patch: string, status = " M", added = 0, removed = 0): DiffFile {
   const lines = patch.split(/\r?\n/).filter((line) =>
@@ -68,7 +69,7 @@ export function ThreadReview({ bot, thread }: { bot: string; thread: string }) {
   return <div className="thread-review">
     <GitWorkspace status={status} compareUrl={compareUrl} reviewLayout
       selectedPath={selected} fileDiff={diff} onSelectFile={setSelected}
-      headerExtra={scriptsProject ? <ScriptsPopover project={scriptsProject} /> : undefined}
+      headerExtra={scriptsProject ? <ScriptsPopover project={scriptsProject} cwd={threadRow?.cwd ?? null} port={threadRow?.port ?? null} /> : undefined}
       onPreviewFile={(path) => { savePreviewUrl(bot, thread, path); s.setPanelTab("preview"); }}
       onComment={onComment}
       onRevert={async (path) => {
@@ -90,10 +91,11 @@ export function ThreadReview({ bot, thread }: { bot: string; thread: string }) {
   </div>;
 }
 
-function ScriptsPopover({ project }: { project: string }) {
+function ScriptsPopover({ project, cwd, port }: { project: string; cwd: string | null; port: number | null }) {
   const [open, setOpen] = useState(false);
   const [setup, setSetup] = useState("");
   const [run, setRun] = useState("");
+  const [savedRun, setSavedRun] = useState("");
   const [message, setMessage] = useState("");
   const load = async () => {
     setOpen((value) => !value);
@@ -102,6 +104,7 @@ function ScriptsPopover({ project }: { project: string }) {
       const scripts = await capriApi<{ setup: string; run: string }>("GET", `/api/projects/scripts?project=${encodeURIComponent(project)}`);
       setSetup(scripts.setup);
       setRun(scripts.run);
+      setSavedRun(scripts.run);
       setMessage("");
     } catch (reason) {
       setMessage(reason instanceof Error ? reason.message : String(reason));
@@ -110,6 +113,7 @@ function ScriptsPopover({ project }: { project: string }) {
   const save = async () => {
     try {
       await capriApi("PUT", `/api/projects/scripts?project=${encodeURIComponent(project)}`, { setup, run });
+      setSavedRun(run);
       setMessage("Scripts saved.");
     } catch (reason) {
       setMessage(reason instanceof Error ? reason.message : String(reason));
@@ -121,7 +125,10 @@ function ScriptsPopover({ project }: { project: string }) {
       {open && <div className="thread-scripts-popover" role="dialog" aria-label="Worktree scripts">
         <label>Setup<textarea value={setup} onChange={(event) => setSetup(event.target.value)} rows={3} /></label>
         <label>Run<textarea value={run} onChange={(event) => setRun(event.target.value)} rows={3} /></label>
-        <button type="button" className="st-btn primary" onClick={() => void save()}>Save</button>
+        <div className="st-pair">
+          <button type="button" className="st-btn primary" onClick={() => void save()}>Save</button>
+          <button type="button" className="st-btn" disabled={!cwd || !savedRun.trim() || run !== savedRun} onClick={() => { runTerminalCommand(savedRun, cwd, port); setOpen(false); }}>Run</button>
+        </div>
         {message && <p role="status">{message}</p>}
       </div>}
     </div>
