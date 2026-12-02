@@ -1542,3 +1542,120 @@ a.bp-row:hover {
 .ap-bg-import input { position: absolute; width: 1px; height: 1px; opacity: 0; }
 .ap-bg-import:has(input:focus-visible) .ap-bgi { box-shadow: 0 0 0 2px var(--accent, #4f8cff); }
 .ap-bg-err { color: var(--danger, #ff6b6b); font-size: 12px; }
+
+@media (max-width: 700px) {
+  .st {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .st-nav {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    grid-auto-flow: column;
+    grid-auto-columns: max-content;
+    gap: 8px 6px;
+    min-width: 0;
+    padding: 10px 12px 8px;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .st-nav::-webkit-scrollbar,
+  .st-nav .st-res::-webkit-scrollbar {
+    display: none;
+  }
+  .st-nav .st-q {
+    grid-row: 1;
+    grid-column: 1;
+    width: 100%;
+    min-width: 0;
+    margin: 0;
+  }
+  .st-nav .st-sh {
+    display: none;
+  }
+  .st-nav > button {
+    grid-row: 2;
+    justify-self: start;
+    display: flex;
+    align-items: center;
+    width: max-content;
+    max-width: none;
+    padding: 6px 12px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+  .st-nav .st-res {
+    grid-row: 2;
+    grid-column: 1 / -1;
+    display: flex;
+    flex-direction: row;
+    gap: 6px;
+    min-width: 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .st-nav .st-res button {
+    flex: 0 0 auto;
+    max-width: 70vw;
+  }
+  .st-body {
+    min-width: 0;
+    padding: 12px 14px 24px;
+    overflow-x: hidden;
+  }
+  .st-page,
+  .ap {
+    width: 100%;
+    min-width: 0;
+  }
+  .st-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .st-k,
+  .st-v {
+    width: 100%;
+  }
+  .st-v {
+    flex: 1 1 auto;
+    max-width: none;
+    min-width: 0;
+    justify-content: flex-start;
+  }
+  .st-v > * {
+    max-width: 100%;
+    min-width: 0;
+  }
+  .st-v > input,
+  .st-v > select,
+  .st-v > textarea {
+    box-sizing: border-box;
+    width: 100%;
+  }
+  .st .st-v .mseg.sm {
+    box-sizing: border-box;
+    flex: 1 1 auto;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .st .st-v .mseg.sm > button {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+  .ap-preview {
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+  }
+}

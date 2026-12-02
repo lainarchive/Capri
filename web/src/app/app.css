@@ -707,6 +707,9 @@ html[data-theme][data-palette][data-bg] body {
   display: none;
 }
 @media (max-width: 700px) {
+  .side-slot .cap-dots {
+    display: none;
+  }
   .window,
   .window.panel-open,
   [data-layout="rail"] .window,
