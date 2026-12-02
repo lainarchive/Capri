@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "plugins": [
+    {
+      "id": "word-count",
+      "name": "Word Count",
+      "version": "1.0.0",
+      "description": "Count words in a project file.",
+      "author": "Capri",
+      "files": [
+        {
+          "path": "capri-plugin.json",
+          "url": "https://raw.githubusercontent.com/lainarchive/Capri/main/examples/plugins/word-count/capri-plugin.json",
+          "sha256": "565f5a192fab662cd7cfa36154eea93fc02b7e118293145eee2792214a64db92"
+        },
+        {
+          "path": "count.mjs",
+          "url": "https://raw.githubusercontent.com/lainarchive/Capri/main/examples/plugins/word-count/count.mjs",
+          "sha256": "439fc7557faba42ecbcce92b56b3382aafa7b2fdb01cb40934694502e6de590e"
+        },
+        {
+          "path": "panel.html",
+          "url": "https://raw.githubusercontent.com/lainarchive/Capri/main/examples/plugins/word-count/panel.html",
+          "sha256": "e757ff336c74bede4b686153d698db608f22ec0807dc9884eef474a5d7c5b79d"
+        },
+        {
+          "path": "SKILL.md",
+          "url": "https://raw.githubusercontent.com/lainarchive/Capri/main/examples/plugins/word-count/SKILL.md",
+          "sha256": "dfbf18c030c0452f16e7adc0e593874a3ea911f9d9ad4b2b482da31ed633d56e"
+        }
+      ]
+    }
+  ]
+}

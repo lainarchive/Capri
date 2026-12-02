@@ -134,7 +134,7 @@ describe("plugin bridge requests", () => {
     await opened;
     const requests = [
       () => b.request("plugins.list", { bot: "" }),
-      () => b.request("plugins.catalog", { bot: "" }),
+      () => b.request("plugins.catalog", {}),
       () => b.request("plugins.inspect", { bot: "", id: "word-count" }),
       () => b.request("plugins.install", { bot: "", path: "/tmp/word-count" }),
       () => b.request("plugins.toggle", { bot: "", id: "word-count", enabled: true }),
@@ -142,11 +142,12 @@ describe("plugin bridge requests", () => {
       () => b.request("plugins.reload", { bot: "" }),
       () => b.request("plugins.remove", { bot: "", id: "word-count" }),
       () => b.request("plugins.panel", { bot: "", id: "word-count", panel: "summary" }),
+      () => b.request("plugins.store_install", { id: "word-count" }),
     ];
     for (const [index, send] of requests.entries()) {
       const pending = send();
       const frame = JSON.parse(socket.sent.at(-1) ?? "{}") as { id: string };
-      if ([2, 4, 7, 8].includes(index)) {
+      if ([2, 4, 7, 8, 9].includes(index)) {
         expect(frame).toMatchObject({ id: expect.stringMatching(/^r\d+$/), plugin_id: "word-count" });
       }
       socket.reply({ id: frame.id, ok: true, result: {} });

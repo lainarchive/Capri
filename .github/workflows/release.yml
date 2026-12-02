@@ -20,7 +20,20 @@ jobs:
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     permissions:
       contents: read
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            args: ""
+            targets: ""
+          - os: macos-latest
+            args: --target universal-apple-darwin
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+          - os: ubuntu-22.04
+            args: ""
+            targets: ""
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -28,7 +41,14 @@ jobs:
           node-version: 20
           cache: npm
           cache-dependency-path: web/package-lock.json
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop
@@ -39,20 +59,33 @@ jobs:
         with:
           projectPath: desktop
           tauriScript: npx --yes @tauri-apps/cli@2
+          args: ${{ matrix.args }}
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         with:
-          name: capri-windows
-          path: |
-            desktop/target/release/bundle/**/*.exe
-            desktop/target/release/bundle/**/*.msi
-            desktop/target/release/bundle/**/*.sig
+          name: capri-${{ runner.os }}
+          path: desktop/target/**/release/bundle/**
+          if-no-files-found: error
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
     permissions:
       contents: write
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - os: windows-latest
+            args: ""
+            targets: ""
+          - os: macos-latest
+            args: --target universal-apple-darwin
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+          - os: ubuntu-22.04
+            args: ""
+            targets: ""
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -60,7 +93,14 @@ jobs:
           node-version: 20
           cache: npm
           cache-dependency-path: web/package-lock.json
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop
@@ -72,6 +112,7 @@ jobs:
         with:
           projectPath: desktop
           tauriScript: npx --yes @tauri-apps/cli@2
+          args: ${{ matrix.args }}
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
           tagName: ${{ github.ref_name }}

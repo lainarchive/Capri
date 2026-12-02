@@ -6,13 +6,23 @@ Capri is a local workspace for coding agents. You keep threads in project folder
 
 It works with the CLI agents you already have logged in (Claude Code, Devin, Gemini CLI, OpenCode, Codex, Droid) and with any OpenAI or Anthropic compatible endpoint at whatever base URL you give it: OpenRouter, Ollama, LM Studio, a vLLM box on your LAN, a company proxy.
 
-## Download
+## Install
 
-Download the latest Windows installer from [Capri releases](https://github.com/lainarchive/capri/releases/latest).
+Download installers from [Capri releases](https://github.com/lainarchive/capri/releases/latest).
 
-The installer is not signed yet, so Windows SmartScreen may show “Windows protected your PC.” Select **More info**, then **Run anyway**.
+### Windows
 
-On Windows, Capri stores its data in `%APPDATA%\Capri` (`state.json` is inside).
+Download the `.exe` or `.msi` installer. It is not signed yet, so Windows SmartScreen may show “Windows protected your PC.” Select **More info**, then **Run anyway**.
+
+Capri stores its data in `%APPDATA%\Capri` (`state.json` is inside).
+
+### macOS
+
+Download the universal `.dmg`. The app is unsigned; right-click `Capri.app` and select **Open** the first time, or run `xattr -dr com.apple.quarantine /Applications/Capri.app`.
+
+### Linux
+
+Download the `.AppImage`, `.deb`, or `.rpm` package for your system.
 
 ## Running it
 
@@ -46,6 +56,10 @@ OpenAI compatible base URLs should include the version path, like `https://openr
 ## CLI agents
 
 Capri looks for each agent on your `PATH` and runs it in the thread's project folder in its non-interactive mode, so it uses whatever login and permissions that agent already has. Earlier turns of the thread are passed along in the prompt.
+
+## Pull request reviews
+
+Run model-assisted reviews locally with `capri review`; see the [PR review guide](docs/pr-review.md) for provider setup and a GitHub Actions example.
 
 ## Tools and MCP
 

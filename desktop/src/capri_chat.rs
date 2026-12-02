@@ -80,12 +80,44 @@ impl Api {
 }
 
 pub(crate) fn api_path_allowed(path: &str) -> bool {
-    path.starts_with("/api/")
-        && !path
+    let (route, query_allowed) = match path.split_once('?') {
+        Some((route, query)) => (route, allowed_query(route, query)),
+        None => (path, true),
+    };
+    route.starts_with("/api/")
+        && !route
             .chars()
-            .any(|character| matches!(character, '?' | '#' | '\\'))
-        && !has_parent_traversal(path)
-        && !path.split('/').any(|segment| matches!(segment, "." | ".."))
+            .any(|character| matches!(character, '#' | '\\'))
+        && !has_parent_traversal(route)
+        && !route.split('/').any(|segment| matches!(segment, "." | ".."))
+        && query_allowed
+}
+
+fn allowed_query(route: &str, query: &str) -> bool {
+    if route != "/api/devin/messages" {
+        return false;
+    }
+    let Some(cursor) = query.strip_prefix("after=") else {
+        return false;
+    };
+    let bytes = cursor.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'!' | b'*' | b'\'' | b'(' | b')')
+        {
+            index += 1;
+        } else if byte == b'%' && index + 2 < bytes.len()
+            && bytes[index + 1].is_ascii_hexdigit()
+            && bytes[index + 2].is_ascii_hexdigit()
+        {
+            index += 3;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 fn has_parent_traversal(path: &str) -> bool {
@@ -772,6 +804,11 @@ mod tests {
         assert!(!super::api_path_allowed("/api/%2E.%2e/settings"));
         assert!(!super::api_path_allowed("/api/%252e%252e/settings"));
         assert!(super::api_path_allowed("/api/providers"));
+        assert!(super::api_path_allowed("/api/devin/messages?after=cursor-1"));
+        assert!(super::api_path_allowed("/api/devin/messages?after=cursor%3D1"));
+        assert!(!super::api_path_allowed("/api/devin/messages?after=one&after=two"));
+        assert!(!super::api_path_allowed("/api/providers?after=cursor"));
+        assert!(!super::api_path_allowed("/api/devin/messages?after=%xx"));
     }
 
     #[tokio::test]

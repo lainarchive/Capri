@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use axum::{
     Router,
-    extract::State,
+    extract::{Extension, State},
     http::{
         Method, StatusCode,
         header::{self, HeaderValue},
@@ -10,31 +10,30 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
 };
+use tokio_util::sync::CancellationToken;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::{Result, api, automation, bridge::BridgeAccess, store::Store};
 
-pub async fn app(
-    data_dir: &Path,
+pub async fn open_state(data_dir: &Path) -> Result<api::AppState> {
+    let store = Store::open(data_dir).await?;
+    let state = api::AppState::new(store.clone())?;
+    automation::start_scheduler(store);
+    Ok(state)
+}
+
+pub fn router(
+    state: api::AppState,
     web_dir: &Path,
     allowed_hosts: Vec<String>,
     access_token: Option<String>,
+    revoked: Option<CancellationToken>,
 ) -> Result<Router> {
-    if access_token
-        .as_deref()
-        .is_some_and(|token| !valid_cookie_token(token))
-    {
-        return Err(crate::Error::Invalid(
-            "CAPRI_TOKEN must use cookie-safe characters.".into(),
-        ));
-    }
-    let store = Store::open(data_dir).await?;
-    let state = api::AppState::new(store.clone())?;
+    validate_access_token(access_token.as_deref())?;
     let api = api::router_with_state(state, allowed_hosts)?;
-    automation::start_scheduler(store);
     let static_files =
         ServeDir::new(web_dir).not_found_service(ServeFile::new(web_dir.join("index.html")));
-    Ok(api
+    let mut router = api
         .fallback_service(static_files)
         .layer(middleware::from_fn_with_state(
             access_token.clone(),
@@ -43,7 +42,45 @@ pub async fn app(
         .layer(middleware::from_fn_with_state(
             access_token,
             token_bootstrap,
-        )))
+        ));
+    if let Some(revoked) = revoked {
+        router = router
+            .layer(Extension(revoked.clone()))
+            .layer(middleware::from_fn_with_state(revoked, reject_revoked));
+    }
+    Ok(router)
+}
+
+pub async fn app(
+    data_dir: &Path,
+    web_dir: &Path,
+    allowed_hosts: Vec<String>,
+    access_token: Option<String>,
+) -> Result<Router> {
+    validate_access_token(access_token.as_deref())?;
+    let state = open_state(data_dir).await?;
+    router(state, web_dir, allowed_hosts, access_token, None)
+}
+
+fn validate_access_token(access_token: Option<&str>) -> Result<()> {
+    if access_token.is_some_and(|token| !valid_cookie_token(token)) {
+        return Err(crate::Error::Invalid(
+            "CAPRI_TOKEN must use cookie-safe characters.".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn reject_revoked(
+    State(revoked): State<CancellationToken>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    if revoked.is_cancelled() {
+        StatusCode::UNAUTHORIZED.into_response()
+    } else {
+        next.run(request).await
+    }
 }
 
 fn valid_cookie_token(token: &str) -> bool {
@@ -80,7 +117,7 @@ async fn token_bootstrap(
             .collect::<String>()
     );
     let Ok(cookie) = HeaderValue::from_str(&format!(
-        "{cookie_name}={access_token}; HttpOnly; SameSite=Strict; Path=/"
+        "{cookie_name}={access_token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000"
     )) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -154,7 +191,7 @@ pub fn default_data_dir() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use axum::{
-        body::Body,
+        body::{Body, to_bytes},
         http::{Request, StatusCode, header},
     };
     use tokio::{
@@ -203,6 +240,99 @@ mod tests {
             .await
             .expect("response")
             .status()
+    }
+
+    #[tokio::test]
+    async fn routers_from_one_state_share_store_updates() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let state = open_state(&directory.path().join("data"))
+            .await
+            .expect("shared state");
+        let first = router(
+            state.clone(),
+            directory.path(),
+            Vec::new(),
+            None,
+            None,
+        )
+        .expect("first router");
+        let second = router(state, directory.path(), Vec::new(), None, None)
+            .expect("second router");
+
+        let response = first
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/providers")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"kind":"openai","name":"Shared","base_url":"http://localhost:1234/v1","models":[]}"#,
+                    ))
+                    .expect("create request"),
+            )
+            .await
+            .expect("create response");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = second
+            .oneshot(
+                Request::builder()
+                    .uri("/api/providers")
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("list request"),
+            )
+            .await
+            .expect("list response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("provider list");
+        let providers: serde_json::Value =
+            serde_json::from_slice(&body).expect("provider list JSON");
+        assert_eq!(providers[0]["name"], "Shared");
+    }
+
+    #[tokio::test]
+    async fn revoked_router_rejects_requests_after_cancellation() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let state = open_state(&directory.path().join("data"))
+            .await
+            .expect("shared state");
+        let revoked = CancellationToken::new();
+        let app = router(
+            state,
+            directory.path(),
+            Vec::new(),
+            Some("secret".into()),
+            Some(revoked.clone()),
+        )
+        .expect("phone router");
+        let request = || {
+            Request::builder()
+                .uri("/api/health")
+                .header(header::HOST, "localhost")
+                .header(header::COOKIE, "capri_token_secret=secret")
+                .body(Body::empty())
+                .expect("health request")
+        };
+        assert_eq!(
+            app.clone()
+                .oneshot(request())
+                .await
+                .expect("health response")
+                .status(),
+            StatusCode::OK
+        );
+        revoked.cancel();
+        assert_eq!(
+            app.oneshot(request())
+                .await
+                .expect("revoked response")
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]
@@ -463,7 +593,7 @@ mod tests {
                 .headers()
                 .get(header::SET_COOKIE)
                 .and_then(|value| value.to_str().ok()),
-            Some("capri_token_secret=secret; HttpOnly; SameSite=Strict; Path=/")
+            Some("capri_token_secret=secret; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000")
         );
         assert_eq!(
             response

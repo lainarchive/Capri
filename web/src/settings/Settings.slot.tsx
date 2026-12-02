@@ -28,6 +28,9 @@ import { ProvidersPage } from "./providers/ProvidersPage";
 import { McpPage } from "./providers/McpPage";
 import { ComputerPage } from "./computer/ComputerPage";
 import { VoicePage } from "./voice/VoicePage";
+import { PhonePage } from "./phone/PhonePage";
+import { DevinPage } from "./devin/DevinPage";
+import { TeamSettingsPage } from "../team/TeamSettingsPage";
 import { AvatarEditor, BotFacts, NameEditor, PictureActions, placeName, useBotInfo, usePictureEditor } from "./BotIdentity";
 import { BotSections } from "./BotSections";
 import { BackupModel } from "./BackupModel";
@@ -40,6 +43,7 @@ import { busy } from "../sidebar/updateFlow";
 import { searchSettings, settingsEntries, type SearchEntry } from "./search";
 import { closeReport, openReport, ReportDialog, useReportOpen } from "./ReportDialog";
 import { onTrace, setTrace, traceLines, traceState } from "../sessions/inputTrace";
+import { reopenSetupWizard } from "../setup/setup";
 
 export const slot = "settings";
 
@@ -50,6 +54,9 @@ const APP_PAGES: { id: string; label: Key }[] = [
   { id: "providers", label: "set.providers" },
   { id: "voice", label: "set.voice" },
   { id: "mcp", label: "set.mcp" },
+  { id: "phone", label: "set.phone" },
+  { id: "devin", label: "set.devin" },
+  { id: "team", label: "set.team" },
 ];
 
 const STATUS: Record<string, Key> = { online: "bot.online", offline: "bot.offline", starting: "bot.starting" };
@@ -216,11 +223,7 @@ export default function Settings({ page }: SlotProps["settings"]) {
         ) : (
           <>
             <div className="st-sh st-sh2">{t("set.app")}</div>
-            {APP_PAGES.map((p) => (
-              <NavItem key={p.id} id={p.id} current={current} onPick={s.openSettings}>
-                {t(p.label)}
-              </NavItem>
-            ))}
+            <AppPagesNav current={current} onPick={s.openSettings} />
           </>
         )}
       </nav>
@@ -241,6 +244,12 @@ export default function Settings({ page }: SlotProps["settings"]) {
           <McpPage />
         ) : current === "voice" ? (
           <VoicePage />
+        ) : current === "phone" ? (
+          <PhonePage />
+        ) : current === "devin" ? (
+          <DevinPage />
+        ) : current === "team" ? (
+          <TeamSettingsPage />
         ) : current === "computer" ? (
           <ComputerPage />
         ) : (
@@ -283,6 +292,18 @@ function NavItem({
     >
       {children}
     </button>
+  );
+}
+
+export function AppPagesNav({ current, onPick }: { current: string; onPick: (id: string) => void }) {
+  return (
+    <>
+      {APP_PAGES.map((page) => (
+        <NavItem key={page.id} id={page.id} current={current} onPick={onPick}>
+          {t(page.label)}
+        </NavItem>
+      ))}
+    </>
   );
 }
 
@@ -657,6 +678,12 @@ function GeneralPage() {
     <div className="st-page">
       <div className="st-gh st-gh0">{t("set.appearance")}</div>
       <Appearance />
+      <div className="st-gh">{t("setup.section")}</div>
+      <div className="st-grp">
+        <Row title={t("setup.runAgain")} hint={t("setup.runAgainHint")}>
+          <button className="st-btn" type="button" onClick={reopenSetupWizard}>{t("setup.runAgain")}</button>
+        </Row>
+      </div>
       <div className="st-grp st-grp-lang">
         <Row title={t("lang.title")} hint={t("lang.hint")}>
           <Seg

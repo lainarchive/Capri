@@ -32,6 +32,27 @@ pub struct State {
     pub model_prices: BTreeMap<String, BTreeMap<String, ModelPrice>>,
     #[serde(default)]
     pub voice: VoiceSettings,
+    #[serde(default)]
+    pub devin: Option<DevinSettings>,
+    #[serde(default)]
+    pub team: Option<TeamSettings>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct DevinSettings {
+    pub api_key: String,
+    pub org_id: String,
+    pub bot_id: String,
+    pub session_id: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct TeamSettings {
+    pub server_url: String,
+    pub token: String,
+    pub display_name: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -229,6 +250,8 @@ pub struct Thread {
     #[serde(default)]
     pub auto_approve: bool,
     #[serde(default)]
+    pub shared: bool,
+    #[serde(default)]
     pub mode: Mode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
@@ -258,6 +281,7 @@ impl Thread {
             title,
             project_dir,
             auto_approve: false,
+            shared: false,
             mode: Mode::Build,
             effort: None,
             agent_id: None,
@@ -350,6 +374,13 @@ mod tests {
     use crate::provider::ProviderView;
 
     #[test]
+    fn older_state_files_default_to_no_devin_settings() {
+        let state: State = serde_json::from_value(serde_json::json!({}))
+            .expect("load a state file without Devin settings");
+        assert!(state.devin.is_none());
+    }
+
+    #[test]
     fn providers_without_enabled_state_default_to_enabled() {
         let provider: Provider = serde_json::from_value(serde_json::json!({
             "id": "provider-id",
@@ -434,7 +465,9 @@ mod tests {
         .expect("old state");
         let value = serde_json::to_value(state).expect("state JSON");
         assert_eq!(value["agents"], serde_json::json!([]));
+        assert!(value["team"].is_null());
         assert_eq!(value["threads"][0]["mode"], "build");
+        assert_eq!(value["threads"][0]["shared"], false);
         assert!(value["threads"][0].get("effort").is_none());
         assert!(value["threads"][0].get("agent_id").is_none());
         assert!(

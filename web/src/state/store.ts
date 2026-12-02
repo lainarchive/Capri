@@ -1,5 +1,6 @@
 // The whole app view model: one reducer, one store, one React hook. UI nodes only read this and call
 // its actions; they never edit this file.
+import { isBackgroundId } from "../theme/backgrounds";
 import { SESSIONS_ENTRY } from "../sessions/entry";
 import { useSyncExternalStore } from "react";
 import { BridgeClient, type BridgeStatus } from "../lib/bridge";
@@ -601,6 +602,8 @@ export interface Look {
   missionControl: boolean;
   reviewMode: boolean;
   commandPalette: boolean;
+  /** "default" (the palette's own gradient), a built-in wallpaper id, or "custom" (an imported image). */
+  background: string;
 }
 export const PALETTES: Palette[] = ["omh", "graphite", "ocean", "forest", "sunset", "rose", "tahoe"];
 export interface Ui {
@@ -625,9 +628,9 @@ export interface Ui {
   paletteOpen: boolean;
   /** "session" = a terminal session (SESSIONS in the sidebar) fills the main column; `session` names it.
    *  "automations", "plugins" and "apps" are the pages of the sidebar's foot. */
-  view: "chat" | "settings" | "session" | "automations" | "plugins" | "apps" | "tasks" | "mission";
-  /** Where a page's back arrow (and Settings' ×) returns: the chat or the session the page was opened from. */
-  back: "chat" | "session";
+  view: "chat" | "settings" | "session" | "automations" | "plugins" | "apps" | "tasks" | "mission" | "devin" | "team-thread";
+  /** Where a page's back arrow (and Settings' ×) returns. */
+  back: "chat" | "session" | "devin" | "team-thread";
   /** Automations: the job the detail panel shows (`<bot>:<id>`); Plugins: the bot whose plugins the page shows. */
   automation: string | null;
   /** Automations: the bot the list is filtered to when the page opens (a bot page's "Open in Automations"). */
@@ -646,6 +649,7 @@ export interface Ui {
   /** The ask card to scroll to and focus (set by the Needs-you strip and ⌘J); `seq` re-triggers the same one. */
   focusAsk: FocusAsk | null;
   session: string | null;
+  teamThread: string | null;
   /** The thread under `selectedBot` the main column shows (`view` "chat"); null = the bot's main chat. */
   thread: string | null;
 }
@@ -825,7 +829,7 @@ const emptyChat = (): Chat => ({
   turnSeq: 0,
 });
 
-const DEFAULT_LOOK: Look = { palette: "tahoe", bubbles: "soft", text: "small", layout: "omher", missionControl: true, reviewMode: true, commandPalette: true };
+const DEFAULT_LOOK: Look = { palette: "tahoe", bubbles: "soft", text: "small", layout: "omher", missionControl: true, reviewMode: true, commandPalette: true, background: "default" };
 
 function readStoreItem(key: string): string | null {
   try {
@@ -864,6 +868,7 @@ function readLook(): Look {
       missionControl: v.missionControl !== false,
       reviewMode: v.reviewMode !== false,
       commandPalette: v.commandPalette !== false,
+      background: isBackgroundId(v.background) ? v.background : DEFAULT_LOOK.background,
     };
   } catch {
     return { ...DEFAULT_LOOK };
@@ -962,6 +967,7 @@ export function initialState(): AppState {
       roster: readRoster(),
       focusAsk: null,
       session: null,
+      teamThread: null,
       thread: null,
       automation: null,
       automationsBot: null,
@@ -1488,6 +1494,8 @@ export type Action =
   | { type: "ui.theme"; theme: Theme }
   | { type: "ui.look"; look: Partial<Look> }
   | { type: "ui.settings"; page?: string }
+  | { type: "ui.devin" }
+  | { type: "ui.team-thread"; id: string }
   | { type: "ui.closeSettings" }
   | { type: "system.note"; bot: string; text: string; now: number }
   | { type: "ui.pin"; bot: string; on: boolean }
@@ -2399,9 +2407,13 @@ export function reduce(state: AppState, a: Action): AppState {
       return { ...state, ui: { ...state.ui, look: { ...state.ui.look, ...a.look } } };
     case "ui.settings":
       return { ...state, ui: { ...state.ui, view: "settings", back: backOf(state.ui), settingsPage: a.page ?? state.ui.settingsPage } };
+    case "ui.devin":
+      return { ...state, ui: { ...state.ui, view: "devin", back: backOf(state.ui) } };
+    case "ui.team-thread":
+      return { ...state, ui: { ...state.ui, view: "team-thread", teamThread: a.id, back: state.ui.view === "team-thread" ? state.ui.back : backOf(state.ui) } };
     case "ui.closeSettings":
       // back to the session the page was opened from, when it is still open; otherwise the chat
-      return { ...state, ui: { ...state.ui, view: state.ui.back === "session" && state.ui.session ? "session" : "chat", back: "chat" } };
+      return { ...state, ui: { ...state.ui, view: state.ui.back === "session" && state.ui.session ? "session" : state.ui.back === "devin" ? "devin" : state.ui.back === "team-thread" ? "team-thread" : "chat", back: "chat" } };
     case "system.note":
       return touchChat(state, a.bot, (c) =>
         withItems(c, [...c.items, { kind: "system", id: `system-${a.now}-${c.items.length}`, ts: a.now / 1000, text: a.text }]),
@@ -2637,7 +2649,7 @@ export function heldDrafts(state: AppState, drafts: Record<string, string>): Rec
  *  a send's turn has not started, or the chat is being read again after the bridge came back. */
 /** The view a page returns to: the one it was opened from, or (page to page) where the first page returns. */
 function backOf(ui: Ui): Ui["back"] {
-  return ui.view === "chat" || ui.view === "session" ? ui.view : ui.back;
+  return ui.view === "chat" || ui.view === "session" || ui.view === "devin" || ui.view === "team-thread" ? ui.view : ui.back;
 }
 
 /** Hermes' run states that mean a routine failed (the bridge's FAILED_RUN). */
@@ -2818,6 +2830,8 @@ export interface Actions {
   pluginManagerList(): Promise<PluginManagerEntry[]>;
   pluginManagerInspect(id: string): Promise<PluginManagerEntry>;
   pluginManagerInstall(path: string, replace: boolean): Promise<PluginManagerEntry>;
+  pluginManagerStoreCatalog(): Promise<OpMap["plugins.catalog"]["result"]>;
+  pluginManagerStoreInstall(id: string): Promise<PluginManagerEntry>;
   pluginManagerToggle(id: string, enabled: boolean): Promise<void>;
   pluginManagerRemove(id: string): Promise<void>;
   pluginManagerReload(): Promise<PluginManagerEntry[]>;
@@ -2875,6 +2889,8 @@ export interface Actions {
   setPaletteOpen(open: boolean): void;
   prefillChat(chatKey: string, text: string): void;
   openSettings(page?: string): void;
+  openDevinChat(): void;
+  openTeamThread(id: string): void;
   closeSettings(): void;
   /** Sidebar row menu: pin to top (saved on this computer). */
   pinBot(bot: string, on: boolean): void;
@@ -4051,6 +4067,13 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       const result = await bridge.request("plugins.install", { bot: "", path, replace });
       return result.plugin;
     },
+    pluginManagerStoreCatalog() {
+      return bridge.request("plugins.catalog", {});
+    },
+    async pluginManagerStoreInstall(id) {
+      const result = await bridge.request("plugins.store_install", { id });
+      return result.plugin;
+    },
     async pluginManagerToggle(id, enabled) {
       await bridge.request("plugins.toggle", { bot: "", id, enabled });
     },
@@ -4142,6 +4165,8 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       writeStoreItem("capri.look", JSON.stringify(state.ui.look));
     },
     openSettings: (page) => dispatch({ type: "ui.settings", page }),
+    openDevinChat: () => dispatch({ type: "ui.devin" }),
+    openTeamThread: (id) => dispatch({ type: "ui.team-thread", id }),
     closeSettings: () => dispatch({ type: "ui.closeSettings" }),
     pinBot(bot, on) {
       dispatch({ type: "ui.pin", bot, on });

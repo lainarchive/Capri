@@ -81,6 +81,16 @@ describe("Settings search: matching and ranking", () => {
     expect(titles("review mode")).toContain("Review mode · General");
     expect(titles("command palette")).toContain("Command palette · General");
   });
+
+  it("finds Phone settings by their page name and access switch", () => {
+    expect(titles("phone")[0]).toBe("Phone · App");
+    expect(titles("remote pairing")).toContain("Phone · App");
+    expect(titles("phone access")).toContain("Allow phone access · Phone");
+  });
+
+  it("finds the Team page from the Settings navigation", () => {
+    expect(titles("team")[0]).toBe("Team · App");
+  });
 });
 
 describe("Settings search: only what is shown is offered", () => {
@@ -146,6 +156,9 @@ const PAGE_SOURCE: Record<keyof typeof SETTING_ROWS, string[]> = {
   providers: [read("settings/providers/ProvidersPage.tsx")],
   mcp: [read("settings/providers/McpPage.tsx")],
   voice: [read("settings/voice/VoicePage.tsx")],
+  phone: [read("settings/phone/PhonePage.tsx")],
+  devin: [read("settings/devin/DevinPage.tsx")],
+  team: [],
 };
 
 /** Labels on a page that are not entries, and why. */
@@ -153,6 +166,8 @@ const NOT_OFFERED: Partial<Record<keyof typeof SETTING_ROWS, Record<string, stri
   accounts: { "nav.accounts": "the page's own title: the page is the entry" },
   agents: { "ag.addTitle": "the add form's heading, shown only while the form is open" },
   voice: { "voice.title": "the page's own title: the page is the entry" },
+  phone: { "phone.title": "the page's own title: the page is the entry" },
+  devin: { "devin.title": "the page's own title: the page is the entry" },
   computer: {
     "set.computer": "the page's own title: the page is the entry",
     "cu.cannotTell": "a status line: what Hermes reported",

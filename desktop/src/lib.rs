@@ -29,6 +29,7 @@ mod git_branch;
 mod keep;
 mod past_chats;
 mod platform;
+mod phone;
 mod ports;
 mod power;
 mod program_resume;
@@ -99,14 +100,19 @@ async fn capri_api(
     path: String,
     body: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
-    let method = match method.to_ascii_uppercase().as_str() {
-        "GET" => reqwest::Method::GET,
-        "POST" => reqwest::Method::POST,
-        "PATCH" => reqwest::Method::PATCH,
-        "DELETE" => reqwest::Method::DELETE,
-        _ => return Err("Capri API method must be GET, POST, PATCH, or DELETE.".into()),
-    };
+    let method = capri_api_method(&method)?;
     shell.capri_api.request(method, &path, body).await
+}
+
+fn capri_api_method(method: &str) -> Result<reqwest::Method, String> {
+    match method.to_ascii_uppercase().as_str() {
+        "GET" => Ok(reqwest::Method::GET),
+        "POST" => Ok(reqwest::Method::POST),
+        "PUT" => Ok(reqwest::Method::PUT),
+        "PATCH" => Ok(reqwest::Method::PATCH),
+        "DELETE" => Ok(reqwest::Method::DELETE),
+        _ => Err("Capri API method must be GET, POST, PUT, PATCH, or DELETE.".into()),
+    }
 }
 
 #[tauri::command]
@@ -1446,9 +1452,9 @@ pub fn claude_hook_capri(args: &[std::ffi::OsString]) -> Option<i32> {
     Some(claude_hooks::capri_main())
 }
 
-fn start_capri_server<R: tauri::Runtime>(
+fn capri_server_dirs<R: tauri::Runtime>(
     app: &AppHandle<R>,
-) -> Result<(u16, String), Box<dyn std::error::Error>> {
+) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
     let data_dir = capri::server::default_data_dir()?;
     let resource_dir = app.path().resource_dir()?;
     let bundled_skills = resource_dir.join("skills");
@@ -1468,6 +1474,13 @@ fn start_capri_server<R: tauri::Runtime>(
     #[cfg(not(debug_assertions))]
     let web_dir = bundled_web;
 
+    Ok((data_dir, web_dir))
+}
+
+fn start_capri_server<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+) -> Result<(u16, String, capri::api::AppState), Box<dyn std::error::Error>> {
+    let (data_dir, web_dir) = capri_server_dirs(app)?;
     let listener = match TcpListener::bind(("127.0.0.1", 8787)) {
         Ok(listener) => listener,
         Err(error) if error.kind() == ErrorKind::AddrInUse => TcpListener::bind(("127.0.0.1", 0))?,
@@ -1476,12 +1489,15 @@ fn start_capri_server<R: tauri::Runtime>(
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
     let token = Uuid::new_v4().to_string();
-    let router = tauri::async_runtime::block_on(capri::server::app(
-        &data_dir,
+    let server_state = tauri::async_runtime::block_on(capri::server::open_state(&data_dir))
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let router = capri::server::router(
+        server_state.clone(),
         &web_dir,
         Vec::new(),
         Some(token.clone()),
-    ))
+        None,
+    )
     .map_err(|error| std::io::Error::other(error.to_string()))?;
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -1498,7 +1514,7 @@ fn start_capri_server<R: tauri::Runtime>(
             handle.exit(1);
         }
     });
-    Ok((port, token))
+    Ok((port, token, server_state))
 }
 
 pub fn run() {
@@ -1546,6 +1562,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             open_external,
+            phone::phone_access_status,
+            phone::phone_access_set,
             capri_api,
             capri_bridge_endpoint,
             account_env,
@@ -1645,7 +1663,8 @@ pub fn run() {
                 }
             }
             // the main window, made at the frame it was left at (tauri.conf.json does not make it: window_state.rs)
-            let (port, token) = start_capri_server(app.handle())?;
+            let (port, token, server_state) = start_capri_server(app.handle())?;
+            app.manage(server_state);
             window_state::make_main(app.handle(), user_home().ok())?;
             // Linux: WebKitGTK's media capture is off until the webview's `enable-media-stream` is on (rule 54)
             #[cfg(target_os = "linux")]
@@ -1653,6 +1672,7 @@ pub fn run() {
                 voice::enable_media_stream(&w);
             }
             app.manage(Arc::new(tasks::Tasks::default()));
+            app.manage(phone::PhoneAccessState::default());
             app.manage(Arc::new(gh_me::Me::default()));
             // free space on the home folder's volume, read once a minute (disk.rs)
             app.manage(disk::Disk::start(app.handle().clone(), user_home().ok()));
@@ -1764,7 +1784,17 @@ pub(crate) fn quit_cleanup<R: tauri::Runtime>(handle: &AppHandle<R>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{allowed_external, past_home_in};
+    use super::{allowed_external, capri_api_method, past_home_in};
+
+    #[test]
+    fn capri_api_method_maps_put_and_the_other_supported_methods() {
+        assert_eq!(capri_api_method("GET"), Ok(reqwest::Method::GET));
+        assert_eq!(capri_api_method("POST"), Ok(reqwest::Method::POST));
+        assert_eq!(capri_api_method("PUT"), Ok(reqwest::Method::PUT));
+        assert_eq!(capri_api_method("PATCH"), Ok(reqwest::Method::PATCH));
+        assert_eq!(capri_api_method("DELETE"), Ok(reqwest::Method::DELETE));
+        assert!(capri_api_method("OPTIONS").is_err());
+    }
 
     #[test]
     fn a_session_account_whose_folder_is_gone_is_not_read_elsewhere() {

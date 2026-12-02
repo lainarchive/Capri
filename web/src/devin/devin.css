@@ -1,0 +1,201 @@
+.devin-sidebar-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: calc(100% - 24px);
+  min-height: 48px;
+  margin: 8px 12px;
+  padding: 6px 10px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.devin-sidebar-row:hover,
+.devin-sidebar-row.on {
+  background: var(--raise);
+  border-color: var(--line-soft);
+}
+.devin-sidebar-row img {
+  width: 25px;
+  height: 25px;
+  object-fit: contain;
+}
+.devin-sidebar-row span {
+  display: grid;
+  gap: 2px;
+}
+.devin-sidebar-row b {
+  font-size: 13px;
+  font-weight: 600;
+}
+.devin-sidebar-row small {
+  color: var(--quiet);
+  font-size: 11px;
+}
+.devin-chat {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+.devin-chat-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 66px;
+  padding: 12px 24px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.devin-chat-head img {
+  width: 30px;
+  height: 30px;
+  object-fit: contain;
+}
+.devin-chat-head h1 {
+  margin: 0;
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 650;
+}
+.devin-chat-head p {
+  margin: 3px 0 0;
+  color: var(--quiet);
+  font-size: 11px;
+}
+.devin-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 12px 24px 0;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--line));
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--danger) 9%, var(--side));
+  color: var(--ink);
+  font-size: 12px;
+}
+.devin-error button {
+  flex: none;
+  border: 0;
+  background: transparent;
+  color: var(--a2);
+  font: inherit;
+  cursor: pointer;
+}
+.devin-messages {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 24px max(24px, calc((100% - 880px) / 2));
+}
+.devin-message {
+  align-self: flex-start;
+  width: fit-content;
+  max-width: min(78%, 720px);
+}
+.devin-message.user {
+  align-self: flex-end;
+}
+.devin-message-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0 4px 5px;
+  color: var(--quiet);
+  font-size: 10px;
+}
+.devin-message.user .devin-message-meta {
+  justify-content: flex-end;
+}
+.devin-message-body {
+  padding: 10px 13px;
+  border: 1px solid var(--line-soft);
+  border-radius: 13px;
+  background: var(--side);
+  color: var(--ink);
+  font-size: var(--fs-msg);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.devin-message.user .devin-message-body {
+  border-color: color-mix(in srgb, var(--a1) 35%, var(--line));
+  background: color-mix(in srgb, var(--a1) 11%, var(--side));
+}
+.devin-message.optimistic {
+  opacity: 0.75;
+}
+.devin-message-body > :first-child {
+  margin-top: 0;
+}
+.devin-message-body > :last-child {
+  margin-bottom: 0;
+}
+.devin-empty {
+  align-self: center;
+  margin: auto;
+  color: var(--quiet);
+  font-size: 13px;
+}
+.devin-composer {
+  width: min(880px, calc(100% - 48px));
+  margin: 0 auto 18px;
+}
+.devin-settings .st-v {
+  min-width: 0;
+}
+.devin-settings .st-v input {
+  width: 100%;
+}
+.devin-settings .devin-help {
+  margin: 14px 2px 0;
+  color: var(--quiet);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.devin-settings .devin-help a {
+  color: var(--g-accent);
+}
+.devin-settings .devin-key-status {
+  color: var(--quiet);
+  font-size: 11px;
+}
+.devin-settings .devin-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+@media (max-width: 700px) {
+  .devin-chat-head {
+    padding: 12px 16px;
+  }
+  .devin-messages {
+    padding: 18px 14px;
+  }
+  .devin-message {
+    max-width: 90%;
+  }
+  .devin-error {
+    align-items: flex-start;
+    flex-direction: column;
+    margin-inline: 14px;
+  }
+  .devin-composer {
+    width: calc(100% - 28px);
+    margin-bottom: calc(12px + env(safe-area-inset-bottom));
+  }
+  .devin-composer textarea {
+    font-size: 16px;
+  }
+  .devin-settings .st-row {
+    min-width: 0;
+  }
+}

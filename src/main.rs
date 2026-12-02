@@ -12,6 +12,15 @@ async fn main() {
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
+    let args = std::env::args().collect::<Vec<_>>();
+    if args.get(1).is_some_and(|argument| argument == "review") {
+        capri::review::run(&args[2..]).await?;
+        return Ok(());
+    }
+    if args.get(1).is_some_and(|argument| argument == "team-server") {
+        capri::team::run(&args[2..]).await?;
+        return Ok(());
+    }
     let access_token = parse_access_token(std::env::var("CAPRI_TOKEN").ok())?;
     let address = std::env::var("CAPRI_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:8787".into())

@@ -195,7 +195,11 @@ pub struct Power {
 
 impl Power {
     pub fn start() -> Self {
-        Self::start_with(os::Os)
+        #[cfg(target_os = "macos")]
+        let backend = os::Os::default();
+        #[cfg(not(target_os = "macos"))]
+        let backend = os::Os;
+        Self::start_with(backend)
     }
 
     pub fn start_with<B: Backend + Send + 'static>(backend: B) -> Self {

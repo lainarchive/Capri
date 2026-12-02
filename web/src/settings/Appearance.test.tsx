@@ -32,3 +32,15 @@ describe("Appearance layout", () => {
     expect(html.indexOf("Layout")).toBeLessThan(html.indexOf("Colour"));
   });
 });
+
+describe("Appearance backgrounds", () => {
+  it("lists the default, every wallpaper and an import button", () => {
+    const html = renderToStaticMarkup(<Appearance />);
+    expect(html).toContain('aria-label="Background"');
+    for (const id of ["default", "glass", "aurora", "orbs", "shards", "nebula", "rain", "skyline", "capri", "daylight"]) {
+      expect(html).toContain('data-testid="background-' + id + '"');
+    }
+    expect(html).toContain("Import image");
+    expect(html).not.toContain('data-testid="background-custom"');
+  });
+});

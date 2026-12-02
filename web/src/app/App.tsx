@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import "../theme/tokens.css";
 import "../theme/base.css";
 import "./app.css";
@@ -19,7 +19,7 @@ import { SettingsView } from "./SettingsView";
 import { LocalPluginsPage } from "../pages/LocalPluginsPage";
 import { AutomationsPage } from "../pages/Automations";
 import { AppsPage } from "../apps/AppsPage";
-import { useLookAttributes, useThemeAttribute } from "./theme";
+import { useLookAttributes, useBackground, useThemeAttribute } from "./theme";
 import { useShortcuts } from "./shortcuts";
 import { useAsksBadge } from "./badge";
 import { startPower } from "../lib/power";
@@ -27,6 +27,10 @@ import { setTerminalCwd, useTermPanel } from "../terminal/state";
 import { RestorePicker } from "./RestorePicker";
 import { openNewChatMenu } from "../sessions/SessionsSection";
 import { t } from "../i18n";
+import { MenuIcon } from "../ui";
+import { SetupWizard } from "../setup/SetupWizard";
+import { DevinChat } from "../devin/DevinChat";
+import { TeamThreadView } from "../team/TeamThreadView";
 
 // The terminal view (and xterm with it) loads when a session is first opened.
 const SessionView = lazy(() => import("../sessions/SessionView").then((m) => ({ default: m.SessionView })));
@@ -36,8 +40,10 @@ const TerminalPanel = lazy(() => import("../terminal/Panel").then((m) => ({ defa
 
 export function App() {
   const s = useStore();
+  const [drawer, setDrawer] = useState(false);
   useThemeAttribute(s.ui.theme);
   useLookAttributes(s.ui.look);
+  useBackground(s.ui.look.background);
   useShortcuts();
   useAsksBadge();
   const term = useTermPanel();
@@ -73,17 +79,36 @@ export function App() {
   // a bot's chat shows its Details and Plans; a SESSIONS chat shows Plans for that session alone
   // on a server (rule 47) a session of this computer has no Plans panel: its agent's records are here, not there
   const onSession = s.ui.view === "session" && !!s.ui.session;
-  const panelOpen = s.ui.panelOpen && (onSession || !!bot);
+  const panelOpen = s.ui.view !== "devin" && s.ui.view !== "team-thread" && s.ui.panelOpen && (onSession || !!bot);
   // maximised in place: the panel takes the chat column's room; the chat stays mounted (draft, scroll, stream)
   const panelMax = panelOpen && !onSession && s.ui.panelMax;
   const close = () => s.togglePanel(false);
 
   return (
     <MentionContext.Provider value={mentions}>
-    <div className={`window${panelOpen ? " panel-open" : ""}${panelMax ? " panel-max" : ""}`} data-testid="window" lang={s.ui.lang}>
-      {s.ui.look.layout === "rail" ? <BotRail /> : s.ui.look.layout === "codex" ? <CodexSidebar /> : <Sidebar />}
+    <div className={`window${panelOpen ? " panel-open" : ""}${panelMax ? " panel-max" : ""}${drawer ? " drawer-open" : ""}`} data-testid="window" lang={s.ui.lang}>
+      <div
+        className="side-slot"
+        id="thread-sidebar"
+        onClickCapture={(event) => {
+          if (event.target instanceof Element && event.target.closest("button, a")) setDrawer(false);
+        }}
+      >
+        {s.ui.look.layout === "rail" ? <BotRail /> : s.ui.look.layout === "codex" ? <CodexSidebar /> : <Sidebar />}
+      </div>
+      {drawer && <button className="mobile-scrim" type="button" aria-label={t("nav.closeThreads")} onClick={() => setDrawer(false)} />}
       <main className="main" inert={panelMax} aria-hidden={panelMax || undefined}>
-        {view === "settings" ? <SettingsView /> : view === "mission" ? <MissionControl /> : view === "plugins" ? <LocalPluginsPage /> : view === "apps" ? <AppsPage /> : view === "automations" ? <AutomationsPage /> : view === "session" ? (
+        <button
+          className="mobile-menu"
+          type="button"
+          aria-label={t("nav.threads")}
+          aria-expanded={drawer}
+          aria-controls="thread-sidebar"
+          onClick={() => setDrawer((open) => !open)}
+        >
+          <MenuIcon />
+        </button>
+        {view === "devin" ? <DevinChat /> : view === "team-thread" ? <TeamThreadView /> : view === "settings" ? <SettingsView /> : view === "mission" ? <MissionControl /> : view === "plugins" ? <LocalPluginsPage /> : view === "apps" ? <AppsPage /> : view === "automations" ? <AutomationsPage /> : view === "session" ? (
           <Suspense fallback={null}>
             <SessionView />
           </Suspense>
@@ -120,6 +145,7 @@ export function App() {
       </aside>
       <CommandPalette />
     </div>
+    <SetupWizard />
     </MentionContext.Provider>
   );
 }

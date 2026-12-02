@@ -31,6 +31,7 @@ vi.mock("../state/store", () => ({
 }));
 vi.mock("../sessions/SessionsSection", () => ({ openNewSessionMenu: () => {}, SessionList: () => null, SessionsHeader: () => null }));
 vi.mock("../ui", () => ({
+  Avatar: ({ bot }: { bot: string }) => <span>{bot}</span>,
   CalendarIcon: () => null,
   GearIcon: () => null,
   GridIcon: () => null,
@@ -38,6 +39,10 @@ vi.mock("../ui", () => ({
   PlugIcon: () => null,
   PlusIcon: () => null,
   SearchIcon: () => null,
+  TerminalIcon: () => null,
+}));
+vi.mock("../team/TeamSidebarSection", () => ({
+  TeamSidebarSection: () => <section data-testid="team-sidebar">Team</section>,
 }));
 vi.mock("./BotRow", () => ({ BotRow: ({ bot }: { bot: { display_name: string } }) => bot.display_name, threadsLatest: () => null }));
 vi.mock("./useRowDrag", () => ({ useRowDrag: () => ({ row: () => null }) }));
@@ -109,6 +114,14 @@ describe("Sidebar bot list", () => {
     expect(html).toContain('data-state="running"');
     expect(html).toContain('data-state="needs-you"');
     expect(html).toContain('data-state="error"');
+  });
+
+  it.each([
+    ["Codex", false],
+    ["Rail", true],
+  ])("renders Team in the %s thread sidebar", (_layout, rail) => {
+    const html = renderToStaticMarkup(<CodexSidebar rail={rail} />);
+    expect(html).toContain('data-testid="team-sidebar"');
   });
 
   it("filters Codex threads by title and keeps a matching child's parent", () => {

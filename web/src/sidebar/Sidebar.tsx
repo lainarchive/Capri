@@ -26,6 +26,8 @@ import { CpuChip } from "./CpuChip";
 import { matchesSearch, searchKey } from "../lib/textMatch";
 import type { PluginManagerEntry } from "../lib/protocol";
 import { transparentPanelSrcdoc } from "./panelSrcdoc";
+import { DevinSidebarRow } from "../devin/DevinSidebarRow";
+import { TeamSidebarSection } from "../team/TeamSidebarSection";
 
 const sessionBackground = (target: EventTarget) => target instanceof Element && !target.closest(".ss-row, .tg-h, button, input, textarea, select, a, [contenteditable], [role=menu], [role=menuitem]");
 
@@ -113,6 +115,8 @@ export function Sidebar() {
           </IconButton>
         </div>
       </div>
+      <DevinSidebarRow />
+      <TeamSidebarSection />
       <label className="search">
         <SearchIcon />
         <input

@@ -14,7 +14,7 @@ use axum::{
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::{get, patch, post, put},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -30,21 +30,34 @@ use crate::{
     provider::{self, ChatMessage, ProviderKind, ProviderView},
     store::{
         Agent, ChatMessage as StoredMessage, Effort, Image, McpServer, McpTransport, Mode,
-        Provider, RouteEntry, Store, Thread, ToolRun, Usage, VoiceSettings, now_ms,
+        DevinSettings, Provider, RouteEntry, Store, TeamSettings, Thread, ToolRun, Usage,
+        VoiceSettings, now_ms,
     },
 };
 
 const BODY_LIMIT: usize = 24 * 1024 * 1024;
 const READ_FILE_MAX_BYTES: usize = 256 * 1024;
 const READ_FILE_TRUNCATION: &str = "\n[truncated]";
+const TEAM_MESSAGE_MAX_BYTES: usize = 64 * 1024 - 1;
+const TEAM_MESSAGE_TRUNCATION: &str = "\n…[truncated]";
+const TEAM_PAYLOAD_MAX_BYTES: usize = 1536 * 1024;
+const TEAM_MESSAGE_LIMIT: usize = 2_000;
 type ApprovalKey = (String, String);
 pub(crate) type ApprovalMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sender<bool>>>>;
 type ClarificationMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sender<String>>>>;
+type TeamThreadLocks =
+    Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+
+fn new_team_thread_locks() -> TeamThreadLocks {
+    Arc::new(tokio::sync::Mutex::new(HashMap::new()))
+}
 
 #[derive(Clone)]
-pub(crate) struct AppState {
+pub struct AppState {
     pub(crate) store: Store,
     client: reqwest::Client,
+    team_client: reqwest::Client,
+    team_locks: TeamThreadLocks,
     running: Arc<Mutex<HashMap<String, CancellationToken>>>,
     pub(crate) approvals: ApprovalMap,
     pub(crate) session_auto_approve: Arc<tokio::sync::Mutex<HashSet<String>>>,
@@ -58,9 +71,16 @@ impl AppState {
             .read_timeout(Duration::from_secs(120))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
+        let team_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("capri-team")
+            .build()?;
         Ok(Self {
             store,
             client,
+            team_client,
+            team_locks: new_team_thread_locks(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -89,6 +109,13 @@ impl AppState {
         Self {
             store,
             client: reqwest::Client::new(),
+            team_client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent("capri-team")
+                .build()
+                .expect("team test client"),
+            team_locks: new_team_thread_locks(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -136,11 +163,31 @@ pub(crate) fn router_with_state(state: AppState, allowed_hosts: Vec<String>) -> 
         .route("/bridge", get(crate::bridge::upgrade))
         .route("/api/health", get(health))
         .route("/api/providers", get(list_providers).post(create_provider))
+        .route("/api/ollama", get(ollama_status))
+        .route("/api/ollama/connect", post(ollama_connect))
+        .route("/api/ollama/pull", post(ollama_pull))
         .route(
             "/api/settings/voice",
             get(get_voice_settings)
                 .put(update_voice_settings)
                 .patch(update_voice_settings),
+        )
+        .route(
+            "/api/settings/devin",
+            get(get_devin_settings).put(update_devin_settings),
+        )
+        .route(
+            "/api/team/settings",
+            get(get_team_settings).put(update_team_settings),
+        )
+        .route("/api/team/test", post(test_team_server))
+        .route("/api/team/threads", get(list_team_threads))
+        .route("/api/team/threads/{id}", get(get_team_thread))
+        .route("/api/team/threads/{id}/comments", post(post_team_comment))
+        .route("/api/threads/{id}/share", put(update_thread_sharing))
+        .route(
+            "/api/devin/messages",
+            get(get_devin_messages).post(post_devin_message),
         )
         .route("/api/providers/test", post(test_provider))
         .route("/api/mcp", get(list_mcp_servers).post(create_mcp_server))
@@ -215,18 +262,27 @@ impl From<Error> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, message) = match self.0 {
-            Error::Invalid(message) => (StatusCode::BAD_REQUEST, message),
-            Error::NotFound(message) => (StatusCode::NOT_FOUND, message),
-            Error::Busy(message) => (StatusCode::CONFLICT, message),
-            Error::Upstream(message) => (StatusCode::BAD_GATEWAY, message),
-            Error::ProviderStatus { message, .. } => (StatusCode::BAD_GATEWAY, message),
-            Error::Http(_) => (StatusCode::BAD_GATEWAY, "Provider request failed.".into()),
+        let (status, message, code) = match self.0 {
+            Error::Invalid(message) => (StatusCode::BAD_REQUEST, message, None),
+            Error::NotFound(message) => (StatusCode::NOT_FOUND, message, None),
+            Error::Busy(message) => (StatusCode::CONFLICT, message, None),
+            Error::ConversationChanged => (
+                StatusCode::CONFLICT,
+                "Capri's conversation changed — paste the new session ID in Settings > Devin.".into(),
+                Some("conversation_changed"),
+            ),
+            Error::Upstream(message) => (StatusCode::BAD_GATEWAY, message, None),
+            Error::ProviderStatus { message, .. } => (StatusCode::BAD_GATEWAY, message, None),
+            Error::Http(_) => (StatusCode::BAD_GATEWAY, "Provider request failed.".into(), None),
             Error::Io(_) | Error::Json(_) => {
-                (StatusCode::BAD_GATEWAY, "Storage operation failed.".into())
+                (StatusCode::BAD_GATEWAY, "Storage operation failed.".into(), None)
             }
         };
-        (status, Json(json!({ "error": message }))).into_response()
+        let body = match code {
+            Some(code) => json!({ "error": message, "code": code }),
+            None => json!({ "error": message }),
+        };
+        (status, Json(body)).into_response()
     }
 }
 
@@ -234,14 +290,45 @@ async fn health() -> Json<Value> {
     Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }))
 }
 
+async fn ollama_status() -> Json<crate::ollama::Status> {
+    Json(crate::ollama::local_status().await)
+}
+
+async fn ollama_connect(
+    State(state): State<AppState>,
+) -> std::result::Result<Json<ProviderView>, ApiError> {
+    let provider = crate::ollama::connect(&state.store).await?;
+    Ok(Json(provider::view(&provider)))
+}
+
+#[derive(Deserialize)]
+struct OllamaPull {
+    model: String,
+}
+
+async fn ollama_pull(
+    State(state): State<AppState>,
+    Json(input): Json<OllamaPull>,
+) -> std::result::Result<Json<crate::ollama::Status>, ApiError> {
+    Ok(Json(
+        crate::ollama::pull(&state.store, &input.model).await?,
+    ))
+}
+
 async fn list_providers(State(state): State<AppState>) -> Json<Vec<ProviderView>> {
     let providers = state.store.state.lock().await.providers.clone();
-    let mut views: Vec<_> = providers.iter().map(provider::view).collect();
-    views.extend(
-        provider::cli_providers()
+    let mut views: Vec<_> = providers
+        .iter()
+        .filter(|provider| provider.kind != ProviderKind::Cli)
+        .map(provider::view)
+        .collect();
+    views.extend(provider::cli_providers().iter().map(|(builtin, available)| {
+        let configured = providers
             .iter()
-            .map(|(provider, available)| ProviderView::from_provider(provider, *available)),
-    );
+            .find(|provider| provider.id == builtin.id)
+            .unwrap_or(builtin);
+        ProviderView::from_provider(configured, *available)
+    }));
     Json(views)
 }
 
@@ -285,6 +372,631 @@ async fn update_voice_settings(
     stored.voice = settings.clone();
     state.store.save(&stored).await?;
     Ok(Json(settings))
+}
+
+#[derive(Serialize)]
+struct DevinSettingsView {
+    org_id: String,
+    bot_id: String,
+    session_id: String,
+    has_key: bool,
+}
+
+impl From<&DevinSettings> for DevinSettingsView {
+    fn from(settings: &DevinSettings) -> Self {
+        Self {
+            org_id: settings.org_id.clone(),
+            bot_id: settings.bot_id.clone(),
+            session_id: settings.session_id.clone(),
+            has_key: !settings.api_key.is_empty(),
+        }
+    }
+}
+
+async fn get_devin_settings(State(state): State<AppState>) -> Json<DevinSettingsView> {
+    let stored = state.store.state.lock().await;
+    Json(
+        stored
+            .devin
+            .as_ref()
+            .map(DevinSettingsView::from)
+            .unwrap_or(DevinSettingsView {
+                org_id: String::new(),
+                bot_id: String::new(),
+                session_id: String::new(),
+                has_key: false,
+            }),
+    )
+}
+
+#[derive(Deserialize)]
+struct UpdateDevinSettings {
+    org_id: String,
+    bot_id: String,
+    #[serde(default)]
+    session_id: Option<String>,
+    api_key: Option<String>,
+}
+
+async fn update_devin_settings(
+    State(state): State<AppState>,
+    Json(input): Json<UpdateDevinSettings>,
+) -> std::result::Result<Json<DevinSettingsView>, ApiError> {
+    let org_id = input.org_id.trim().to_owned();
+    let bot_id = input.bot_id.trim().to_owned();
+    let session_id = input.session_id.unwrap_or_default().trim().to_owned();
+    crate::devin::validate_ids(&org_id, &bot_id, &session_id)?;
+    let mut stored = state.store.state.lock().await;
+    let api_key = input.api_key.unwrap_or_else(|| {
+        stored
+            .devin
+            .as_ref()
+            .map(|settings| settings.api_key.clone())
+            .unwrap_or_default()
+    });
+    let settings = DevinSettings {
+        api_key,
+        org_id,
+        bot_id,
+        session_id,
+    };
+    stored.devin = Some(settings.clone());
+    state.store.save(&stored).await?;
+    Ok(Json(DevinSettingsView::from(&settings)))
+}
+
+#[derive(Serialize)]
+struct TeamSettingsView {
+    server_url: String,
+    display_name: String,
+    has_token: bool,
+    shared_count: usize,
+    unshared: usize,
+}
+
+impl TeamSettingsView {
+    fn new(settings: Option<&TeamSettings>, shared_count: usize, unshared: usize) -> Self {
+        let (server_url, display_name, has_token) = match settings {
+            Some(settings) => (
+                settings.server_url.clone(),
+                settings.display_name.clone(),
+                !settings.token.is_empty(),
+            ),
+            None => (String::new(), String::new(), false),
+        };
+        Self {
+            server_url,
+            display_name,
+            has_token,
+            shared_count,
+            unshared,
+        }
+    }
+}
+
+async fn get_team_settings(State(state): State<AppState>) -> Json<TeamSettingsView> {
+    let stored = state.store.state.lock().await;
+    let shared_count = stored.threads.iter().filter(|thread| thread.shared).count();
+    Json(TeamSettingsView::new(
+        stored.team.as_ref(),
+        shared_count,
+        0,
+    ))
+}
+
+#[derive(Deserialize)]
+struct UpdateTeamSettings {
+    server_url: String,
+    #[serde(default)]
+    token: String,
+    display_name: String,
+}
+
+async fn update_team_settings(
+    State(state): State<AppState>,
+    Json(input): Json<UpdateTeamSettings>,
+) -> std::result::Result<Json<TeamSettingsView>, ApiError> {
+    let server_url = validate_team_server_url(&input.server_url)?;
+    let display_name = input.display_name.trim().to_owned();
+    if display_name.is_empty() || display_name.chars().count() > 200 {
+        return Err(Error::Invalid("Display name must contain 1 to 200 characters.".into()).into());
+    }
+    let mut stored = state.store.state.lock().await;
+    let previous_url = stored
+        .team
+        .as_ref()
+        .and_then(|settings| validate_team_server_url(&settings.server_url).ok());
+    let server_changed = previous_url.as_deref() != Some(server_url.as_str());
+    if input.token.is_empty() && server_changed {
+        return Err(Error::Invalid("Enter the token for the new server".into()).into());
+    }
+    let token = if input.token.is_empty() {
+        match stored.team.as_ref() {
+            Some(settings) => settings.token.clone(),
+            None => String::new(),
+        }
+    } else {
+        input.token
+    };
+    let settings = TeamSettings {
+        server_url,
+        token,
+        display_name,
+    };
+    let unshared = if server_changed {
+        let mut count = 0;
+        for thread in &mut stored.threads {
+            if thread.shared {
+                thread.shared = false;
+                count += 1;
+            }
+        }
+        count
+    } else {
+        0
+    };
+    stored.team = Some(settings.clone());
+    state.store.save(&stored).await?;
+    let shared_count = stored.threads.iter().filter(|thread| thread.shared).count();
+    Ok(Json(TeamSettingsView::new(
+        Some(&settings),
+        shared_count,
+        unshared,
+    )))
+}
+
+fn validate_team_server_url(value: &str) -> Result<String> {
+    let parsed = url::Url::parse(value.trim())
+        .map_err(|_| Error::Invalid("Enter a valid team server URL.".into()))?;
+    let authority = parsed
+        .as_str()
+        .split_once("://")
+        .and_then(|(_, remainder)| remainder.split('/').next());
+    if parsed.host().is_none()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.username() != ""
+        || parsed.password().is_some()
+        || authority.is_some_and(|value| value.contains('@'))
+    {
+        return Err(Error::Invalid(
+            "Team server URLs cannot contain credentials, queries, or fragments.".into(),
+        ));
+    }
+    match (parsed.scheme(), parsed.host()) {
+        ("https", Some(_)) => {}
+        ("http", Some(url::Host::Ipv4(address)))
+            if address.is_loopback()
+                || (address.octets()[0] == 100 && (64..=127).contains(&address.octets()[1])) => {}
+        ("http", Some(url::Host::Ipv6(address))) if address.is_loopback() => {}
+        ("http", Some(url::Host::Domain(host)))
+            if host == "localhost" || host.ends_with(".localhost") => {}
+        _ => {
+            return Err(Error::Invalid(
+                "Team servers must use HTTPS, loopback HTTP, or Tailscale HTTP.".into(),
+            ));
+        }
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
+}
+
+async fn configured_team_settings(store: &Store) -> Result<TeamSettings> {
+    let settings = store
+        .state
+        .lock()
+        .await
+        .team
+        .clone()
+        .ok_or_else(|| Error::Invalid("Configure Team in Settings > Team.".into()))?;
+    validate_configured_team_settings(settings)
+}
+
+fn validate_configured_team_settings(settings: TeamSettings) -> Result<TeamSettings> {
+    if settings.token.is_empty() {
+        return Err(Error::Invalid(
+            "Add a team server token in Settings > Team.".into(),
+        ));
+    }
+    if settings.display_name.trim().is_empty() {
+        return Err(Error::Invalid(
+            "Add a display name in Settings > Team.".into(),
+        ));
+    }
+    Ok(TeamSettings {
+        server_url: validate_team_server_url(&settings.server_url)?,
+        ..settings
+    })
+}
+
+fn team_endpoint(settings: &TeamSettings, path: &str) -> Result<url::Url> {
+    let base = format!("{}/", settings.server_url.trim_end_matches('/'));
+    url::Url::parse(&base)
+        .and_then(|url| url.join(path))
+        .map_err(|_| Error::Invalid("Invalid team server URL.".into()))
+}
+
+async fn team_send(
+    state: &AppState,
+    settings: &TeamSettings,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<reqwest::Response> {
+    let mut request = state
+        .team_client
+        .request(method, team_endpoint(settings, path)?)
+        .bearer_auth(&settings.token);
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|_| Error::Upstream("Team server request failed.".into()))?;
+    match response.status() {
+        status if status.is_success() => Ok(response),
+        reqwest::StatusCode::NOT_FOUND => Err(Error::NotFound("Team thread not found.".into())),
+        reqwest::StatusCode::BAD_REQUEST => {
+            Err(Error::Invalid("Team server rejected the request.".into()))
+        }
+        reqwest::StatusCode::UNAUTHORIZED => Err(Error::Invalid(
+            "Team server rejected the configured token.".into(),
+        )),
+        status => Err(Error::Upstream(format!(
+            "Team server returned HTTP {status}."
+        ))),
+    }
+}
+
+async fn team_json(
+    state: &AppState,
+    settings: &TeamSettings,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value> {
+    team_send(state, settings, method, path, body)
+        .await?
+        .json()
+        .await
+        .map_err(|_| Error::Upstream("Team server returned invalid JSON.".into()))
+}
+
+#[derive(Deserialize)]
+struct TeamTestInput {
+    server_url: String,
+    #[serde(default)]
+    token: String,
+}
+
+async fn test_team_server(
+    State(state): State<AppState>,
+    input: Option<Json<TeamTestInput>>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let settings = if let Some(Json(input)) = input {
+        let server_url = validate_team_server_url(&input.server_url)?;
+        let saved = state.store.state.lock().await.team.clone();
+        let token = if input.token.is_empty() {
+            let saved_settings = saved
+                .as_ref()
+                .filter(|settings| {
+                    validate_team_server_url(&settings.server_url)
+                        .is_ok_and(|url| url == server_url)
+                })
+                .ok_or_else(|| Error::Invalid("Enter the token for the new server".into()))?;
+            saved_settings.token.clone()
+        } else {
+            input.token
+        };
+        if token.is_empty() {
+            return Err(Error::Invalid("Add a team server token in Settings > Team.".into()).into());
+        }
+        TeamSettings {
+            server_url,
+            token,
+            display_name: saved.map_or_else(String::new, |settings| settings.display_name),
+        }
+    } else {
+        configured_team_settings(&state.store).await?
+    };
+    team_json(&state, &settings, reqwest::Method::GET, "v1/threads", None).await?;
+    Ok(Json(json!({"ok":true})))
+}
+
+async fn list_team_threads(
+    State(state): State<AppState>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let settings = configured_team_settings(&state.store).await?;
+    Ok(Json(
+        team_json(&state, &settings, reqwest::Method::GET, "v1/threads", None).await?,
+    ))
+}
+
+async fn get_team_thread(
+    State(state): State<AppState>,
+    PathParam(id): PathParam<String>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    if !crate::team::valid_id(&id) {
+        return Err(Error::Invalid("Invalid team thread ID.".into()).into());
+    }
+    let thread_lock = team_thread_lock(&state, &id).await;
+    let _thread_guard = thread_lock.lock().await;
+    let settings = configured_team_settings(&state.store).await?;
+    Ok(Json(
+        team_json(
+            &state,
+            &settings,
+            reqwest::Method::GET,
+            &format!("v1/threads/{id}"),
+            None,
+        )
+        .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct TeamCommentInput {
+    content: String,
+}
+
+async fn post_team_comment(
+    State(state): State<AppState>,
+    PathParam(id): PathParam<String>,
+    Json(input): Json<TeamCommentInput>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    if !crate::team::valid_id(&id) {
+        return Err(Error::Invalid("Invalid team thread ID.".into()).into());
+    }
+    let thread_lock = team_thread_lock(&state, &id).await;
+    let _thread_guard = thread_lock.lock().await;
+    let settings = configured_team_settings(&state.store).await?;
+    Ok(Json(
+        team_json(
+            &state,
+            &settings,
+            reqwest::Method::POST,
+            &format!("v1/threads/{id}/comments"),
+            Some(json!({"author":settings.display_name,"content":input.content})),
+        )
+        .await?,
+    ))
+}
+
+async fn update_thread_sharing(
+    State(state): State<AppState>,
+    PathParam(id): PathParam<String>,
+    Json(input): Json<ShareThreadInput>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    if !crate::team::valid_id(&id) {
+        return Err(Error::Invalid("Invalid thread ID.".into()).into());
+    }
+    let thread_lock = team_thread_lock(&state, &id).await;
+    let _thread_guard = thread_lock.lock().await;
+    if input.shared {
+        let (settings, thread) = {
+            let mut stored = state.store.state.lock().await;
+            let settings = validate_configured_team_settings(
+                stored
+                    .team
+                    .clone()
+                    .ok_or_else(|| Error::Invalid("Configure Team in Settings > Team.".into()))?,
+            )?;
+            let thread = stored
+                .threads
+                .iter_mut()
+                .find(|thread| thread.id == id)
+                .ok_or_else(|| Error::NotFound("Thread not found.".into()))?;
+            thread.shared = true;
+            let thread = thread.clone();
+            state.store.save(&stored).await?;
+            (settings, thread)
+        };
+        push_team_thread(&state, &settings, &thread).await?;
+    } else {
+        let settings = {
+            let stored = state.store.state.lock().await;
+            if !stored.threads.iter().any(|thread| thread.id == id) {
+                return Err(Error::NotFound("Thread not found.".into()).into());
+            }
+            validate_configured_team_settings(
+                stored
+                    .team
+                    .clone()
+                    .ok_or_else(|| Error::Invalid("Configure Team in Settings > Team.".into()))?,
+            )?
+        };
+        match team_send(
+            &state,
+            &settings,
+            reqwest::Method::DELETE,
+            &format!("v1/threads/{id}"),
+            None,
+        )
+        .await
+        {
+            Ok(_) | Err(Error::NotFound(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let mut stored = state.store.state.lock().await;
+        let thread = stored
+            .threads
+            .iter_mut()
+            .find(|thread| thread.id == id)
+            .ok_or_else(|| Error::NotFound("Thread not found.".into()))?;
+        thread.shared = false;
+        state.store.save(&stored).await?;
+    }
+    Ok(Json(json!({"shared":input.shared})))
+}
+
+#[derive(Deserialize)]
+struct ShareThreadInput {
+    shared: bool,
+}
+
+fn team_thread_payload(thread: &Thread, settings: &TeamSettings) -> Value {
+    let title = thread.title.chars().take(200).collect::<String>();
+    let owner = settings.display_name.chars().take(200).collect::<String>();
+    let base_size = json!({"title":title,"owner":owner,"messages":[]})
+        .to_string()
+        .len();
+    let mut available = TEAM_PAYLOAD_MAX_BYTES.saturating_sub(base_size);
+    let mut eligible = thread
+        .messages
+        .iter()
+        .filter(|message| {
+            (message.role == "user" || message.role == "assistant")
+                && !message.content.trim().is_empty()
+        })
+        .collect::<Vec<_>>();
+    eligible.sort_by_key(|message| message.created_at);
+    let mut messages = Vec::new();
+    for message in eligible.into_iter().rev() {
+        if messages.len() == TEAM_MESSAGE_LIMIT {
+            break;
+        }
+        let author = if message.role == "user" {
+            settings.display_name.clone()
+        } else {
+            let model = message
+                .model
+                .as_deref()
+                .filter(|model| !model.is_empty())
+                .or_else(|| thread.route.first().map(|route| route.model.as_str()));
+            match model {
+                Some(model) => model.to_owned(),
+                None => "Assistant".into(),
+            }
+        };
+        let item = json!({
+            "id":message.id,
+            "role":message.role,
+            "author":author.chars().take(200).collect::<String>(),
+            "content":truncate_team_content(&message.content),
+            "created_at":message.created_at
+        });
+        let item_size = item.to_string().len() + usize::from(!messages.is_empty());
+        if item_size > available {
+            break;
+        }
+        available -= item_size;
+        messages.push(item);
+    }
+    messages.reverse();
+    json!({
+        "title":title,
+        "owner":owner,
+        "messages":messages
+    })
+}
+
+fn truncate_team_content(content: &str) -> String {
+    if content.len() <= TEAM_MESSAGE_MAX_BYTES {
+        return content.to_owned();
+    }
+    let mut boundary = TEAM_MESSAGE_MAX_BYTES - TEAM_MESSAGE_TRUNCATION.len();
+    while !content.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    format!("{}{TEAM_MESSAGE_TRUNCATION}", &content[..boundary])
+}
+
+async fn team_thread_lock(state: &AppState, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = state.team_locks.lock().await;
+    locks
+        .entry(id.to_owned())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+async fn push_shared_team_thread(state: &AppState, id: &str) -> Result<()> {
+    let thread_lock = team_thread_lock(state, id).await;
+    let _thread_guard = thread_lock.lock().await;
+    let (thread, settings) = {
+        let stored = state.store.state.lock().await;
+        let Some(thread) = stored.threads.iter().find(|thread| thread.id == id).cloned() else {
+            return Ok(());
+        };
+        if !thread.shared {
+            return Ok(());
+        }
+        let Some(settings) = stored.team.clone() else {
+            return Ok(());
+        };
+        (thread, validate_configured_team_settings(settings)?)
+    };
+    push_team_thread(state, &settings, &thread).await
+}
+
+fn schedule_team_thread_push(state: &AppState, thread_id: String) {
+    let task_state = state.clone();
+    tokio::spawn(async move {
+        if let Err(error) = push_shared_team_thread(&task_state, &thread_id).await {
+            eprintln!("Team thread push failed for {thread_id}: {error}");
+        }
+    });
+}
+
+async fn push_team_thread(
+    state: &AppState,
+    settings: &TeamSettings,
+    thread: &Thread,
+) -> Result<()> {
+    team_json(
+        state,
+        settings,
+        reqwest::Method::PUT,
+        &format!("v1/threads/{}", thread.id),
+        Some(team_thread_payload(thread, settings)),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn configured_devin_settings(store: &Store) -> Result<DevinSettings> {
+    let settings = store
+        .state
+        .lock()
+        .await
+        .devin
+        .clone()
+        .ok_or_else(|| Error::Invalid("Configure Devin in Settings > Devin.".into()))?;
+    if settings.api_key.is_empty() {
+        return Err(Error::Invalid(
+            "Add a Devin API key in Settings > Devin.".into(),
+        ));
+    }
+    crate::devin::validate_ids(&settings.org_id, &settings.bot_id, &settings.session_id)?;
+    Ok(settings)
+}
+
+#[derive(Deserialize)]
+struct DevinMessagesQuery {
+    after: Option<String>,
+}
+
+async fn get_devin_messages(
+    State(state): State<AppState>,
+    Query(query): Query<DevinMessagesQuery>,
+) -> std::result::Result<Json<crate::devin::Messages>, ApiError> {
+    let settings = configured_devin_settings(&state.store).await?;
+    Ok(Json(
+        crate::devin::list_messages(&settings, query.after.as_deref()).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct DevinMessageInput {
+    message: String,
+}
+
+async fn post_devin_message(
+    State(state): State<AppState>,
+    Json(input): Json<DevinMessageInput>,
+) -> std::result::Result<StatusCode, ApiError> {
+    let settings = configured_devin_settings(&state.store).await?;
+    crate::devin::send_message(&settings, &input.message).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -431,6 +1143,22 @@ async fn patch_provider(
     Json(input): Json<PatchProvider>,
 ) -> std::result::Result<Json<ProviderView>, ApiError> {
     let mut stored = state.store.state.lock().await;
+    if provider::cli_provider(&id).is_some() {
+        if input.name.is_some()
+            || input.base_url.is_some()
+            || input.api_key.is_some()
+            || input.models.is_some()
+            || input.prices.is_some()
+        {
+            return Err(Error::Invalid("Only the enabled state can be changed for a CLI provider.".into()).into());
+        }
+        let view = update_cli_provider(&mut stored.providers, &id, input.enabled)
+            .ok_or_else(|| Error::NotFound("Provider not found.".into()))?;
+        if input.enabled.is_some() {
+            state.store.save(&stored).await?;
+        }
+        return Ok(Json(view));
+    }
     let provider = stored
         .providers
         .iter_mut()
@@ -461,6 +1189,39 @@ async fn patch_provider(
     let view = provider::view(provider);
     state.store.save(&stored).await?;
     Ok(Json(view))
+}
+
+fn update_cli_provider(
+    providers: &mut Vec<Provider>,
+    id: &str,
+    enabled: Option<bool>,
+) -> Option<ProviderView> {
+    let (mut builtin, available) = provider::cli_provider(id)?;
+    if let Some(configured) = providers.iter_mut().find(|provider| provider.id == id) {
+        if let Some(enabled) = enabled {
+            configured.enabled = enabled;
+        }
+        return Some(ProviderView::from_provider(configured, available));
+    }
+    if let Some(enabled) = enabled {
+        builtin.enabled = enabled;
+        providers.push(builtin.clone());
+    }
+    Some(ProviderView::from_provider(&builtin, available))
+}
+
+fn route_provider(providers: &[Provider], id: &str) -> Option<(Provider, bool)> {
+    if let Some(configured) = providers.iter().find(|provider| provider.id == id) {
+        if !configured.enabled {
+            return None;
+        }
+        return if configured.kind == ProviderKind::Cli {
+            provider::cli_provider(id).map(|(_, available)| (configured.clone(), available))
+        } else {
+            Some((configured.clone(), true))
+        };
+    }
+    provider::cli_provider(id)
 }
 
 async fn delete_provider(
@@ -1324,13 +2085,7 @@ async fn compact_thread(
     for entry in &thread.route {
         let candidate = {
             let stored = state.store.state.lock().await;
-            stored
-                .providers
-                .iter()
-                .find(|provider| provider.id == entry.provider_id && provider.enabled)
-                .cloned()
-                .map(|provider| (provider, true))
-                .or_else(|| provider::cli_provider(&entry.provider_id))
+            route_provider(&stored.providers, &entry.provider_id)
         };
         let Some((candidate, available)) = candidate else {
             last_error = format!(
@@ -3338,12 +4093,17 @@ async fn save_done_message(
     };
     current.messages.push(assistant.clone());
     current.updated_at = assistant.created_at;
+    let shared_thread = current.shared;
     if state.store.save(&stored).await.is_err() {
         emit(
             sender,
             json!({ "type": "error", "error": "Could not save the assistant response." }),
         );
         return false;
+    }
+    drop(stored);
+    if shared_thread {
+        schedule_team_thread_push(state, thread_id.to_owned());
     }
     let usage = assistant.usage;
     emit(
@@ -3449,13 +4209,7 @@ async fn run_route(
         }
         let candidate = {
             let stored = state.store.state.lock().await;
-            stored
-                .providers
-                .iter()
-                .find(|provider| provider.id == entry.provider_id && provider.enabled)
-                .cloned()
-                .map(|provider| (provider, true))
-                .or_else(|| provider::cli_provider(&entry.provider_id))
+            route_provider(&stored.providers, &entry.provider_id)
         };
         let Some((candidate, available)) = candidate else {
             let error = "Provider not found or disabled.".to_owned();
@@ -3780,6 +4534,19 @@ mod tests {
         store::{ModelPrice, Provider, Thread},
     };
 
+    #[test]
+    fn cli_provider_toggle_persists_and_controls_route_availability() {
+        let mut providers = Vec::new();
+        assert!(update_cli_provider(&mut providers, "cli:claude", Some(false))
+            .is_some_and(|view| !view.enabled));
+        assert!(route_provider(&providers, "cli:claude").is_none());
+
+        assert!(update_cli_provider(&mut providers, "cli:claude", Some(true))
+            .is_some_and(|view| view.enabled));
+        assert_eq!(providers.len(), 1);
+        assert!(route_provider(&providers, "cli:claude").is_some());
+    }
+
     #[tokio::test]
     async fn fallback_usage_uses_the_provider_that_answered() {
         let directory = tempfile::tempdir().expect("data directory");
@@ -3883,6 +4650,8 @@ mod tests {
         let state = AppState {
             store: store.clone(),
             client: reqwest::Client::new(),
+            team_client: reqwest::Client::new(),
+            team_locks: new_team_thread_locks(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -3918,6 +4687,107 @@ mod tests {
         let voice = store.state.lock().await.voice.clone();
         assert_eq!(voice.provider_id, None);
         assert_eq!(voice.model, "whisper-1");
+    }
+
+    #[tokio::test]
+    async fn devin_settings_mask_and_preserve_or_clear_the_key() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        store.state.lock().await.devin = Some(DevinSettings {
+            api_key: "private-devin-key".into(),
+            org_id: "org-abc".into(),
+            bot_id: "bot-abc".into(),
+            session_id: "devin-xyz".into(),
+        });
+        let app = router(store.clone(), Vec::new()).expect("router");
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/settings/devin")
+                    .header("host", "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let text = String::from_utf8(body.to_vec()).expect("UTF-8");
+        assert!(!text.contains("private-devin-key"));
+        let view: Value = serde_json::from_str(&text).expect("settings response");
+        assert_eq!(view["org_id"], "org-abc");
+        assert_eq!(view["bot_id"], "bot-abc");
+        assert_eq!(view["session_id"], "devin-xyz");
+        assert_eq!(view["has_key"], true);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/settings/devin")
+                    .header("host", "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"org_id":"org-abc","bot_id":"bot-abc","session_id":""}"#,
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            store
+                .state
+                .lock()
+                .await
+                .devin
+                .as_ref()
+                .map(|settings| settings.api_key.as_str()),
+            Some("private-devin-key")
+        );
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/settings/devin")
+                    .header("host", "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"org_id":"org-abc","bot_id":"bot-abc","session_id":"","api_key":""}"#,
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            store
+                .state
+                .lock()
+                .await
+                .devin
+                .as_ref()
+                .is_some_and(|settings| settings.api_key.is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn conversation_changed_response_has_a_distinct_code() {
+        let response = ApiError(Error::ConversationChanged).into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let value: Value = serde_json::from_slice(&body).expect("error response");
+        assert_eq!(value["code"], "conversation_changed");
+        assert_eq!(
+            value["error"],
+            "Capri's conversation changed — paste the new session ID in Settings > Devin."
+        );
     }
 
     #[test]
@@ -4036,6 +4906,8 @@ mod tests {
             .with_state(AppState {
                 store: store.clone(),
                 client: reqwest::Client::new(),
+                team_client: reqwest::Client::new(),
+                team_locks: new_team_thread_locks(),
                 running,
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -4140,6 +5012,8 @@ mod tests {
             .with_state(AppState {
                 store: store.clone(),
                 client: reqwest::Client::new(),
+                team_client: reqwest::Client::new(),
+                team_locks: new_team_thread_locks(),
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -4302,6 +5176,8 @@ mod tests {
             AppState {
                 store: store.clone(),
                 client: reqwest::Client::new(),
+                team_client: reqwest::Client::new(),
+                team_locks: new_team_thread_locks(),
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -4433,6 +5309,8 @@ data: [DONE]
             AppState {
                 store: store.clone(),
                 client: reqwest::Client::new(),
+                team_client: reqwest::Client::new(),
+                team_locks: new_team_thread_locks(),
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::clone(&approvals),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -4574,6 +5452,8 @@ data: [DONE]
             AppState {
                 store: store.clone(),
                 client: reqwest::Client::new(),
+                team_client: reqwest::Client::new(),
+                team_locks: new_team_thread_locks(),
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -4806,6 +5686,441 @@ data: [DONE]
             kind: None,
             created_at: now_ms(),
         }
+    }
+
+    #[test]
+    fn team_urls_allow_https_loopback_and_tailscale_only() {
+        assert!(validate_team_server_url("https://team.example/path").is_ok());
+        assert!(validate_team_server_url("http://127.0.0.1:8790").is_ok());
+        assert!(validate_team_server_url("http://[::1]:8790").is_ok());
+        assert!(validate_team_server_url("http://100.64.0.1:8790").is_ok());
+        assert!(validate_team_server_url("http://192.168.1.10:8790").is_err());
+        assert!(validate_team_server_url("https://user:pass@team.example").is_err());
+    }
+
+    #[tokio::test]
+    async fn team_settings_never_return_the_token_and_empty_updates_preserve_it() {
+        let directory = tempfile::tempdir().expect("team settings data");
+        let store = Store::open(directory.path()).await.expect("store");
+        let app = router(store, Vec::new()).expect("router");
+        let saved = api_request(
+            app.clone(),
+            "PUT",
+            "/api/team/settings",
+            Some(json!({
+                "server_url":"https://team.example",
+                "token":"team-secret-token",
+                "display_name":"Jaden"
+            })),
+        )
+        .await;
+        let saved: Value =
+            serde_json::from_str(&response_text(saved).await).expect("saved settings");
+        assert_eq!(saved["has_token"], true);
+        assert!(saved.get("token").is_none());
+
+        let updated = api_request(
+            app.clone(),
+            "PUT",
+            "/api/team/settings",
+            Some(json!({
+                "server_url":"https://team.example",
+                "token":"",
+                "display_name":"Jaden K."
+            })),
+        )
+        .await;
+        assert_eq!(updated.status(), StatusCode::OK);
+        let settings = api_request(app, "GET", "/api/team/settings", None).await;
+        let settings: Value =
+            serde_json::from_str(&response_text(settings).await).expect("settings");
+        assert_eq!(settings["display_name"], "Jaden K.");
+        assert_eq!(settings["has_token"], true);
+        assert!(settings.get("token").is_none());
+    }
+
+    #[test]
+    fn team_transcript_payload_excludes_private_message_fields_and_paths() {
+        let mut thread = Thread::new(
+            "Review".into(),
+            Some("/private/project".into()),
+            vec![RouteEntry {
+                provider_id: "private-provider".into(),
+                model: "model-name".into(),
+            }],
+        );
+        thread.messages.push(StoredMessage {
+            id: "assistant-1".into(),
+            role: "assistant".into(),
+            content: "Answer".into(),
+            provider_id: Some("private-provider-id".into()),
+            provider_name: Some("private provider".into()),
+            model: Some("model-name".into()),
+            duration_ms: Some(10),
+            notes: vec!["private note".into()],
+            tools: vec![crate::store::ToolRun {
+                id: "tool".into(),
+                name: "read_file".into(),
+                args: json!({"path":"/private/project/file"}),
+                ok: true,
+                output: "private output".into(),
+            }],
+            usage: Some(crate::store::Usage {
+                input: 1,
+                output: 2,
+                ..Default::default()
+            }),
+            attachments: vec!["/private/attachment".into()],
+            images: vec![Image {
+                media_type: "image/png".into(),
+                data: "private image data".into(),
+            }],
+            changes: vec![crate::store::FileChange {
+                path: "/private/project/file".into(),
+                before: None,
+                after: "private diff".into(),
+            }],
+            kind: None,
+            created_at: 10,
+        });
+        let settings = TeamSettings {
+            server_url: "https://team.example".into(),
+            token: "private-token".into(),
+            display_name: "Jaden".into(),
+        };
+        let payload = team_thread_payload(&thread, &settings);
+        let message = payload["messages"][0].as_object().expect("message payload");
+        let mut keys = message.keys().map(String::as_str).collect::<Vec<_>>();
+        keys.sort_unstable();
+        assert_eq!(keys, ["author", "content", "created_at", "id", "role"]);
+        let serialized = payload.to_string();
+        for private in [
+            "/private/project",
+            "private-provider-id",
+            "private note",
+            "private output",
+            "private image data",
+            "private diff",
+            "private-token",
+        ] {
+            assert!(!serialized.contains(private));
+        }
+        assert_eq!(payload["messages"][0]["author"], "model-name");
+    }
+
+    #[test]
+    fn team_payload_is_bounded_and_keeps_the_newest_messages() {
+        let mut thread = Thread::new("Review".into(), None, Vec::new());
+        let large_content = "é".repeat(40_000);
+        let normal_content = "x".repeat(2_000);
+        for index in 0..2_200 {
+            thread.messages.push(stored_message(
+                &format!("message-{index}"),
+                "user",
+                if index == 2_199 {
+                    &large_content
+                } else {
+                    &normal_content
+                },
+            ));
+            thread.messages.last_mut().expect("message").created_at = index;
+        }
+        let settings = TeamSettings {
+            server_url: "https://team.example".into(),
+            token: "token".into(),
+            display_name: "Jaden".into(),
+        };
+        let payload = team_thread_payload(&thread, &settings);
+        let serialized = payload.to_string();
+        let messages = payload["messages"].as_array().expect("messages");
+        assert!(serialized.len() <= TEAM_PAYLOAD_MAX_BYTES);
+        assert!(messages.len() <= TEAM_MESSAGE_LIMIT);
+        assert_eq!(messages.last().expect("newest")["id"], "message-2199");
+        assert!(messages.last().expect("newest")["content"]
+            .as_str()
+            .expect("content")
+            .ends_with(TEAM_MESSAGE_TRUNCATION));
+        assert!(messages.iter().all(|message| {
+            message["content"].as_str().expect("content").len() < 64 * 1024
+        }));
+    }
+
+    #[derive(Clone)]
+    struct FakeTeamServer {
+        token: String,
+        threads: Arc<tokio::sync::Mutex<HashSet<String>>>,
+        fail_delete: Arc<AtomicBool>,
+    }
+
+    fn fake_team_authorized(state: &FakeTeamServer, headers: &axum::http::HeaderMap) -> bool {
+        let expected = format!("Bearer {}", state.token);
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            == Some(expected.as_str())
+    }
+
+    async fn fake_team_list(
+        State(state): State<FakeTeamServer>,
+        headers: axum::http::HeaderMap,
+    ) -> Response {
+        if !fake_team_authorized(&state, &headers) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        Json(json!({"threads":[]})).into_response()
+    }
+
+    async fn fake_team_put(
+        State(state): State<FakeTeamServer>,
+        PathParam(id): PathParam<String>,
+        headers: axum::http::HeaderMap,
+        Json(_payload): Json<Value>,
+    ) -> Response {
+        if !fake_team_authorized(&state, &headers) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        state.threads.lock().await.insert(id);
+        Json(json!({"ok":true})).into_response()
+    }
+
+    async fn fake_team_delete(
+        State(state): State<FakeTeamServer>,
+        PathParam(id): PathParam<String>,
+        headers: axum::http::HeaderMap,
+    ) -> StatusCode {
+        if !fake_team_authorized(&state, &headers) {
+            return StatusCode::UNAUTHORIZED;
+        }
+        if state.fail_delete.load(Ordering::SeqCst) {
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        }
+        if state.threads.lock().await.remove(&id) {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::NOT_FOUND
+        }
+    }
+
+    async fn fake_team_server(
+        token: &str,
+        threads: &[&str],
+        fail_delete: bool,
+    ) -> (String, FakeTeamServer) {
+        let state = FakeTeamServer {
+            token: token.to_owned(),
+            threads: Arc::new(tokio::sync::Mutex::new(
+                threads.iter().map(|id| (*id).to_owned()).collect(),
+            )),
+            fail_delete: Arc::new(AtomicBool::new(fail_delete)),
+        };
+        let app = Router::new()
+            .route("/v1/threads", get(fake_team_list))
+            .route(
+                "/v1/threads/{id}",
+                axum::routing::put(fake_team_put).delete(fake_team_delete),
+            )
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("team listener");
+        let address = listener.local_addr().expect("team address");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("team server");
+        });
+        (format!("http://{address}"), state)
+    }
+
+    #[tokio::test]
+    async fn team_settings_require_a_new_token_and_clear_sharing_on_server_change() {
+        let directory = tempfile::tempdir().expect("team settings data");
+        let store = Store::open(directory.path()).await.expect("store");
+        {
+            let mut stored = store.state.lock().await;
+            stored.team = Some(TeamSettings {
+                server_url: "https://old.example".into(),
+                token: "old-token".into(),
+                display_name: "Jaden".into(),
+            });
+            let mut thread = Thread::new("Review".into(), None, Vec::new());
+            thread.id = "thread".into();
+            thread.shared = true;
+            stored.threads.push(thread);
+            store.save(&stored).await.expect("save fixture");
+        }
+        let app = router(store.clone(), Vec::new()).expect("router");
+        let before = api_request(app.clone(), "GET", "/api/team/settings", None).await;
+        let before: Value =
+            serde_json::from_str(&response_text(before).await).expect("settings before update");
+        assert_eq!(before["shared_count"], 1);
+
+        let missing_token = api_request(
+            app.clone(),
+            "PUT",
+            "/api/team/settings",
+            Some(json!({
+                "server_url":"https://new.example/",
+                "token":"",
+                "display_name":"Jaden"
+            })),
+        )
+        .await;
+        assert_eq!(missing_token.status(), StatusCode::BAD_REQUEST);
+        let body: Value = serde_json::from_str(&response_text(missing_token).await).expect("error");
+        assert_eq!(body["error"], "Enter the token for the new server");
+
+        let saved = api_request(
+            app,
+            "PUT",
+            "/api/team/settings",
+            Some(json!({
+                "server_url":"https://new.example",
+                "token":"new-token",
+                "display_name":"Jaden"
+            })),
+        )
+        .await;
+        assert_eq!(saved.status(), StatusCode::OK);
+        let saved: Value =
+            serde_json::from_str(&response_text(saved).await).expect("saved settings");
+        assert_eq!(saved["unshared"], 1);
+        assert_eq!(saved["shared_count"], 0);
+        let stored = store.state.lock().await;
+        assert_eq!(stored.team.as_ref().unwrap().server_url, "https://new.example");
+        assert!(!stored.threads[0].shared);
+    }
+
+    #[tokio::test]
+    async fn team_test_uses_form_values_and_only_reuses_a_token_for_the_saved_url() {
+        let (old_url, _) = fake_team_server("old-token", &[], false).await;
+        let (new_url, _) = fake_team_server("new-token", &[], false).await;
+        let directory = tempfile::tempdir().expect("team test data");
+        let store = Store::open(directory.path()).await.expect("store");
+        store.state.lock().await.team = Some(TeamSettings {
+            server_url: old_url.clone(),
+            token: "old-token".into(),
+            display_name: "Jaden".into(),
+        });
+        let app = router(store, Vec::new()).expect("router");
+
+        let form = api_request(
+            app.clone(),
+            "POST",
+            "/api/team/test",
+            Some(json!({"server_url":new_url,"token":"new-token"})),
+        )
+        .await;
+        assert_eq!(form.status(), StatusCode::OK);
+        let same_saved_url = api_request(
+            app.clone(),
+            "POST",
+            "/api/team/test",
+            Some(json!({"server_url":format!("{old_url}/"),"token":""})),
+        )
+        .await;
+        assert_eq!(same_saved_url.status(), StatusCode::OK);
+        let changed_without_token = api_request(
+            app.clone(),
+            "POST",
+            "/api/team/test",
+            Some(json!({"server_url":new_url,"token":""})),
+        )
+        .await;
+        assert_eq!(changed_without_token.status(), StatusCode::BAD_REQUEST);
+        let saved_settings = api_request(app, "POST", "/api/team/test", None).await;
+        assert_eq!(saved_settings.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn queued_push_after_unshare_does_not_recreate_the_remote_thread() {
+        let (server_url, remote) = fake_team_server("team-token", &["thread"], false).await;
+        let directory = tempfile::tempdir().expect("team data");
+        let store = Store::open(directory.path()).await.expect("store");
+        {
+            let mut stored = store.state.lock().await;
+            stored.team = Some(TeamSettings {
+                server_url,
+                token: "team-token".into(),
+                display_name: "Jaden".into(),
+            });
+            let mut thread = Thread::new("Review".into(), None, Vec::new());
+            thread.id = "thread".into();
+            thread.shared = true;
+            stored.threads.push(thread);
+            store.save(&stored).await.expect("save fixture");
+        }
+        let state = AppState::test(store.clone());
+        let app = router_with_state(state.clone(), Vec::new()).expect("router");
+        let lock = team_thread_lock(&state, "thread").await;
+        let guard = lock.lock().await;
+        let mut unshare = tokio::spawn(async move {
+            api_request(app, "PUT", "/api/threads/thread/share", Some(json!({"shared":false})))
+                .await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut unshare)
+                .await
+                .is_err()
+        );
+        let push_state = state.clone();
+        let mut push = tokio::spawn(async move {
+            push_shared_team_thread(&push_state, "thread").await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut push)
+                .await
+                .is_err()
+        );
+        drop(guard);
+        let response = tokio::time::timeout(Duration::from_secs(2), unshare)
+            .await
+            .expect("unshare timeout")
+            .expect("unshare task");
+        assert_eq!(response.status(), StatusCode::OK);
+        let missing_remote = api_request(
+            router_with_state(state.clone(), Vec::new()).expect("router"),
+            "PUT",
+            "/api/threads/thread/share",
+            Some(json!({"shared":false})),
+        )
+        .await;
+        assert_eq!(missing_remote.status(), StatusCode::OK);
+        tokio::time::timeout(Duration::from_secs(2), push)
+            .await
+            .expect("push timeout")
+            .expect("push task")
+            .expect("push");
+        assert!(!remote.threads.lock().await.contains("thread"));
+        assert!(!store.state.lock().await.threads[0].shared);
+    }
+
+    #[tokio::test]
+    async fn failed_team_delete_keeps_the_local_thread_shared() {
+        let (server_url, _) = fake_team_server("team-token", &["thread"], true).await;
+        let directory = tempfile::tempdir().expect("team data");
+        let store = Store::open(directory.path()).await.expect("store");
+        {
+            let mut stored = store.state.lock().await;
+            stored.team = Some(TeamSettings {
+                server_url,
+                token: "team-token".into(),
+                display_name: "Jaden".into(),
+            });
+            let mut thread = Thread::new("Review".into(), None, Vec::new());
+            thread.id = "thread".into();
+            thread.shared = true;
+            stored.threads.push(thread);
+            store.save(&stored).await.expect("save fixture");
+        }
+        let app = router(store.clone(), Vec::new()).expect("router");
+        let response = api_request(
+            app,
+            "PUT",
+            "/api/threads/thread/share",
+            Some(json!({"shared":false})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(store.state.lock().await.threads[0].shared);
     }
 
     async fn api_request(app: Router, method: &str, uri: &str, body: Option<Value>) -> Response {
@@ -5252,6 +6567,8 @@ data: [DONE]
         let state = AppState {
             store,
             client: reqwest::Client::new(),
+            team_client: reqwest::Client::new(),
+            team_locks: new_team_thread_locks(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -5332,6 +6649,8 @@ data: [DONE]
         let state = AppState {
             store: store.clone(),
             client: reqwest::Client::new(),
+            team_client: reqwest::Client::new(),
+            team_locks: new_team_thread_locks(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -5555,6 +6874,8 @@ data: [DONE]
         let state = AppState {
             store: store.clone(),
             client: reqwest::Client::new(),
+            team_client: reqwest::Client::new(),
+            team_locks: new_team_thread_locks(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -5717,6 +7038,8 @@ data: [DONE]
         let state = AppState {
             store: store.clone(),
             client: reqwest::Client::new(),
+            team_client: reqwest::Client::new(),
+            team_locks: new_team_thread_locks(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -5865,6 +7188,8 @@ data: [DONE]
         let state = AppState {
             store: store.clone(),
             client: reqwest::Client::new(),
+            team_client: reqwest::Client::new(),
+            team_locks: new_team_thread_locks(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -6044,6 +7369,8 @@ data: [DONE]
         let state = AppState {
             store: store.clone(),
             client: reqwest::Client::new(),
+            team_client: reqwest::Client::new(),
+            team_locks: new_team_thread_locks(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -6111,6 +7438,8 @@ data: [DONE]
         let state = AppState {
             store: store.clone(),
             client: reqwest::Client::new(),
+            team_client: reqwest::Client::new(),
+            team_locks: new_team_thread_locks(),
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),

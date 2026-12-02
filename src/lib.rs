@@ -4,12 +4,17 @@ pub mod automation;
 pub mod bridge;
 pub mod command_path;
 pub mod checkpoint;
+pub mod devin;
 pub mod git;
 pub mod mcp;
+pub mod ollama;
 pub mod plugin;
+pub mod plugin_store;
 pub mod provider;
+pub mod review;
 pub mod server;
 pub mod store;
+pub mod team;
 pub mod voice;
 
 #[derive(Debug, thiserror::Error)]
@@ -22,6 +27,8 @@ pub enum Error {
     Busy(String),
     #[error("{0}")]
     Upstream(String),
+    #[error("Capri's conversation changed — paste the new session ID in Settings > Devin.")]
+    ConversationChanged,
     #[error("{message}")]
     ProviderStatus { status: u16, message: String },
     #[error("{0}")]

@@ -17,6 +17,7 @@ import { StatusGlyph } from "./StatusGlyph";
 import { TerminalToggle } from "../chat/parts/TerminalToggle";
 import { slots } from "../features";
 import { ThreadReview } from "./ThreadReview";
+import { TeamShareToggle } from "../team/TeamShareToggle";
 
 export function ThreadChat({ bot, thread, hideHeader = false }: { bot: Bot; thread: string; hideHeader?: boolean }) {
   const s = useStore();
@@ -59,6 +60,7 @@ export function ThreadChat({ bot, thread, hideHeader = false }: { bot: Bot; thre
           <button type="button" aria-pressed={reviewMode} onClick={() => s.setReviewMode(bot.name, thread, true)}>{t("review.review")}</button>
         </div>}
         <div className="head-right">
+          {row && <TeamShareToggle threadId={thread} shared={!!row.shared} />}
           <ContextMeter bot={bot} compact />
           {s.ui.look.layout === "codex" && <TerminalToggle />}
         </div>
