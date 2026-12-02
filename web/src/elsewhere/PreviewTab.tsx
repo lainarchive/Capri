@@ -3,6 +3,7 @@ import { capriApi, capriApiRaw, openCapriExternal } from "../lib/capriApi";
 import { previewStorageKey, savePreviewUrl } from "../threads/preview";
 import type { Bot } from "../lib/protocol";
 import { useStore } from "../state/store";
+import { IconButton, Spinner } from "../ui";
 import "./preview.css";
 
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
@@ -25,6 +26,16 @@ function externalUrl(value: string): boolean {
   }
 }
 
+function PreviewIcon({ kind }: { kind: "reload" | "external" | "edit" | "preview" }) {
+  const paths = {
+    reload: <><path d="M20 7v5h-5" /><path d="M20 12a8 8 0 1 1-2.34-5.66L20 9" /></>,
+    external: <><path d="M14 4h6v6" /><path d="m20 4-9 9" /><path d="M18 13v6a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h6" /></>,
+    edit: <><path d="m14 5 5 5" /><path d="M4 20l4.5-1 10-10a2.12 2.12 0 0 0-3-3l-10 10L4 20Z" /></>,
+    preview: <><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z" /><circle cx="12" cy="12" r="2.5" /></>,
+  };
+  return <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden>{paths[kind]}</svg>;
+}
+
 export function PreviewTab({ bot }: { bot: Bot }) {
   const s = useStore();
   const thread = s.ui.thread;
@@ -37,18 +48,27 @@ export function PreviewTab({ bot }: { bot: Bot }) {
   const [content, setContent] = useState("");
   const [reload, setReload] = useState(0);
   const [frameError, setFrameError] = useState(false);
+  const [loading, setLoading] = useState(false);
   const projectPath = !/^https?:\/\//i.test(url);
   const desktop = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
   useEffect(() => {
-    if (!key) return;
+    if (!key) {
+      setSource("");
+      return;
+    }
     const saved = localStorage.getItem(key) ?? "";
     setUrl(saved);
     setSource("");
   }, [key]);
 
   useEffect(() => {
-    if (!url || !thread) return;
+    if (!url || !thread) {
+      setSource("");
+      setContentType("");
+      setLoading(false);
+      return;
+    }
     let live = true;
     let objectUrl: string | null = null;
     setError("");
@@ -57,15 +77,18 @@ export function PreviewTab({ bot }: { bot: Bot }) {
     setContentType("");
     setContent("");
     setEditing(false);
+    setLoading(false);
     if (/^https?:\/\//i.test(url)) {
       if (!localUrl(url) || (!desktop && localUrl(url))) {
         setSource("");
         return () => {};
       }
+      setLoading(true);
       setSource(url);
       setContentType("text/html");
       return () => {};
     }
+    setLoading(true);
     void capriApiRaw(`/api/threads/${encodeURIComponent(thread)}/raw?path=${encodeURIComponent(url)}`)
       .then(({ bytes, contentType: type }) => {
         if (!live) return;
@@ -74,7 +97,11 @@ export function PreviewTab({ bot }: { bot: Bot }) {
         setSource(objectUrl);
         if (type.startsWith("text/") || type === "application/json") setContent(new TextDecoder().decode(bytes));
       })
-      .catch((reason: unknown) => live && setError(reason instanceof Error ? reason.message : String(reason)));
+      .catch((reason: unknown) => {
+        if (!live) return;
+        setLoading(false);
+        setError(reason instanceof Error ? reason.message : String(reason));
+      });
     return () => {
       live = false;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
@@ -84,7 +111,7 @@ export function PreviewTab({ bot }: { bot: Bot }) {
   const submit = (event: FormEvent) => {
     event.preventDefault();
     const value = url.trim();
-    if (!/^https?:\/\//i.test(value) && !value) return;
+    if (!value) return;
     if (thread) savePreviewUrl(bot.name, thread, value);
     setUrl(value);
   };
@@ -108,19 +135,29 @@ export function PreviewTab({ bot }: { bot: Bot }) {
   return (
     <section className="preview-tab" data-testid="preview-tab">
       <form className="preview-bar" onSubmit={submit}>
-        <input aria-label="Preview URL or project path" value={url} onChange={(event) => setUrl(event.target.value)} placeholder="URL or project file path" />
-        <button type="submit" className="ui-btn">Open</button>
-        {source && <button type="button" className="ui-btn" onClick={() => setReload((value) => value + 1)}>Reload</button>}
-        {externalUrl(url) && <button type="button" className="ui-btn" onClick={() => openCapriExternal(url)}>Open externally</button>}
-        {contentType === "application/pdf" && source && <button type="button" className="ui-btn" onClick={openExternally}>Open externally</button>}
-        {editable && <button type="button" className="ui-btn" onClick={() => setEditing((value) => !value)}>{editing ? "Preview" : "Edit"}</button>}
-        {editing && <button type="button" className="ui-btn" onClick={() => void save()}>Save</button>}
+        <input className="bots-q preview-url" aria-label="Preview URL or project path" value={url} onChange={(event) => setUrl(event.target.value)} placeholder="URL or project file path" />
+        <button type="submit" className="st-btn">Open</button>
+        {source && <IconButton label="Reload" onClick={() => setReload((value) => value + 1)}><PreviewIcon kind="reload" /></IconButton>}
+        {externalUrl(url) && <IconButton label="Open externally" onClick={() => openCapriExternal(url)}><PreviewIcon kind="external" /></IconButton>}
+        {contentType === "application/pdf" && source && <IconButton label="Open PDF externally" onClick={openExternally}><PreviewIcon kind="external" /></IconButton>}
+        {editable && <IconButton label={editing ? "Preview" : "Edit"} onClick={() => setEditing((value) => !value)}><PreviewIcon kind={editing ? "preview" : "edit"} /></IconButton>}
+        {editing && <button type="button" className="st-btn primary preview-save" onClick={() => void save()}>Save</button>}
       </form>
       {!desktop && /^https?:\/\//i.test(url) && localUrl(url) && <p className="preview-note">Dev server previews work in the desktop app.</p>}
-      {error && <p role="alert" className="preview-error">{error}</p>}
-      {editing ? <textarea className="preview-editor" value={content} onChange={(event) => setContent(event.target.value)} /> :
-        source && <iframe title="Project preview" src={source} sandbox={contentType.startsWith("text/html") ? "allow-scripts" : undefined} onError={() => setFrameError(true)} />}
-      {frameError && <p role="alert" className="preview-error">This preview could not be rendered.</p>}
+      {editing ? (
+        <div className="preview-frame">
+          {error && <p role="alert" className="preview-error">{error}</p>}
+          <textarea className="preview-editor" spellCheck={false} value={content} onChange={(event) => setContent(event.target.value)} />
+        </div>
+      ) : (
+        <div className="preview-frame" data-testid="preview-frame">
+          {source ? <iframe title="Project preview" src={source} sandbox={contentType.startsWith("text/html") ? "allow-scripts" : undefined} onLoad={() => { setLoading(false); setFrameError(false); }} onError={() => { setLoading(false); setFrameError(true); }} /> : null}
+          {loading && <div className="preview-loading"><Spinner size={16} /><span>Loading…</span></div>}
+          {error && <p role="alert" className="preview-error">{error}</p>}
+          {frameError && <p role="alert" className="preview-error">This preview could not be rendered. Open it externally instead.</p>}
+          {!source && !loading && !error && !frameError && <div className="preview-empty">{url ? "Use Open externally for non-local URLs." : "Enter a URL or project file path."}</div>}
+        </div>
+      )}
     </section>
   );
 }
