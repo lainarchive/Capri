@@ -35,6 +35,14 @@ export function isPreviewImage(contentType: string) {
   return contentType.startsWith("image/");
 }
 
+export function decodePreviewText(bytes: Uint8Array): string | null {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
 function PreviewIcon({ kind }: { kind: "reload" | "external" | "edit" | "preview" }) {
   const paths = {
     reload: <><path d="M20 7v5h-5" /><path d="M20 12a8 8 0 1 1-2.34-5.66L20 9" /></>,
@@ -56,6 +64,7 @@ export function PreviewTab({ bot }: { bot: Bot }) {
   const [editing, setEditing] = useState(false);
   const [content, setContent] = useState("");
   const [etag, setEtag] = useState("");
+  const [validText, setValidText] = useState(false);
   const [reload, setReload] = useState(0);
   const [frameError, setFrameError] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -87,6 +96,7 @@ export function PreviewTab({ bot }: { bot: Bot }) {
     setContentType("");
     setContent("");
     setEtag("");
+    setValidText(false);
     setEditing(false);
     setLoading(false);
     if (/^https?:\/\//i.test(url)) {
@@ -101,13 +111,21 @@ export function PreviewTab({ bot }: { bot: Bot }) {
     }
     setLoading(true);
     void capriApiRaw(`/api/threads/${encodeURIComponent(thread)}/raw?path=${encodeURIComponent(url)}`)
-      .then(({ bytes, contentType: type, etag: fileEtag }) => {
+      .then(async ({ bytes, contentType: type, etag: fileEtag }) => {
         if (!live) return;
         setContentType(type);
         setEtag(fileEtag ?? "");
         objectUrl = URL.createObjectURL(new Blob([bytes], { type }));
         setSource(objectUrl);
-        if (type.startsWith("text/") || type === "application/json") setContent(new TextDecoder().decode(bytes));
+        if (type.startsWith("text/") || type === "application/json") {
+          const text = decodePreviewText(bytes);
+          if (text === null) {
+            setError("This file is not valid UTF-8 and can only be previewed.");
+          } else {
+            setContent(text);
+            setValidText(true);
+          }
+        }
       })
       .catch((reason: unknown) => {
         if (!live) return;
@@ -150,7 +168,7 @@ export function PreviewTab({ bot }: { bot: Bot }) {
     if (source.startsWith("blob:")) window.open(source, "_blank", "noopener,noreferrer");
     else openCapriExternal(url);
   };
-  const editable = projectPath && /^(text\/|application\/json)/.test(contentType);
+  const editable = projectPath && validText && /^(text\/|application\/json)/.test(contentType);
   const sandbox = previewSandbox(projectPath, contentType);
   return (
     <section className="preview-tab" data-testid="preview-tab">
