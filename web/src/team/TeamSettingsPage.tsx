@@ -15,6 +15,10 @@ export async function saveTeamSettings(server_url: string, token: string, displa
   return saved;
 }
 
+export function testTeamSettings(server_url: string, token: string) {
+  return capriApi("POST", "/api/team/test", { server_url, token });
+}
+
 export function TeamSettingsPage() {
   const [settings, setSettings] = useState(EMPTY);
   const [token, setToken] = useState("");
@@ -56,7 +60,7 @@ export function TeamSettingsPage() {
     setStatus("");
     setError("");
     try {
-      await capriApi("POST", "/api/team/test");
+      await testTeamSettings(settings.server_url, token);
       setStatus("Connection successful.");
     } catch (reason) {
       setError(String(reason));
@@ -103,7 +107,7 @@ export function TeamSettingsPage() {
         </div>
         <div className="team-settings-actions">
           <button className="st-btn" type="submit" disabled={busy}>Save</button>
-          <button className="st-btn" type="button" disabled={busy || !settings.has_token} onClick={() => void test()}>Test</button>
+          <button className="st-btn" type="button" disabled={busy || (!settings.has_token && !token)} onClick={() => void test()}>Test</button>
           {busy && <span role="status">Working…</span>}
           {status && <span role="status">{status}</span>}
           {error && <span role="alert">{error}</span>}

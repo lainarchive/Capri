@@ -18,13 +18,32 @@ export function TeamShareToggle({
   threadId: string;
   shared: boolean;
 }) {
+  return <TeamShareToggleForThread key={threadId} threadId={threadId} shared={shared} />;
+}
+
+export function teamShareChecked(
+  optimistic: { threadId: string; shared: boolean } | null,
+  threadId: string,
+  shared: boolean,
+): boolean {
+  return optimistic?.threadId === threadId ? optimistic.shared : shared;
+}
+
+function TeamShareToggleForThread({
+  threadId,
+  shared,
+}: {
+  threadId: string;
+  shared: boolean;
+}) {
   const [visible, setVisible] = useState(false);
-  const [checked, setChecked] = useState(shared);
+  const [optimistic, setOptimistic] = useState<{ threadId: string; shared: boolean } | null>(null);
+  const checked = teamShareChecked(optimistic, threadId, shared);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
-    setChecked(shared);
+    setOptimistic(null);
   }, [shared]);
 
   useEffect(() => {
@@ -46,10 +65,12 @@ export function TeamShareToggle({
     if (busy) return;
     setBusy(true);
     setError("");
+    setOptimistic({ threadId, shared: next });
     try {
       const result = await setThreadShared(threadId, next);
-      setChecked(result.shared);
+      setOptimistic({ threadId, shared: result.shared });
     } catch (reason) {
+      setOptimistic(null);
       setError(String(reason));
     } finally {
       setBusy(false);
