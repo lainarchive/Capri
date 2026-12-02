@@ -32,7 +32,11 @@ pub enum Error {
     #[error("Capri's conversation changed — paste the new session ID in Settings > Devin.")]
     ConversationChanged,
     #[error("{message}")]
-    ProviderStatus { status: u16, message: String },
+    ProviderStatus {
+        status: u16,
+        message: String,
+        retry_after: Option<String>,
+    },
     #[error("{0}")]
     Io(#[from] std::io::Error),
     #[error("The provider request failed.")]

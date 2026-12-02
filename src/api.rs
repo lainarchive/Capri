@@ -3,8 +3,11 @@ use std::{
     convert::Infallible,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
 };
 
 use axum::{
@@ -66,6 +69,7 @@ pub struct AppState {
     running: Arc<Mutex<HashMap<String, CancellationToken>>>,
     pub(crate) approvals: ApprovalMap,
     pub(crate) session_auto_approve: Arc<tokio::sync::Mutex<HashSet<String>>>,
+    pub(crate) cooldowns: Arc<tokio::sync::Mutex<HashMap<String, u64>>>,
     clarifications: ClarificationMap,
 }
 
@@ -129,6 +133,7 @@ impl AppState {
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         })
     }
@@ -167,6 +172,7 @@ impl AppState {
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
@@ -289,6 +295,7 @@ pub(crate) fn router_with_state(state: AppState, allowed_hosts: Vec<String>) -> 
         .route("/bridge", get(crate::bridge::upgrade))
         .route("/api/health", get(health))
         .route("/api/providers", get(list_providers).post(create_provider))
+        .route("/api/pools", get(get_pools))
         .route("/api/local-providers", get(local_providers))
         .route(
             "/api/local-providers/{id}/connect",
@@ -620,6 +627,65 @@ async fn list_providers(State(state): State<AppState>) -> Json<Vec<ProviderView>
     }),
     );
     Json(views)
+}
+
+async fn get_pools(State(state): State<AppState>) -> Json<Value> {
+    let stored = state.store.state.lock().await;
+    let cooldowns = state.cooldowns.lock().await.clone();
+    let now = now_ms();
+    let mut pools: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for provider in &stored.providers {
+        let Some(pool) = provider.pool.as_deref().filter(|pool| !pool.trim().is_empty()) else {
+            continue;
+        };
+        let five_hour_tokens = stored
+            .usage_ledger
+            .iter()
+            .filter(|mark| mark.provider_id == provider.id && mark.at_ms >= now.saturating_sub(5 * 60 * 60 * 1000))
+            .map(|mark| mark.tokens)
+            .sum::<u64>();
+        let weekly_tokens = stored
+            .usage_ledger
+            .iter()
+            .filter(|mark| mark.provider_id == provider.id && mark.at_ms >= now.saturating_sub(7 * 24 * 60 * 60 * 1000))
+            .map(|mark| mark.tokens)
+            .sum::<u64>();
+        let recent_hour = stored
+            .usage_ledger
+            .iter()
+            .filter(|mark| mark.provider_id == provider.id && mark.at_ms >= now.saturating_sub(60 * 60 * 1000))
+            .map(|mark| mark.tokens)
+            .sum::<u64>();
+        let cooldown_until = cooldowns.get(&provider.id).copied().filter(|until| *until > now);
+        let runs_out_in_ms = provider.limits.as_ref().and_then(|limits| {
+            [
+                limits.five_hour_tokens.map(|limit| (limit, five_hour_tokens)),
+                limits.weekly_tokens.map(|limit| (limit, weekly_tokens)),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|(limit, used)| *limit > *used && recent_hour > 0)
+            .map(|(limit, used)| {
+                (u128::from(limit - used) * 3_600_000 / u128::from(recent_hour))
+                    .min(u128::from(u64::MAX)) as u64
+            })
+            .min()
+        });
+        pools.entry(pool.to_owned()).or_default().push(json!({
+            "id":provider.id,
+            "name":provider.name,
+            "enabled":provider.enabled,
+            "five_hour_tokens":five_hour_tokens,
+            "weekly_tokens":weekly_tokens,
+            "limits":provider.limits,
+            "cooldown_remaining_ms":cooldown_until.map(|until| until.saturating_sub(now)),
+            "reset_at_ms":cooldown_until,
+            "runs_out_in_ms":runs_out_in_ms
+        }));
+    }
+    Json(json!({
+        "pools":pools.into_iter().map(|(name, members)| json!({"name":name,"members":members})).collect::<Vec<_>>()
+    }))
 }
 
 async fn get_voice_settings(State(state): State<AppState>) -> Json<VoiceSettings> {
@@ -1391,6 +1457,8 @@ struct CreateProvider {
     models: Option<Vec<String>>,
     #[serde(default)]
     prices: BTreeMap<String, crate::store::ModelPrice>,
+    pool: Option<String>,
+    limits: Option<ProviderLimits>,
 }
 
 async fn create_provider(
@@ -1408,6 +1476,8 @@ async fn create_provider(
         models: input.models.unwrap_or_default(),
         prices: input.prices,
         cli: None,
+        pool: input.pool.filter(|pool| !pool.trim().is_empty()),
+        limits: input.limits,
     };
     let view = provider::view(&provider);
     let mut stored = state.store.state.lock().await;
@@ -1517,6 +1587,8 @@ struct PatchProvider {
     api_key: Option<String>,
     models: Option<Vec<String>>,
     prices: Option<BTreeMap<String, crate::store::ModelPrice>>,
+    pool: Option<String>,
+    limits: Option<ProviderLimits>,
 }
 
 async fn patch_provider(
@@ -1531,6 +1603,8 @@ async fn patch_provider(
             || input.api_key.is_some()
             || input.models.is_some()
             || input.prices.is_some()
+            || input.pool.is_some()
+            || input.limits.is_some()
         {
             return Err(Error::Invalid("Only the enabled state can be changed for a CLI provider.".into(),
             ).into());
@@ -1565,6 +1639,12 @@ async fn patch_provider(
     }
     if let Some(prices) = input.prices {
         provider.prices = prices;
+    }
+    if let Some(pool) = input.pool {
+        provider.pool = (!pool.trim().is_empty()).then_some(pool);
+    }
+    if let Some(limits) = input.limits {
+        provider.limits = Some(limits);
     }
     if let Some(models) = input.models {
         provider.models = models;
@@ -4738,7 +4818,8 @@ async fn run_agent_attempt(
             && !toolset.definitions.is_empty()
             && matches!(
                 &step,
-                Err(Error::ProviderStatus { status, .. }) if (400..=499).contains(status)
+                Err(Error::ProviderStatus { status, .. })
+                    if (400..=499).contains(status) && !matches!(*status, 401 | 403 | 429)
             )
         {
             attempt_notes.push("Provider rejected tool definitions; retried without tools.".into());
@@ -4998,6 +5079,183 @@ async fn save_stopped_message(
     save_done_message(state, &thread.id, assistant, sender).await;
 }
 
+struct RouteCandidatePlan {
+    entry: RouteEntry,
+    group: usize,
+    pool: bool,
+    unavailable: Option<String>,
+}
+
+fn pool_usage(state: &crate::store::State, provider_id: &str, since: u64) -> u64 {
+    state
+        .usage_ledger
+        .iter()
+        .filter(|mark| mark.provider_id == provider_id && mark.at_ms >= since)
+        .map(|mark| mark.tokens)
+        .fold(0, u64::saturating_add)
+}
+
+fn pool_candidate_eligible(
+    state: &crate::store::State,
+    provider: &Provider,
+    now: u64,
+    cooldowns: &HashMap<String, u64>,
+) -> bool {
+    if !provider.enabled || cooldowns.get(&provider.id).is_some_and(|until| *until > now) {
+        return false;
+    }
+    let Some(limits) = provider.limits.as_ref() else {
+        return true;
+    };
+    [
+        limits
+            .five_hour_tokens
+            .map(|limit| (limit, pool_usage(state, &provider.id, now.saturating_sub(5 * 60 * 60 * 1000)))),
+        limits
+            .weekly_tokens
+            .map(|limit| (limit, pool_usage(state, &provider.id, now.saturating_sub(7 * 24 * 60 * 60 * 1000)))),
+    ]
+    .into_iter()
+    .flatten()
+    .all(|(limit, used)| u128::from(used) * 10 < u128::from(limit) * 9)
+}
+
+fn pool_headroom(state: &crate::store::State, provider: &Provider, now: u64) -> f64 {
+    let Some(limits) = provider.limits.as_ref() else {
+        return 1.0;
+    };
+    [
+        limits
+            .five_hour_tokens
+            .map(|limit| (limit, pool_usage(state, &provider.id, now.saturating_sub(5 * 60 * 60 * 1000)))),
+        limits
+            .weekly_tokens
+            .map(|limit| (limit, pool_usage(state, &provider.id, now.saturating_sub(7 * 24 * 60 * 60 * 1000)))),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|(limit, used)| 1.0 - (used as f64 / limit.max(1) as f64))
+    .fold(1.0, f64::min)
+}
+
+async fn expand_route(state: &AppState, route: &[RouteEntry]) -> Vec<RouteCandidatePlan> {
+    let stored = state.store.state.lock().await;
+    let cooldowns = state.cooldowns.lock().await.clone();
+    let now = now_ms();
+    let mut plans = Vec::new();
+    for (group, entry) in route.iter().enumerate() {
+        let primary = stored
+            .providers
+            .iter()
+            .find(|provider| provider.id == entry.provider_id);
+        let Some(primary) = primary.filter(|provider| provider.pool.as_deref().is_some_and(|pool| !pool.trim().is_empty())) else {
+            plans.push(RouteCandidatePlan {
+                entry: entry.clone(),
+                group,
+                pool: false,
+                unavailable: None,
+            });
+            continue;
+        };
+        let pool = primary.pool.as_deref().unwrap_or_default();
+        let mut candidates = Vec::new();
+        if pool_candidate_eligible(&stored, primary, now, &cooldowns) {
+            candidates.push(primary.clone());
+        }
+        let mut alternatives: Vec<_> = stored
+            .providers
+            .iter()
+            .enumerate()
+            .filter(|(_, provider)| {
+                provider.id != primary.id
+                    && provider.pool.as_deref() == Some(pool)
+                    && provider.enabled
+                    && (provider.models.is_empty() || provider.models.iter().any(|model| model == &entry.model))
+                    && pool_candidate_eligible(&stored, provider, now, &cooldowns)
+            })
+            .map(|(index, provider)| (index, provider.clone()))
+            .collect();
+        alternatives.sort_by(|(left_index, left), (right_index, right)| {
+            pool_headroom(&stored, right, now)
+                .total_cmp(&pool_headroom(&stored, left, now))
+                .then_with(|| left_index.cmp(right_index))
+        });
+        candidates.extend(alternatives.into_iter().map(|(_, provider)| provider));
+        if candidates.is_empty() {
+            plans.push(RouteCandidatePlan {
+                entry: entry.clone(),
+                group,
+                pool: true,
+                unavailable: Some("No available accounts in this provider pool.".into()),
+            });
+        } else {
+            plans.extend(candidates.into_iter().map(|provider| {
+                let mut route_entry = entry.clone();
+                route_entry.provider_id = provider.id;
+                RouteCandidatePlan {
+                    entry: route_entry,
+                    group,
+                    pool: true,
+                    unavailable: None,
+                }
+            }));
+        }
+    }
+    plans
+}
+
+fn rate_limit_until(error: &Error, now: u64) -> Option<u64> {
+    let (status, message, retry_after) = match error {
+        Error::ProviderStatus {
+            status,
+            message,
+            retry_after,
+        } => (Some(*status), message.as_str(), retry_after.as_deref()),
+        Error::Upstream(message) => (None, message.as_str(), None),
+        _ => return None,
+    };
+    let lower = message.to_ascii_lowercase();
+    let limited = status == Some(429)
+        || [
+            "rate limit",
+            "usage limit",
+            "quota",
+            "too many requests",
+            "limit reached",
+            "resets at",
+        ]
+        .iter()
+        .any(|term| lower.contains(term));
+    if !limited {
+        return None;
+    }
+    let retry_after_ms = retry_after.and_then(|value| {
+        if let Ok(seconds) = value.trim().parse::<u64>() {
+            return Some(seconds.saturating_mul(1000));
+        }
+        httpdate::parse_http_date(value)
+            .ok()
+            .and_then(|date| date.duration_since(SystemTime::now()).ok())
+            .map(|delay| delay.as_millis().min(u128::from(u64::MAX)) as u64)
+    });
+    let fallback = if [
+        "weekly",
+        "5-hour",
+        "5 hour",
+        "usage limit",
+        "quota",
+        "resets at",
+    ]
+        .iter()
+        .any(|term| lower.contains(term))
+    {
+        60 * 60 * 1000
+    } else {
+        5 * 60 * 1000
+    };
+    Some(now.saturating_add(retry_after_ms.unwrap_or(fallback)))
+}
+
 async fn run_route(
     state: AppState,
     thread: Thread,
@@ -5028,8 +5286,20 @@ async fn run_route(
         .filter(|directory| directory.is_dir());
     let mut notes = Vec::new();
     let mut toolset: Option<AgentToolset> = None;
+    let plans = expand_route(&state, &route).await;
+    let mut skipped_groups = HashSet::new();
 
-    for (index, entry) in route.iter().enumerate() {
+    for (index, plan) in plans.iter().enumerate() {
+        if skipped_groups.contains(&plan.group) {
+            continue;
+        }
+        let entry = &plan.entry;
+        let has_next_pool = plans[index + 1..]
+            .iter()
+            .take_while(|next| next.group == plan.group)
+            .any(|next| next.pool);
+        let has_next_route = plans[index + 1..].iter().any(|next| next.group > plan.group);
+        let has_fallback = has_next_pool || has_next_route;
         if sender.is_closed() {
             return;
         }
@@ -5051,6 +5321,18 @@ async fn run_route(
             .await;
             return;
         }
+        if let Some(error) = plan.unavailable.as_deref() {
+            notes.push(format!("{}: {error}", entry.provider_id));
+            if has_next_route {
+                emit(
+                    &sender,
+                    json!({"type":"fallback","provider_name":entry.provider_id,"model":entry.model,"error":error}),
+                );
+                continue;
+            }
+            emit(&sender, json!({"type":"error","error":error}));
+            return;
+        }
         let candidate = {
             let stored = state.store.state.lock().await;
             route_provider(&stored.providers, &entry.provider_id)
@@ -5058,7 +5340,7 @@ async fn run_route(
         let Some((candidate, available)) = candidate else {
             let error = "Provider not found or disabled.".to_owned();
             notes.push(format!("{}: {error}", entry.provider_id));
-            if index + 1 < route.len() {
+            if has_fallback {
                 emit(
                     &sender,
                     json!({ "type": "fallback", "provider_name": entry.provider_id, "model": entry.model, "error": error }),
@@ -5071,7 +5353,7 @@ async fn run_route(
         if let Err(error) = validate_project_dir(candidate.kind, thread.project_dir.as_deref()) {
             let error = error.to_string();
             notes.push(format!("{}: {error}", candidate.name));
-            if index + 1 < route.len() {
+            if has_fallback {
                 emit(
                     &sender,
                     json!({
@@ -5089,7 +5371,7 @@ async fn run_route(
         if candidate.kind == ProviderKind::Cli && !available {
             let error = "CLI provider is not available on PATH.".to_owned();
             notes.push(format!("{}: {error}", candidate.name));
-            if index + 1 < route.len() {
+            if has_fallback {
                 emit(
                     &sender,
                     json!({ "type": "fallback", "provider_name": candidate.name, "model": entry.model, "error": error }),
@@ -5220,6 +5502,7 @@ async fn run_route(
         };
         match result {
             Ok(outcome) => {
+                record_usage(&state, &candidate.id, outcome.usage).await;
                 let now = now_ms();
                 let usage = priced_usage(&state, &candidate, &entry.model, outcome.usage).await;
                 let assistant = StoredMessage {
@@ -5245,6 +5528,7 @@ async fn run_route(
                 return;
             }
             Err(failure) => {
+                record_usage(&state, &candidate.id, failure.usage.as_deref().copied()).await;
                 if failure.stopped {
                     let usage = priced_usage(&state, &candidate, &entry.model, failure.usage.map(|usage| *usage),
                     ).await;
@@ -5309,7 +5593,34 @@ async fn run_route(
                     emit(&sender, json!({"type":"error","error":error}));
                     return;
                 }
-                if index + 1 < route.len() {
+                if let Some(reset_at) = rate_limit_until(&failure.error, now_ms())
+                    && plan.pool
+                {
+                    state.cooldowns.lock().await.insert(candidate.id.clone(), reset_at);
+                    let text = format!("Switching account: {} hit its limit", candidate.name);
+                    emit(
+                        &sender,
+                        json!({
+                            "type":"fallback",
+                            "pool":true,
+                            "text":text,
+                            "provider_name":candidate.name,
+                            "model":entry.model,
+                            "error":error
+                        }),
+                    );
+                    if has_next_pool {
+                        continue;
+                    }
+                    if has_next_route {
+                        skipped_groups.insert(plan.group);
+                        continue;
+                    }
+                    emit(&sender, json!({"type":"error","error":error}));
+                    return;
+                }
+                if has_next_route {
+                    skipped_groups.insert(plan.group);
                     emit(
                         &sender,
                         json!({
@@ -5344,6 +5655,22 @@ async fn priced_usage(
             / 1_000_000.0
     });
     Some(usage)
+}
+
+async fn record_usage(state: &AppState, provider_id: &str, usage: Option<Usage>) {
+    let Some(usage) = usage else {
+        return;
+    };
+    let now = now_ms();
+    let mut stored = state.store.state.lock().await;
+    stored.usage_ledger.push(crate::store::UsageMark {
+        provider_id: provider_id.to_owned(),
+        at_ms: now,
+        tokens: usage.input.saturating_add(usage.output),
+    });
+    let cutoff = now.saturating_sub(8 * 24 * 60 * 60 * 1000);
+    stored.usage_ledger.retain(|mark| mark.at_ms >= cutoff);
+    let _ = state.store.save(&stored).await;
 }
 
 fn record_step_usage(total: &mut Option<Usage>, input: u64, output: u64) {
@@ -5869,15 +6196,16 @@ mod tests {
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             ..AppState::test(store.clone())
         };
 
-        assert!(!thread_auto_approve(&state, "thread").await);
+        assert_eq!(thread_autonomy(&state, "thread").await, Autonomy::Low);
         let mut stored = store.state.lock().await;
-        stored.threads[0].auto_approve = true;
+        stored.threads[0].autonomy = Autonomy::High;
         drop(stored);
-        assert!(thread_auto_approve(&state, "thread").await);
+        assert_eq!(thread_autonomy(&state, "thread").await, Autonomy::High);
     }
 
     #[tokio::test]
@@ -6126,6 +6454,7 @@ mod tests {
                 running,
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+                cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 ..AppState::test(store.clone())
             });
@@ -6243,6 +6572,7 @@ mod tests {
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+                cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 ..AppState::test(store.clone())
             });
@@ -6410,6 +6740,7 @@ mod tests {
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+                cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 ..AppState::test(store.clone())
             },
@@ -6546,6 +6877,7 @@ data: [DONE]
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::clone(&approvals),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+                cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 ..AppState::test(store.clone())
             },
@@ -6692,6 +7024,7 @@ data: [DONE]
                 running: Arc::new(Mutex::new(HashMap::new())),
                 approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+                cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 ..AppState::test(store.clone())
             },
@@ -7815,6 +8148,7 @@ data: [DONE]
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             ..AppState::test(store.clone())
         };
@@ -7898,6 +8232,7 @@ data: [DONE]
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             ..AppState::test(store.clone())
         };
@@ -8126,6 +8461,7 @@ data: [DONE]
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             ..AppState::test(store.clone())
         };
@@ -8293,6 +8629,7 @@ data: [DONE]
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             ..AppState::test(store.clone())
         };
@@ -8446,6 +8783,7 @@ data: [DONE]
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             ..AppState::test(store.clone())
         };
@@ -8632,6 +8970,7 @@ data: [DONE]
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             ..AppState::test(store.clone())
         };
@@ -8702,6 +9041,7 @@ data: [DONE]
             running: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_auto_approve: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             ..AppState::test(store.clone())
         };

@@ -2877,12 +2877,14 @@ fn translate_core_event(
         "fallback" => {
             let mut value = event("status");
             value["fallback"] = json!(true);
-            value["text"] = json!(format!(
-                "Switching from {} to fallback model {}: {}",
-                text("provider_name"),
-                text("model"),
-                text("error")
-            ));
+            value["text"] = source.get("text").cloned().unwrap_or_else(|| {
+                json!(format!(
+                    "Switching from {} to fallback model {}: {}",
+                    text("provider_name"),
+                    text("model"),
+                    text("error")
+                ))
+            });
             vec![value]
         }
         "done" => {
@@ -3941,6 +3943,8 @@ mod tests {
                 models: vec!["m".into()],
                 prices: Default::default(),
                 cli: None,
+                pool: None,
+                limits: None,
             });
             stored.threads.push(thread);
         }
@@ -4465,6 +4469,8 @@ mod tests {
                 models: vec!["first-model".into()],
                 prices: Default::default(),
                 cli: None,
+                pool: None,
+                limits: None,
             });
         }
 
