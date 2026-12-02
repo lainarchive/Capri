@@ -25,6 +25,10 @@ describe("Appearance layout", () => {
     expect(html).toContain("Mission Control");
     expect(html).toContain("Review mode");
     expect(html).toContain("Command palette");
+    expect(html).toContain("Reduce transparency");
+    expect(html).toContain('data-testid="look-reduceTransparency"');
+    expect(html).toContain("Import VS Code theme");
+    expect(html).toContain("Reset theme");
     expect(html).toContain("A grid of every live thread, Ctrl+Shift+M");
     expect(html).toContain("Swap a thread");
     expect(html).toContain("changed files");

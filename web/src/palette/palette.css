@@ -1,5 +1,5 @@
 .palette-backdrop { position: fixed; inset: 0; z-index: 1000; display: grid; place-items: center; padding: 20px; background: color-mix(in srgb, var(--bg) 70%, transparent); }
-.palette-dialog { display: flex; width: min(560px, calc(100vw - 32px)); max-height: 60vh; flex-direction: column; overflow: hidden; border: 1px solid var(--line); border-radius: 14px; background: var(--glass, var(--raise)); box-shadow: var(--shadow); backdrop-filter: blur(24px); }
+.palette-dialog { display: flex; width: min(560px, calc(100vw - 32px)); max-height: 60vh; flex-direction: column; overflow: hidden; border: 1px solid var(--line); border-radius: 14px; background: var(--glass, var(--raise)); box-shadow: var(--shadow); backdrop-filter: var(--glass-backdrop-filter); -webkit-backdrop-filter: var(--glass-backdrop-filter); }
 .palette-search { display: flex; flex: none; align-items: center; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--line); }
 .palette-search > svg { width: 16px; height: 16px; flex: none; fill: none; stroke: var(--muted); stroke-width: 1.5; }
 .palette-search > input { min-width: 0; flex: 1; border: 0; outline: 0; background: transparent; color: var(--ink); font: inherit; }

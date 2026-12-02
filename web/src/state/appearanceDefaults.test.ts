@@ -24,6 +24,7 @@ describe("appearance defaults", () => {
     expect(ui.look.missionControl).toBe(true);
     expect(ui.look.reviewMode).toBe(true);
     expect(ui.look.commandPalette).toBe(true);
+    expect(ui.look.reduceTransparency).toBeNull();
     expect(PALETTES).toEqual(["omh", "graphite", "ocean", "forest", "sunset", "rose", "tahoe"]);
   });
 
@@ -34,7 +35,7 @@ describe("appearance defaults", () => {
     const { ui } = initialState();
 
     expect(ui.theme).toBe("light");
-    expect(ui.look).toEqual({ palette: "ocean", bubbles: "solid", text: "medium", layout: "codex", missionControl: true, reviewMode: true, commandPalette: true, background: "default" });
+    expect(ui.look).toEqual({ palette: "ocean", bubbles: "solid", text: "medium", layout: "codex", missionControl: true, reviewMode: true, commandPalette: true, background: "default", reduceTransparency: null });
     expect(localStorage.getItem("capri.theme")).toBe("light");
     expect(localStorage.getItem("capri.look")).toBe(JSON.stringify({ palette: "ocean", bubbles: "solid", text: "medium", layout: "codex" }));
     expect(localStorage.getItem("omher.theme")).toBeNull();

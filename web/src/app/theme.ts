@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import type { Look, Theme } from "../state/store";
 import { BACKGROUND_EVENT, backgroundImage, readCustomBackground } from "../theme/backgrounds";
+import { applyVSCodeTheme, readVSCodeTheme, VSCODE_THEME_EVENT } from "../theme/vscodeTheme";
 
 const query = () => (typeof window !== "undefined" && window.matchMedia ? window.matchMedia("(prefers-color-scheme: light)") : null);
+const transparencyQuery = () => (typeof window !== "undefined" && window.matchMedia ? window.matchMedia("(prefers-reduced-transparency: reduce)") : null);
 
 export function resolveTheme(theme: Theme): "dark" | "light" {
   if (theme !== "system") return theme;
@@ -35,6 +37,46 @@ export function useLookAttributes(look: Look) {
   useEffect(() => {
     applyLookAttributes(document.documentElement, look);
   }, [look.palette, look.bubbles, look.text, look.layout]);
+}
+
+export function resolveReducedTransparency(preference: boolean | null, system: boolean): boolean {
+  return preference ?? system;
+}
+
+export function applyReducedTransparencyAttribute(root: { dataset: DOMStringMap }, preference: boolean | null, system: boolean) {
+  root.dataset.reduceTransparency = String(resolveReducedTransparency(preference, system));
+}
+
+export function useReducedTransparencyAttribute(preference: boolean | null) {
+  useEffect(() => {
+    const mq = transparencyQuery();
+    const apply = () => applyReducedTransparencyAttribute(document.documentElement, preference, mq?.matches ?? false);
+    apply();
+    mq?.addEventListener("change", apply);
+    return () => mq?.removeEventListener("change", apply);
+  }, [preference]);
+}
+
+export function usePrefersReducedTransparency(): boolean {
+  const [prefers, setPrefers] = useState(() => transparencyQuery()?.matches ?? false);
+  useEffect(() => {
+    const mq = transparencyQuery();
+    if (!mq) return;
+    const apply = () => setPrefers(mq.matches);
+    apply();
+    mq.addEventListener("change", apply);
+    return () => mq.removeEventListener("change", apply);
+  }, []);
+  return prefers;
+}
+
+export function useVSCodeTheme() {
+  useEffect(() => {
+    const apply = () => applyVSCodeTheme(document.documentElement, readVSCodeTheme());
+    apply();
+    window.addEventListener(VSCODE_THEME_EVENT, apply);
+    return () => window.removeEventListener(VSCODE_THEME_EVENT, apply);
+  }, []);
 }
 
 /** Puts the chosen wallpaper behind the window (<html data-bg> and --capri-wallpaper); re-reads an imported image. */

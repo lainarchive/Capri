@@ -415,7 +415,8 @@
   border-radius: var(--r-md);
   background: var(--glass, var(--raise));
   box-shadow: var(--shadow-pop);
-  backdrop-filter: blur(18px);
+  backdrop-filter: var(--glass-backdrop-filter);
+  -webkit-backdrop-filter: var(--glass-backdrop-filter);
 }
 .thread-scripts-popover label {
   display: grid;
@@ -430,7 +431,7 @@
   border: 1px solid var(--line);
   border-radius: var(--r-sm);
   color: var(--body);
-  background: color-mix(in srgb, var(--glass, var(--raise)) 92%, transparent);
+  background: var(--glass, var(--raise));
   font: 12px/1.5 var(--mono);
 }
 .thread-setup-notice {
