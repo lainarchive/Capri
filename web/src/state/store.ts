@@ -3006,7 +3006,7 @@ export interface Actions {
   /** Read a thread without selecting it in the main view. */
   ensureThreadLoaded(bot: string, thread: string): Promise<void>;
   /** Send in a thread; the first message names it. */
-  threadSend(bot: string, thread: string, text: string): Promise<void>;
+  threadSend(bot: string, thread: string, text: string): Promise<boolean>;
   addDiffComment(bot: string, thread: string, comment: DiffComment): void;
   sendDiffComments(bot: string, thread: string): Promise<void>;
   /** Send in a thread with files (paste, +, drop): each is attached in that thread (`chat.attach` with its session),
@@ -3602,7 +3602,9 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
         state.bots.find((b) => b.name === bot)?.display_name ?? bot
       }`,
       open: () => void actions.openThread(bot, thread),
-      send: (text) => actions.threadSend(bot, thread, text),
+      send: async (text) => {
+        await actions.threadSend(bot, thread, text);
+      },
       interrupt: () => actions.threadInterrupt(bot, thread),
       approve: async (request_id, choice) => {
         await bridge.request("approval.respond", { bot, session: thread, request_id, choice });
@@ -3896,7 +3898,10 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       return sendFiles(bot, { bot }, text, files);
     },
     async threadSendWithFiles(bot, thread, text, files) {
-      if (!files.length) return actions.threadSend(bot, thread, text);
+      if (!files.length) {
+        await actions.threadSend(bot, thread, text);
+        return;
+      }
       const key = threadRoute(bot, thread);
       const row = (state.threads[bot] ?? []).find((r) => r.thread === thread);
       // the row reads the first words at once, as a typed first message does; Hermes' own title replaces them
@@ -4380,9 +4385,9 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       const id = `local-${++localSeq}`;
       const t = text.trim();
       // /usage and /status during the thread's turn: at once, nothing queued (runNow)
-      if (runNow(key, bot, t, thread)) return;
+      if (runNow(key, bot, t, thread)) return false;
       // typed while the thread's turn runs: the same steer queue as the main chat (held, ↵ ↓ × buttons, sent in order)
-      if (holdIfBusy(key, id, { text: t, wire: t }, { type: "local.user", bot: key, id, text: t, now: now() })) return;
+      if (holdIfBusy(key, id, { text: t, wire: t }, { type: "local.user", bot: key, id, text: t, now: now() })) return false;
       dispatch({ type: "local.user", bot: key, id, text: t, now: now() });
       const row = (state.threads[bot] ?? []).find((r) => r.thread === thread);
       // the row reads the first words at once; Hermes' own title replaces them when it lands
@@ -4390,8 +4395,10 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       try {
         const r = await bridge.request("chat.send", { bot, session: thread, text: text.trim() });
         dispatch({ type: "send.ok", bot: key, id, now: now(), paused: r?.paused });
+        return true;
       } catch (e) {
         dispatch({ type: "send.failed", bot: key, id, error: errText(e) });
+        return false;
       }
     },
     addDiffComment(bot, thread, comment) {
@@ -4400,8 +4407,9 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
     async sendDiffComments(bot, thread) {
       const comments = state.diffComments[threadKey(bot, thread)] ?? [];
       if (!comments.length) return;
-      await actions.threadSend(bot, thread, composeDiffComments(comments));
-      dispatch({ type: "diff-comment.remove", bot, thread, ids: comments.map((comment) => comment.id) });
+      if (await actions.threadSend(bot, thread, composeDiffComments(comments))) {
+        dispatch({ type: "diff-comment.remove", bot, thread, ids: comments.map((comment) => comment.id) });
+      }
     },
     async discardLost(bot, session) {
       await bridge.request("chat.discard", session ? { bot, session } : { bot });

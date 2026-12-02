@@ -34,4 +34,22 @@ describe("diff review comments", () => {
     });
     expect(store.getState().diffComments[threadKey("kami", "thread-1")]).toEqual([]);
   });
+
+  it("keeps drafts when sending fails", async () => {
+    const bridge: BridgeLike = {
+      connect: async () => {},
+      onAny: () => () => {},
+      onStatus: () => () => {},
+      request: (async () => {
+        throw new Error("offline");
+      }) as BridgeLike["request"],
+    };
+    const store = createStore(bridge);
+    const comment = { id: "1", path: "src/a.ts", side: "new" as const, line: 4, lineText: "const value = 1;", comment: "Keep this draft." };
+    store.actions.addDiffComment("kami", "thread-1", comment);
+
+    await store.actions.sendDiffComments("kami", "thread-1");
+
+    expect(store.getState().diffComments[threadKey("kami", "thread-1")]).toEqual([comment]);
+  });
 });
