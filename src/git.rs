@@ -338,8 +338,10 @@ pub async fn commit(project: &Path, message: &str) -> Result<()> {
     if message.trim().is_empty() {
         return Err(Error::Invalid("A commit message is required.".into()));
     }
-    checked(project, &["add", "-A"]).await?;
-    checked(project, &["commit", "-m", message]).await?;
+    let (root, project) = repo_paths(project).await?;
+    let scope = project_scope(&root, &project)?;
+    checked(&root, &["add", "-A", "--", &scope]).await?;
+    checked(&root, &["commit", "-m", message, "--", &scope]).await?;
     Ok(())
 }
 
@@ -700,6 +702,30 @@ mod tests {
             .expect("dirty file");
         assert!(!remove_worktree(&dirty).await.expect("dirty keep"));
         assert!(Path::new(&dirty.path).exists());
+    }
+
+    #[tokio::test]
+    async fn subfolder_commit_leaves_other_project_changes_modified() {
+        let repository = repo().await;
+        let project = repository.path().join("sub");
+        fs::create_dir_all(&project).await.expect("project folder");
+        fs::write(project.join("x.txt"), "before\n").await.expect("subfolder file");
+        fs::write(repository.path().join("top.txt"), "before\n").await.expect("top-level file");
+        git(repository.path(), &["add", "sub/x.txt", "top.txt"]).await;
+        git(repository.path(), &["commit", "-m", "add project files"]).await;
+        fs::write(project.join("x.txt"), "after\n").await.expect("edit project file");
+        fs::write(repository.path().join("top.txt"), "after\n").await.expect("edit top-level file");
+
+        commit(&project, "commit subfolder only").await.expect("scoped commit");
+
+        assert_eq!(git(repository.path(), &["show", "HEAD:sub/x.txt"]).await, "after");
+        assert_eq!(git(repository.path(), &["show", "HEAD:top.txt"]).await, "before");
+        let repository_status = status(repository.path()).await.expect("repository status");
+        assert!(repository_status["files"].as_array().expect("files").iter().any(|file| {
+            file["path"] == "top.txt" && file["status"].as_str().is_some_and(|value| value.contains('M'))
+        }));
+        assert!(status(&project).await.expect("project status")["files"]
+            .as_array().expect("project files").is_empty());
     }
 
     #[tokio::test]
