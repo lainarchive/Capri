@@ -803,6 +803,41 @@ describe("store", () => {
     expect(store.getState().threads.kami?.[0]?.auto_approve).toBe(true);
   });
 
+  it("updates a thread run mark from bridge events", async () => {
+    const f = fakeBridge();
+    const store = createStore(f.bridge, { now: () => T0 });
+    await store.actions.init();
+    store.dispatch({
+      type: "threads",
+      bot: "kami",
+      threads: [{
+        thread: "t1",
+        title: "Build",
+        cwd: "",
+        started_at: T0 / 1000,
+        running: false,
+        needs: false,
+        message_count: 0,
+        run: { started_at: T0, status: "paused", reason: "Sign in again", resumes: 0 },
+      }],
+    });
+
+    expect(await store.actions.resumeThread("kami", "t1")).toBe(true);
+    expect(f.calls.find((call) => call.op === "chat.send")?.params).toEqual({
+      bot: "kami",
+      session: "t1",
+      text: "Resume: your previous run was interrupted (Sign in again). Check the current state of the files and continue where you left off.",
+    });
+    f.emit({
+      event: "thread.run",
+      bot: "kami",
+      thread: "t1",
+      run: null,
+    } as never);
+
+    expect(store.getState().threads.kami?.[0]?.run).toBeNull();
+  });
+
   it("a bot outside the list that bots.list reads offline (not attached yet) is still asked for its waiting prompts", async () => {
     const f = fakeBridge();
     f.setListedStatus("friren", "offline");

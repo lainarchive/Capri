@@ -73,6 +73,8 @@ export interface ThreadOps {
   "thread.open": { params: { bot: string; thread: string }; result: ThreadOpenResult };
   "thread.set_auto_approve": { params: { bot: string; thread: string; auto_approve: boolean }; result: { auto_approve: boolean } };
   "thread.set_autonomy": { params: { bot: string; thread: string; autonomy: "off" | "low" | "medium" | "high" }; result: { auto_approve: boolean; autonomy: "off" | "low" | "medium" | "high" } };
+  "thread.resume": { params: { bot: string; thread: string }; result: Record<string, never> };
+  "thread.dismiss_run": { params: { bot: string; thread: string }; result: Record<string, never> };
   "thread.remove": { params: { bot: string; thread: string }; result: { thread: string; archived: boolean; kept_worktree?: string } };
   "git.status": { params: { bot: string; thread: string }; result: GitStatus };
   "git.diff": { params: { bot: string; thread: string; path?: string }; result: { diff: string } };
@@ -87,6 +89,7 @@ export interface ThreadOps {
 }
 
 export type ThreadEvent =
+  | { event: "thread.run"; bot: string; thread: string; run: ThreadRow["run"] }
   | { event: "thread.added"; bot: string; thread: string; title: string; parent_thread_id?: string | null }
   | { event: "thread.removed"; bot: string; thread: string }
   /** The bot's main-chat answer (`message`) held an ```omher-thread``` block: the bridge opened `thread` for it and
@@ -99,7 +102,7 @@ export type ThreadEvent =
    *  but its task could not be sent there (`stage` send, `thread` set): the main chat says so, with Hermes' reason. */
   | { event: "thread.split_failed"; bot: string; title: string; message: string; stage: "create" | "send"; error: string; thread?: string };
 
-const THREAD_EVENTS = new Set(["thread.added", "thread.removed", "thread.split", "thread.route", "thread.split_failed"]);
+const THREAD_EVENTS = new Set(["thread.added", "thread.removed", "thread.run", "thread.split", "thread.route", "thread.split_failed"]);
 
 /** A `thread.*` frame (not in lib/protocol's BridgeEvent union), or null. */
 export function threadEvent(ev: { event: string }): ThreadEvent | null {

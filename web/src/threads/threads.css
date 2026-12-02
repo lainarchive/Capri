@@ -453,6 +453,24 @@
   font: 11px/1.4 var(--mono);
   white-space: pre-wrap;
 }
+.thread-run-banner {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 12px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--accent);
+  border-radius: var(--r-sm);
+  color: var(--body);
+  background: var(--glass, var(--raise));
+  font-size: 12px;
+}
+.thread-run-banner > span {
+  flex: 1;
+  min-width: 0;
+}
 /* a new thread's one empty line, in the timeline where "Say hi to <bot>" stands in a main chat (it used to sit above
    the composer while "Say hi" stayed at the top: two different empty lines in one view) */
 .thread > .th-empty {

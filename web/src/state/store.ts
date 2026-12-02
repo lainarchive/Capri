@@ -3028,6 +3028,8 @@ export interface Actions {
   loadThreads(bot: string): Promise<void>;
   setThreadAutoApprove(bot: string, thread: string, autoApprove: boolean): Promise<void>;
   setThreadAutonomy(bot: string, thread: string, autonomy: "off" | "low" | "medium" | "high"): Promise<void>;
+  resumeThread(bot: string, thread: string): Promise<boolean>;
+  dismissThreadRun(bot: string, thread: string): Promise<void>;
   /** A new, empty thread under `bot`, opened in the main column (the composer takes focus). */
   newThread(bot: string, cwd?: string): Promise<string | null>;
   /** `./thread <text>`: a new thread under `bot`, opened, with `first` sent as its first message (it names the
@@ -3831,6 +3833,8 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
             const said = [...upTo].reverse().find((i): i is MessageItem => i.kind === "user");
             if (said && (state.threads[tev.bot] ?? []).some((r) => r.thread === tev.thread))
               dispatch({ type: "thread.note", bot: tev.bot, message: tev.message, item: { kind: "threadRoute", id: `route-${tev.message}`, ts: now() / 1000, bot: tev.bot, thread: tev.thread, title: tev.title, text: said.text } });
+          } else if (tev.event === "thread.run") {
+            dispatch({ type: "thread.run", bot: tev.bot, thread: tev.thread, run: tev.run });
           }
           // a thread the bot opened itself (or another window made): the list re-reads
           else if (!(state.threads[tev.bot] ?? []).some((r) => r.thread === tev.thread)) void loadThreads(tev.bot);
@@ -4389,6 +4393,19 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
     async setThreadAutonomy(bot, thread, autonomy) {
       const result = await threadReq("thread.set_autonomy", { bot, thread, autonomy });
       dispatch({ type: "thread.autonomy", bot, thread, autonomy: result.autonomy });
+    },
+    async resumeThread(bot, thread) {
+      const row = (state.threads[bot] ?? []).find((item) => item.thread === thread);
+      const reason = row?.run?.reason || "";
+      return actions.threadSend(
+        bot,
+        thread,
+        `Resume: your previous run was interrupted (${reason}). Check the current state of the files and continue where you left off.`,
+      );
+    },
+    async dismissThreadRun(bot, thread) {
+      await threadReq("thread.dismiss_run", { bot, thread });
+      dispatch({ type: "thread.run", bot, thread, run: null });
     },
     newThread(bot, cwd) {
       // one press = one thread: a second press while the create is out reuses it (a fresh key would make a second thread)

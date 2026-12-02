@@ -18,6 +18,51 @@ use crate::{Result, api, automation, bridge::BridgeAccess, store::Store};
 pub async fn open_state(data_dir: &Path) -> Result<api::AppState> {
     let store = Store::open(data_dir).await?;
     let state = api::AppState::new(store.clone())?;
+    let resumptions = {
+        let mut stored = store.state.lock().await;
+        let auto_resume = stored.auto_resume;
+        let mut resumptions = Vec::new();
+        for thread in &mut stored.threads {
+            if let Some(run) = thread.run.as_mut()
+                && run.status == "running"
+            {
+                run.status = "interrupted".into();
+                run.reason = Some("Capri closed while this was running".into());
+            }
+            if let Some(run) = thread.run.as_mut()
+                && run.status == "interrupted"
+                && run.resumes < 3
+                && auto_resume
+            {
+                run.resumes += 1;
+                resumptions.push((thread.id.clone(), run.reason.clone().unwrap_or_default()));
+            }
+        }
+        store.save(&stored).await?;
+        resumptions
+    };
+    for (thread, reason) in resumptions {
+        let content = format!(
+            "Resume: your previous run was interrupted ({reason}). Check the current state of the files and continue where you left off."
+        );
+        if let Ok(mut receiver) = api::start_bridge_message(
+            &state,
+            &thread,
+            api::PostMessage {
+                content,
+                route: None,
+                replace_from: None,
+                attachments: Vec::new(),
+                images: Vec::new(),
+            },
+        )
+        .await
+        {
+            tokio::spawn(async move {
+                while receiver.recv().await.is_some() {}
+            });
+        }
+    }
     automation::start_scheduler(store);
     Ok(state)
 }
@@ -193,7 +238,9 @@ mod tests {
     use axum::{
         body::{Body, to_bytes},
         http::{Request, StatusCode, header},
+        routing::post,
     };
+    use serde_json::Value;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
@@ -201,6 +248,169 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn startup_resumes_an_interrupted_run_once_with_the_required_prompt() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let data_dir = directory.path().join("data");
+        let project = directory.path().join("project");
+        tokio::fs::create_dir(&project).await.expect("project");
+        let seen = std::sync::Arc::new(tokio::sync::Mutex::new(None::<Value>));
+        let fake = Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let seen = std::sync::Arc::clone(&seen);
+                move |axum::Json(body): axum::Json<Value>| {
+                    let seen = std::sync::Arc::clone(&seen);
+                    async move {
+                        *seen.lock().await = Some(body);
+                        axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"continued\"}}]}\n\ndata: [DONE]\n\n",
+                            ))
+                            .expect("fake response")
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, fake).await.expect("fake server");
+        });
+        let store = Store::open(&data_dir).await.expect("store");
+        let route = vec![crate::store::RouteEntry {
+            provider_id: "resume".into(),
+            model: "model".into(),
+        }];
+        let mut thread = crate::store::Thread::new(
+            String::new(),
+            Some(project.to_string_lossy().into_owned()),
+            route,
+        );
+        thread.id = "resume-thread".into();
+        thread.run = Some(crate::store::RunMark {
+            started_at: 1,
+            status: "running".into(),
+            reason: None,
+            resumes: 0,
+        });
+        thread.messages.push(crate::store::ChatMessage {
+            id: "previous-user".into(),
+            role: "user".into(),
+            content: "Work on the project".into(),
+            provider_id: None,
+            provider_name: None,
+            model: None,
+            duration_ms: None,
+            notes: Vec::new(),
+            tools: Vec::new(),
+            usage: None,
+            attachments: Vec::new(),
+            images: Vec::new(),
+            changes: Vec::new(),
+            kind: None,
+            created_at: 1,
+        });
+        {
+            let mut stored = store.state.lock().await;
+            stored.providers.push(crate::store::Provider {
+                id: "resume".into(),
+                kind: crate::provider::ProviderKind::Openai,
+                name: "Resume".into(),
+                enabled: true,
+                base_url: Some(format!("http://{address}/v1")),
+                api_key: None,
+                models: vec!["model".into()],
+                prices: Default::default(),
+                cli: None,
+                pool: None,
+                limits: None,
+            });
+            stored.threads.push(thread);
+            store.save(&stored).await.expect("save fixture");
+        }
+
+        let _state = open_state(&data_dir).await.expect("state");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if seen.lock().await.is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("resume request");
+        let request = seen.lock().await.clone().expect("request body");
+        assert!(request["messages"].as_array().is_some_and(|messages| {
+            messages.iter().any(|message| {
+                message["role"] == "user"
+                    && message["content"]
+                        == "Resume: your previous run was interrupted (Capri closed while this was running). Check the current state of the files and continue where you left off."
+            })
+        }));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn startup_marks_running_run_interrupted_when_auto_resume_is_disabled() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let data_dir = directory.path().join("data");
+        let store = Store::open(&data_dir).await.expect("store");
+        {
+            let mut stored = store.state.lock().await;
+            stored.auto_resume = false;
+            let mut thread = crate::store::Thread::new(String::new(), None, Vec::new());
+            thread.id = "interrupted-thread".into();
+            thread.run = Some(crate::store::RunMark {
+                started_at: 1,
+                status: "running".into(),
+                reason: None,
+                resumes: 0,
+            });
+            stored.threads.push(thread);
+            store.save(&stored).await.expect("save fixture");
+        }
+        let state = open_state(&data_dir).await.expect("state");
+        let stored = state.store.state.lock().await;
+        let run = stored.threads[0].run.as_ref().expect("run mark");
+        assert_eq!(run.status, "interrupted");
+        assert_eq!(
+            run.reason.as_deref(),
+            Some("Capri closed while this was running")
+        );
+        assert_eq!(run.resumes, 0);
+    }
+
+    #[tokio::test]
+    async fn startup_leaves_runs_at_the_resume_cap_interrupted() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let data_dir = directory.path().join("data");
+        let store = Store::open(&data_dir).await.expect("store");
+        {
+            let mut stored = store.state.lock().await;
+            let mut thread = crate::store::Thread::new(String::new(), None, Vec::new());
+            thread.id = "resume-cap-thread".into();
+            thread.run = Some(crate::store::RunMark {
+                started_at: 1,
+                status: "interrupted".into(),
+                reason: Some("interrupted before".into()),
+                resumes: 3,
+            });
+            stored.threads.push(thread);
+            store.save(&stored).await.expect("save fixture");
+        }
+        let state = open_state(&data_dir).await.expect("state");
+        let stored = state.store.state.lock().await;
+        let run = stored.threads[0].run.as_ref().expect("run mark");
+        assert_eq!(run.status, "interrupted");
+        assert_eq!(run.resumes, 3);
+    }
 
     async fn token_test_app() -> (Router, tempfile::TempDir) {
         token_test_app_with_settings(Some("secret"), Vec::new()).await

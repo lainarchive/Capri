@@ -360,6 +360,8 @@ pub(crate) fn router_with_state(state: AppState, allowed_hosts: Vec<String>) -> 
             get(get_thread).patch(patch_thread).delete(delete_thread),
         )
         .route("/api/threads/{id}/messages", post(post_message))
+        .route("/api/threads/{id}/resume", post(resume_thread))
+        .route("/api/threads/{id}/run", axum::routing::delete(dismiss_thread_run))
         .route("/api/threads/{id}/stop", post(stop_thread))
         .route("/api/threads/{id}/shell", post(shell_thread))
         .route("/api/threads/{id}/files", get(search_thread_files))
@@ -2441,6 +2443,13 @@ async fn start_message_cancellable(
         }
         thread.route = route.clone();
         thread.updated_at = now;
+        let resumes = thread.run.as_ref().map_or(0, |run| run.resumes);
+        thread.run = Some(crate::store::RunMark {
+            started_at: now,
+            status: "running".into(),
+            reason: None,
+            resumes,
+        });
         thread.messages.push(StoredMessage {
             id: Uuid::new_v4().to_string(),
             role: "user".into(),
@@ -2464,16 +2473,116 @@ async fn start_message_cancellable(
     };
 
     let (sender, receiver) = mpsc::unbounded_channel::<String>();
+    emit(&sender, json!({"type":"run_state","run":thread.run.clone()}));
     let user_message = thread.messages.last().cloned();
     if let Some(message) = user_message {
         emit(&sender, json!({ "type": "user", "message": message }));
     }
     let task_sender = sender.clone();
+    let state_sender = sender.clone();
+    let cleanup_state = state.clone();
+    let thread_id = thread.id.clone();
     tokio::spawn(async move {
         let _running_guard = running_guard;
         run_route(state, thread, route, task_sender, cancellation).await;
+        let mut stored = cleanup_state.store.state.lock().await;
+        if let Some(thread) = stored.threads.iter_mut().find(|thread| thread.id == thread_id)
+            && thread.run.as_ref().is_some_and(|run| run.status != "paused")
+        {
+            thread.run = None;
+        }
+        let run = stored
+            .threads
+            .iter()
+            .find(|thread| thread.id == thread_id)
+            .and_then(|thread| thread.run.clone());
+        let _ = cleanup_state.store.save(&stored).await;
+        drop(stored);
+        emit(&state_sender, json!({"type":"run_state","run":run}));
     });
     Ok(receiver)
+}
+
+async fn resume_prompt(state: &AppState, id: &str) -> std::result::Result<String, ApiError> {
+    let stored = state.store.state.lock().await;
+    let run = stored
+        .threads
+        .iter()
+        .find(|thread| thread.id == id)
+        .and_then(|thread| thread.run.as_ref())
+        .filter(|run| run.status == "paused" || run.status == "interrupted")
+        .ok_or_else(|| Error::Invalid("This thread has no interrupted run to resume.".into()))?;
+    Ok(format!(
+        "Resume: your previous run was interrupted ({}). Check the current state of the files and continue where you left off.",
+        run.reason.as_deref().unwrap_or_default()
+    ))
+}
+
+async fn resume_thread(
+    State(state): State<AppState>,
+    PathParam(id): PathParam<String>,
+) -> std::result::Result<Response, ApiError> {
+    let content = resume_prompt(&state, &id).await?;
+    let receiver = start_message(
+        state,
+        id,
+        PostMessage {
+            content,
+            route: None,
+            replace_from: None,
+            attachments: Vec::new(),
+            images: Vec::new(),
+        },
+    )
+    .await?;
+    let stream = UnboundedReceiverStream::new(receiver)
+        .map(|event| Ok::<Bytes, Infallible>(Bytes::from(event)));
+    let mut response = Response::new(Body::from_stream(stream));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/event-stream"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
+    );
+    Ok(response)
+}
+
+async fn dismiss_thread_run(
+    State(state): State<AppState>,
+    PathParam(id): PathParam<String>,
+) -> std::result::Result<StatusCode, ApiError> {
+    let mut stored = state.store.state.lock().await;
+    let thread = stored
+        .threads
+        .iter_mut()
+        .find(|thread| thread.id == id)
+        .ok_or_else(|| Error::NotFound("Thread not found.".into()))?;
+    thread.run = None;
+    state.store.save(&stored).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn resume_bridge_thread(
+    state: &AppState,
+    id: &str,
+) -> std::result::Result<UnboundedReceiver<String>, String> {
+    let content = resume_prompt(state, id)
+        .await
+        .map_err(|error| error.0.to_string())?;
+    start_bridge_message(
+        state,
+        id,
+        PostMessage {
+            content,
+            route: None,
+            replace_from: None,
+            attachments: Vec::new(),
+            images: Vec::new(),
+        },
+    )
+    .await
 }
 
 async fn stop_thread(
@@ -5256,6 +5365,15 @@ fn rate_limit_until(error: &Error, now: u64) -> Option<u64> {
     Some(now.saturating_add(retry_after_ms.unwrap_or(fallback)))
 }
 
+fn transient_network_error(error: &Error) -> bool {
+    match error {
+        Error::ProviderStatus { status, .. } => matches!(*status, 500 | 502 | 503 | 504),
+        Error::Http(error) => error.is_timeout() || error.is_connect(),
+        Error::Upstream(message) => message.to_ascii_lowercase().contains("overloaded"),
+        _ => false,
+    }
+}
+
 async fn run_route(
     state: AppState,
     thread: Thread,
@@ -5429,8 +5547,10 @@ async fn run_route(
                 },
             );
         }
-        let request = async {
-            if candidate.kind == ProviderKind::Cli {
+        let mut retries = 0;
+        let result = loop {
+            let request = async {
+                if candidate.kind == ProviderKind::Cli {
                 let partial = Arc::new(Mutex::new(String::new()));
                 let partial_for_delta = Arc::clone(&partial);
                 let sender_for_delta = sender.clone();
@@ -5469,8 +5589,8 @@ async fn run_route(
                         stopped: true,
                     }),
                 }
-            } else {
-                match toolset.as_mut() {
+                } else {
+                    match toolset.as_mut() {
                     Some(toolset) => {
                         run_agent_attempt(AgentAttempt {
                             state: &state,
@@ -5493,12 +5613,39 @@ async fn run_route(
                         usage: None,
                         stopped: false,
                     }),
+                    }
                 }
+            };
+            let result = tokio::select! {
+                result = request => result,
+                _ = sender.closed() => return,
+            };
+            if let Err(failure) = &result
+                && transient_network_error(&failure.error)
+                && !failure.tools_ran
+                && retries < 3
+            {
+                retries += 1;
+                emit(
+                    &sender,
+                    json!({"type":"retry","text":format!("Network hiccup, retrying ({retries}/3)"),"attempt":retries}),
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(1 << retries)) => {}
+                    _ = cancellation.cancelled() => {
+                        break Err(AgentFailure {
+                            error: Error::Upstream("Stopped.".into()),
+                            content: failure.content.clone(),
+                            tools: failure.tools.clone(),
+                            tools_ran: false,
+                            usage: failure.usage.clone(),
+                            stopped: true,
+                        });
+                    }
+                }
+                continue;
             }
-        };
-        let result = tokio::select! {
-            result = request => result,
-            _ = sender.closed() => return,
+            break result;
         };
         match result {
             Ok(outcome) => {
@@ -5551,6 +5698,19 @@ async fn run_route(
                 }
                 let error = failure.error.to_string();
                 notes.push(format!("{}: {error}", candidate.name));
+                if authentication_error(&failure.error) {
+                    let reason = format!("{} needs you to sign in again", candidate.name);
+                    let mut stored = state.store.state.lock().await;
+                    if let Some(current) = stored.threads.iter_mut().find(|current| current.id == thread.id)
+                        && let Some(run) = current.run.as_mut()
+                    {
+                        run.status = "paused".into();
+                        run.reason = Some(reason.clone());
+                    }
+                    let _ = state.store.save(&stored).await;
+                    emit(&sender, json!({"type":"paused","reason":reason}));
+                    return;
+                }
                 if failure.tools_ran {
                     let now = now_ms();
                     let usage = priced_usage(&state, &candidate, &entry.model, failure.usage.map(|usage| *usage),
@@ -5673,6 +5833,27 @@ async fn record_usage(state: &AppState, provider_id: &str, usage: Option<Usage>)
     let _ = state.store.save(&stored).await;
 }
 
+fn authentication_error(error: &Error) -> bool {
+    let message = match error {
+        Error::ProviderStatus {
+            status,
+            message,
+            ..
+        } => {
+            if matches!(status, 401 | 403) {
+                return true;
+            }
+            message.as_str()
+        }
+        Error::Upstream(message) => message.as_str(),
+        _ => return false,
+    };
+    let lower = message.to_ascii_lowercase();
+    ["not logged in", "login required", "authentication", "expired"]
+        .iter()
+        .any(|term| lower.contains(term))
+}
+
 fn record_step_usage(total: &mut Option<Usage>, input: u64, output: u64) {
     let usage = total.get_or_insert(Usage {
         input: 0,
@@ -5708,6 +5889,619 @@ mod tests {
         provider::ProviderKind,
         store::{Autonomy, ModelPrice, Provider, Thread},
     };
+
+    #[test]
+    fn autonomy_approval_policy_covers_builtin_and_mutating_targets() {
+        let read = ToolTarget::Builtin(BuiltinTool::ReadFile);
+        let write = ToolTarget::Builtin(BuiltinTool::WriteFile);
+        let command = ToolTarget::Builtin(BuiltinTool::RunCommand);
+        let mcp = ToolTarget::Mcp {
+            server_id: "server".into(),
+            tool_name: "mutate".into(),
+        };
+        for (autonomy, expected) in [
+            (Autonomy::Off, [false, true, true, true, true]),
+            (Autonomy::Low, [false, false, true, true, true]),
+            (Autonomy::Medium, [false, false, false, true, true]),
+            (Autonomy::High, [false, false, false, false, false]),
+        ] {
+            assert_eq!(
+                [
+                    needs_approval(autonomy, &read, None),
+                    needs_approval(autonomy, &write, None),
+                    needs_approval(autonomy, &command, Some("npm run test")),
+                    needs_approval(autonomy, &command, Some("git reset --hard HEAD")),
+                    needs_approval(autonomy, &mcp, None),
+                ],
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pool_candidates_skip_cooldowns_and_ninety_percent_and_sort_by_headroom() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let now = now_ms();
+        let provider = |id: &str, limits: Option<crate::store::ProviderLimits>| Provider {
+            id: id.into(),
+            kind: ProviderKind::Openai,
+            name: id.into(),
+            enabled: true,
+            base_url: Some("http://localhost".into()),
+            api_key: None,
+            models: vec!["model".into()],
+            prices: BTreeMap::new(),
+            cli: None,
+            pool: Some("accounts".into()),
+            limits,
+        };
+        {
+            let mut stored = store.state.lock().await;
+            stored.providers = vec![
+                provider(
+                    "primary",
+                    Some(crate::store::ProviderLimits {
+                        five_hour_tokens: Some(100),
+                        weekly_tokens: None,
+                    }),
+                ),
+                provider("unlimited-a", None),
+                provider("unlimited-b", None),
+                Provider {
+                    models: Vec::new(),
+                    ..provider("no-model-list", None)
+                },
+                provider(
+                    "more-headroom",
+                    Some(crate::store::ProviderLimits {
+                        five_hour_tokens: Some(100),
+                        weekly_tokens: None,
+                    }),
+                ),
+                provider(
+                    "less-headroom",
+                    Some(crate::store::ProviderLimits {
+                        five_hour_tokens: Some(100),
+                        weekly_tokens: None,
+                    }),
+                ),
+                provider("cooldown", None),
+            ];
+            stored.usage_ledger = vec![
+                crate::store::UsageMark {
+                    provider_id: "primary".into(),
+                    at_ms: now,
+                    tokens: 90,
+                },
+                crate::store::UsageMark {
+                    provider_id: "more-headroom".into(),
+                    at_ms: now,
+                    tokens: 10,
+                },
+                crate::store::UsageMark {
+                    provider_id: "less-headroom".into(),
+                    at_ms: now,
+                    tokens: 20,
+                },
+            ];
+        }
+        let state = AppState::test(store);
+        state
+            .cooldowns
+            .lock()
+            .await
+            .insert("cooldown".into(), now.saturating_add(60_000));
+        let plans = expand_route(
+            &state,
+            &[RouteEntry {
+                provider_id: "primary".into(),
+                model: "model".into(),
+            }],
+        )
+        .await;
+        let ids: Vec<_> = plans
+            .iter()
+            .map(|plan| plan.entry.provider_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "unlimited-a",
+                "unlimited-b",
+                "no-model-list",
+                "more-headroom",
+                "less-headroom"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limited_pool_member_fails_over_to_same_model_on_next_account() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let project = directory.path().join("project");
+        tokio::fs::create_dir(&project).await.expect("project");
+        let store = Store::open(&directory.path().join("data"))
+            .await
+            .expect("store");
+        let primary_requests = Arc::new(AtomicUsize::new(0));
+        let primary = Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let primary_requests = Arc::clone(&primary_requests);
+                move |Json(body): Json<Value>| {
+                    primary_requests.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        assert_eq!(body["model"], "same-model");
+                        Response::builder()
+                            .status(StatusCode::TOO_MANY_REQUESTS)
+                            .header("retry-after", "60")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(r#"{"error":{"message":"rate limit"}}"#))
+                            .expect("rate limit response")
+                    }
+                }
+            }),
+        );
+        let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("primary listener");
+        let primary_address = primary_listener.local_addr().expect("primary address");
+        let primary_server = tokio::spawn(async move {
+            axum::serve(primary_listener, primary)
+                .await
+                .expect("primary server");
+        });
+        let backup_requests = Arc::new(AtomicUsize::new(0));
+        let backup = Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let backup_requests = Arc::clone(&backup_requests);
+                move |Json(body): Json<Value>| {
+                    backup_requests.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        assert_eq!(body["model"], "same-model");
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"backup\"}}]}\n\ndata: [DONE]\n\n",
+                            ))
+                            .expect("backup response")
+                    }
+                }
+            }),
+        );
+        let backup_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("backup listener");
+        let backup_address = backup_listener.local_addr().expect("backup address");
+        let backup_server = tokio::spawn(async move {
+            axum::serve(backup_listener, backup)
+                .await
+                .expect("backup server");
+        });
+        let route = vec![RouteEntry {
+            provider_id: "primary".into(),
+            model: "same-model".into(),
+        }];
+        let mut thread = Thread::new(
+            String::new(),
+            Some(project.to_string_lossy().into_owned()),
+            route.clone(),
+        );
+        thread.id = "pool-thread".into();
+        thread.messages.push(StoredMessage {
+            id: "user".into(),
+            role: "user".into(),
+            content: "Continue".into(),
+            provider_id: None,
+            provider_name: None,
+            model: None,
+            duration_ms: None,
+            notes: Vec::new(),
+            tools: Vec::new(),
+            usage: None,
+            attachments: Vec::new(),
+            images: Vec::new(),
+            changes: Vec::new(),
+            kind: None,
+            created_at: now_ms(),
+        });
+        {
+            let mut stored = store.state.lock().await;
+            for (id, name, address) in [
+                ("primary", "Primary", primary_address),
+                ("backup", "Backup", backup_address),
+            ] {
+                stored.providers.push(Provider {
+                    id: id.into(),
+                    kind: ProviderKind::Openai,
+                    name: name.into(),
+                    enabled: true,
+                    base_url: Some(format!("http://{address}/v1")),
+                    api_key: None,
+                    models: vec!["same-model".into()],
+                    prices: BTreeMap::new(),
+                    cli: None,
+                    pool: Some("accounts".into()),
+                    limits: None,
+                });
+            }
+            stored.threads.push(thread.clone());
+            store.save(&stored).await.expect("save fixture");
+        }
+        let state = AppState::test(store.clone());
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        run_route(state.clone(), thread, route, sender, CancellationToken::new()).await;
+
+        assert_eq!(primary_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(backup_requests.load(Ordering::SeqCst), 1);
+        assert!(state.cooldowns.lock().await["primary"] > now_ms());
+        let stored = store.state.lock().await;
+        let assistant = stored.threads[0].messages.last().expect("assistant response");
+        assert_eq!(assistant.provider_id.as_deref(), Some("backup"));
+        assert_eq!(assistant.model.as_deref(), Some("same-model"));
+        drop(stored);
+        let mut events = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            if let Some(payload) = event.strip_prefix("data: ")
+                && let Ok(value) = serde_json::from_str::<Value>(payload)
+            {
+                events.push(value);
+            }
+        }
+        assert!(events.iter().any(|event| {
+            event["pool"].as_bool() == Some(true)
+                && event["text"] == "Switching account: Primary hit its limit"
+        }));
+        primary_server.abort();
+        backup_server.abort();
+    }
+
+    #[test]
+    fn rate_limit_classifier_honors_retry_after_and_usage_window_text() {
+        assert_eq!(
+            rate_limit_until(
+                &Error::ProviderStatus {
+                    status: 429,
+                    message: "Too many requests".into(),
+                    retry_after: Some("30".into()),
+                },
+                1_000,
+            ),
+            Some(31_000)
+        );
+        let retry_after = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(90));
+        let date_reset = rate_limit_until(
+            &Error::ProviderStatus {
+                status: 429,
+                message: "rate limit".into(),
+                retry_after: Some(retry_after),
+            },
+            1_000,
+        )
+        .expect("Retry-After date");
+        assert!((81_000..=91_000).contains(&date_reset));
+        assert_eq!(
+            rate_limit_until(
+                &Error::Upstream("weekly usage limit reached".into()),
+                1_000,
+            ),
+            Some(3_601_000)
+        );
+        assert_eq!(
+            rate_limit_until(&Error::Upstream("quota exhausted".into()), 1_000),
+            Some(3_601_000)
+        );
+        assert_eq!(
+            rate_limit_until(
+                &Error::Upstream("temporary network issue".into()),
+                1_000,
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn service_unavailable_retries_same_provider_then_succeeds() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let project = directory.path().join("project");
+        tokio::fs::create_dir(&project).await.expect("project");
+        let store = Store::open(&directory.path().join("data"))
+            .await
+            .expect("store");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let fake = Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let requests = Arc::clone(&requests);
+                move || {
+                    let attempt = requests.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if attempt == 0 {
+                            Response::builder()
+                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                .body(Body::from(r#"{"error":{"message":"overloaded"}}"#))
+                                .expect("retry response")
+                        } else {
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/event-stream")
+                                .body(Body::from(
+                                    "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"}}]}\n\ndata: [DONE]\n\n",
+                                ))
+                                .expect("success response")
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, fake).await.expect("fake server");
+        });
+        let route = vec![RouteEntry {
+            provider_id: "retry".into(),
+            model: "model".into(),
+        }];
+        let mut thread = Thread::new(
+            String::new(),
+            Some(project.to_string_lossy().into_owned()),
+            route.clone(),
+        );
+        thread.id = "retry-thread".into();
+        thread.messages.push(StoredMessage {
+            id: "user".into(),
+            role: "user".into(),
+            content: "Continue".into(),
+            provider_id: None,
+            provider_name: None,
+            model: None,
+            duration_ms: None,
+            notes: Vec::new(),
+            tools: Vec::new(),
+            usage: None,
+            attachments: Vec::new(),
+            images: Vec::new(),
+            changes: Vec::new(),
+            kind: None,
+            created_at: now_ms(),
+        });
+        {
+            let mut stored = store.state.lock().await;
+            stored.providers.push(Provider {
+                id: "retry".into(),
+                kind: ProviderKind::Openai,
+                name: "Retry".into(),
+                enabled: true,
+                base_url: Some(format!("http://{address}/v1")),
+                api_key: None,
+                models: vec!["model".into()],
+                prices: BTreeMap::new(),
+                cli: None,
+                pool: None,
+                limits: None,
+            });
+            stored.threads.push(thread.clone());
+            store.save(&stored).await.expect("save fixture");
+        }
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        run_route(
+            AppState::test(store.clone()),
+            thread,
+            route,
+            sender,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        let mut events = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            if let Some(payload) = event.strip_prefix("data: ")
+                && let Ok(value) = serde_json::from_str::<Value>(payload)
+            {
+                events.push(value);
+            }
+        }
+        assert!(events.iter().any(|event| {
+            event["type"] == "retry"
+                && event["text"] == "Network hiccup, retrying (1/3)"
+        }));
+        let stored = store.state.lock().await;
+        assert_eq!(
+            stored.threads[0].messages.last().map(|message| message.content.as_str()),
+            Some("recovered")
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unauthorized_provider_pauses_the_thread_with_sign_in_reason() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let project = directory.path().join("project");
+        tokio::fs::create_dir(&project).await.expect("project");
+        let store = Store::open(&directory.path().join("data"))
+            .await
+            .expect("store");
+        let auth_requests = Arc::new(AtomicUsize::new(0));
+        let fake = Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let auth_requests = Arc::clone(&auth_requests);
+                move || {
+                    auth_requests.fetch_add(1, Ordering::SeqCst);
+                    async {
+                        Response::builder()
+                            .status(StatusCode::UNAUTHORIZED)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(r#"{"error":{"message":"expired token"}}"#))
+                            .expect("unauthorized response")
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, fake).await.expect("fake server");
+        });
+        let route = vec![RouteEntry {
+            provider_id: "auth".into(),
+            model: "model".into(),
+        }];
+        let mut thread = Thread::new(
+            String::new(),
+            Some(project.to_string_lossy().into_owned()),
+            route.clone(),
+        );
+        thread.id = "auth-thread".into();
+        thread.run = Some(crate::store::RunMark {
+            started_at: now_ms(),
+            status: "running".into(),
+            reason: None,
+            resumes: 0,
+        });
+        thread.messages.push(StoredMessage {
+            id: "user".into(),
+            role: "user".into(),
+            content: "Continue".into(),
+            provider_id: None,
+            provider_name: None,
+            model: None,
+            duration_ms: None,
+            notes: Vec::new(),
+            tools: Vec::new(),
+            usage: None,
+            attachments: Vec::new(),
+            images: Vec::new(),
+            changes: Vec::new(),
+            kind: None,
+            created_at: now_ms(),
+        });
+        {
+            let mut stored = store.state.lock().await;
+            stored.providers.push(Provider {
+                id: "auth".into(),
+                kind: ProviderKind::Openai,
+                name: "Auth Provider".into(),
+                enabled: true,
+                base_url: Some(format!("http://{address}/v1")),
+                api_key: None,
+                models: vec!["model".into()],
+                prices: BTreeMap::new(),
+                cli: None,
+                pool: None,
+                limits: None,
+            });
+            stored.threads.push(thread.clone());
+            store.save(&stored).await.expect("save fixture");
+        }
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        run_route(
+            AppState::test(store.clone()),
+            thread,
+            route,
+            sender,
+            CancellationToken::new(),
+        )
+        .await;
+        let mut events = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            if let Some(payload) = event.strip_prefix("data: ")
+                && let Ok(value) = serde_json::from_str::<Value>(payload)
+            {
+                events.push(value);
+            }
+        }
+        assert!(events.iter().any(|event| {
+            event["type"] == "paused"
+                && event["reason"] == "Auth Provider needs you to sign in again"
+        }));
+        assert_eq!(auth_requests.load(Ordering::SeqCst), 1);
+        let stored = store.state.lock().await;
+        let run = stored.threads[0].run.as_ref().expect("run mark");
+        assert_eq!(run.status, "paused");
+        assert_eq!(
+            run.reason.as_deref(),
+            Some("Auth Provider needs you to sign in again")
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn usage_ledger_appends_known_usage_and_prunes_marks_older_than_eight_days() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let now = now_ms();
+        store.state.lock().await.usage_ledger = vec![
+            crate::store::UsageMark {
+                provider_id: "provider".into(),
+                at_ms: now.saturating_sub(9 * 24 * 60 * 60 * 1000),
+                tokens: 10,
+            },
+            crate::store::UsageMark {
+                provider_id: "provider".into(),
+                at_ms: now.saturating_sub(60 * 60 * 1000),
+                tokens: 20,
+            },
+        ];
+        record_usage(
+            &AppState::test(store.clone()),
+            "provider",
+            Some(Usage {
+                input: 3,
+                output: 4,
+                cost: None,
+                billed_input: None,
+            }),
+        )
+        .await;
+        let stored = store.state.lock().await;
+        assert_eq!(stored.usage_ledger.len(), 2);
+        assert!(stored.usage_ledger.iter().all(|mark| mark.at_ms >= now.saturating_sub(8 * 24 * 60 * 60 * 1000)));
+        assert_eq!(stored.usage_ledger.last().map(|mark| mark.tokens), Some(7));
+    }
+
+    #[test]
+    fn sandbox_argv_mounts_the_project_and_disables_network_by_default() {
+        assert_eq!(
+            docker_argv_builder(
+                "/project/worktree",
+                "npm run dev",
+                "node:22-bookworm",
+                false,
+                "capri-thread-4",
+            ),
+            [
+                "run",
+                "--rm",
+                "-i",
+                "--name",
+                "capri-thread-4",
+                "-v",
+                "/project/worktree:/work",
+                "-w",
+                "/work",
+                "-e",
+                "CAPRI_PORT",
+                "-e",
+                "PORT",
+                "--network",
+                "none",
+                "node:22-bookworm",
+                "sh",
+                "-lc",
+                "npm run dev",
+            ]
+            .map(str::to_owned)
+        );
+    }
 
     #[test]
     fn cli_provider_toggle_persists_and_controls_route_availability() {

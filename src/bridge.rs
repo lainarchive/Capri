@@ -931,7 +931,9 @@ async fn run_turns(
                         crate::api::interrupt_bridge_thread(&state, &pending.thread_id).await;
                         return;
                     }
-                    if !is_main {
+                    if event.get("event").and_then(Value::as_str) == Some("thread.run") {
+                        event["thread"] = json!(pending.thread_id);
+                    } else if !is_main {
                         event["session"] = json!(pending.thread_id);
                     }
                     ended |= event.get("event").and_then(Value::as_str) == Some("turn.end");
@@ -1269,6 +1271,8 @@ async fn dispatch(
         "thread.create" => thread_create(state, request).await,
         "thread.set_auto_approve" => thread_set_auto_approve(state, request).await,
         "thread.set_autonomy" => thread_set_autonomy(state, request).await,
+        "thread.resume" => thread_resume(state, runtime, outgoing, request).await,
+        "thread.dismiss_run" => thread_dismiss_run(state, request).await,
         "thread.open" => thread_open(state, runtime, request).await,
         "thread.remove" => thread_remove(state, runtime, request).await,
         "chat.compare.keep" => compare_keep(state, runtime, request).await,
@@ -2029,7 +2033,81 @@ async fn thread_set_autonomy(state: &AppState, request: &Value) -> Result<Value,
     if autonomy != crate::store::Autonomy::High {
         state.session_auto_approve.lock().await.remove(id);
     }
-    Ok(json!({"auto_approve":auto_approve}))
+    Ok(json!({
+        "auto_approve":autonomy == crate::store::Autonomy::High,
+        "autonomy":autonomy
+    }))
+}
+
+async fn thread_resume(
+    state: &AppState,
+    runtime: &BridgeRuntime,
+    outgoing: &mpsc::UnboundedSender<Message>,
+    request: &Value,
+) -> Result<Value, BridgeError> {
+    let bot = bot_param(request)?;
+    let agent = find_agent(&state.store, bot.clone()).await?;
+    let id = request
+        .get("thread")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or(("bad_request", "A thread id is required.".into()))?;
+    {
+        let stored = state.store.state.lock().await;
+        if !stored.threads.iter().any(|thread| {
+            thread.id == id && thread.agent_id.as_deref() == Some(agent.id.as_str())
+        }) {
+            return Err(("not_found", "Thread not found.".into()));
+        }
+    }
+    {
+        let mut inner = runtime.inner.lock().await;
+        if inner.active.contains(id) {
+            return Err(("busy", "This chat is already running.".into()));
+        }
+        inner.active.insert(id.to_owned());
+    }
+    let receiver = match crate::api::resume_bridge_thread(state, id).await {
+        Ok(receiver) => receiver,
+        Err(error) => {
+            runtime.inner.lock().await.active.remove(id);
+            return Err(("bad_request", error));
+        }
+    };
+    tokio::spawn(run_turns(
+        state.clone(),
+        runtime.clone(),
+        outgoing.clone(),
+        PendingTurn {
+            bot,
+            thread_id: id.to_owned(),
+            receiver,
+        },
+    ));
+    Ok(json!({}))
+}
+
+async fn thread_dismiss_run(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let bot = bot_param(request)?;
+    let agent = find_agent(&state.store, bot).await?;
+    let id = request
+        .get("thread")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or(("bad_request", "A thread id is required.".into()))?;
+    let mut stored = state.store.state.lock().await;
+    let thread = stored
+        .threads
+        .iter_mut()
+        .find(|thread| thread.id == id && thread.agent_id.as_deref() == Some(agent.id.as_str()))
+        .ok_or(("not_found", "Thread not found.".into()))?;
+    thread.run = None;
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| ("internal", error.to_string()))?;
+    Ok(json!({}))
 }
 
 async fn thread_open(
@@ -4319,6 +4397,56 @@ mod tests {
             vec![json!({
                 "event":"status","bot":"capri","fallback":true,
                 "text":"Switching from first to fallback model m: busy"
+            })]
+        );
+    }
+
+    #[test]
+    fn core_retry_pause_and_pool_fallback_events_are_presented() {
+        let mut tool_names = HashMap::new();
+        assert_eq!(
+            translate_core_event(
+                "capri",
+                &json!({"type":"run_state","run":{"status":"paused","reason":"sign in"}}),
+                &mut tool_names,
+            ),
+            vec![json!({
+                "event":"thread.run","bot":"capri","run":{"status":"paused","reason":"sign in"}
+            })]
+        );
+        assert_eq!(
+            translate_core_event(
+                "capri",
+                &json!({"type":"retry","text":"Network hiccup, retrying (1/3)"}),
+                &mut tool_names,
+            ),
+            vec![json!({
+                "event":"status","bot":"capri","text":"Network hiccup, retrying (1/3)"
+            })]
+        );
+        assert_eq!(
+            translate_core_event(
+                "capri",
+                &json!({"type":"paused","reason":"Provider needs you to sign in again"}),
+                &mut tool_names,
+            ),
+            vec![
+                json!({"event":"status","bot":"capri","text":"Paused: Provider needs you to sign in again"}),
+                json!({"event":"turn.end","bot":"capri","outcome":"error"})
+            ]
+        );
+        assert_eq!(
+            translate_core_event(
+                "capri",
+                &json!({
+                    "type":"fallback",
+                    "pool":true,
+                    "text":"Switching account: Primary hit its limit"
+                }),
+                &mut tool_names,
+            ),
+            vec![json!({
+                "event":"status","bot":"capri","fallback":true,"text":"Switching account: Primary hit its limit"
             })]
         );
     }

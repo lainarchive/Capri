@@ -682,6 +682,12 @@ function GeneralPage() {
     <div className="st-page">
       <div className="st-gh st-gh0">{t("set.appearance")}</div>
       <Appearance />
+      <div className="st-gh">{t("set.general")}</div>
+      <div className="st-grp">
+        <Row title={t("set.autoResume")} hint={t("set.autoResumeHint")}>
+          <AutoResumeToggle />
+        </Row>
+      </div>
       <div className="st-gh">{t("setup.section")}</div>
       <div className="st-grp">
         <Row title={t("setup.runAgain")} hint={t("setup.runAgainHint")}>
@@ -750,6 +756,36 @@ function GeneralPage() {
         <TraceRow />
       </div>
     </div>
+  );
+}
+
+function AutoResumeToggle() {
+  const [enabled, setEnabled] = useState(true);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let active = true;
+    void capriApi<{ auto_resume: boolean }>("GET", "/api/settings/general")
+      .then((settings) => {
+        if (active) setEnabled(settings.auto_resume);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+  return (
+    <Toggle
+      on={enabled}
+      label={t("set.autoResume")}
+      disabled={busy}
+      onChange={(next) => {
+        setBusy(true);
+        void capriApi<{ auto_resume: boolean }>("PUT", "/api/settings/general", { auto_resume: next })
+          .then((settings) => setEnabled(settings.auto_resume))
+          .finally(() => setBusy(false));
+      }}
+      testId="set-auto-resume"
+    />
   );
 }
 
