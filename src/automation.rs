@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     api::{AppState, PostMessage},
-    store::{Mode, RouteEntry, Store, Thread, now_ms},
+    store::{Autonomy, Goal, GoalStatus, Mode, RouteEntry, Store, Thread, now_ms},
 };
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -295,16 +295,7 @@ async fn run_automation(store: Store, automation: Automation) {
         thread.agent_id = Some(agent.id);
         thread.automation_id = Some(automation.id.clone());
         thread.mode = automation.mode.into();
-        if let Some(check) = automation.goal_check.as_ref() {
-            thread.goal = Some(crate::store::Goal {
-                objective: automation.prompt.clone(),
-                check: Some(check.clone()),
-                max_turns: 20,
-                turns: 0,
-                status: crate::store::GoalStatus::Active,
-                last_check: None,
-            });
-        }
+        apply_goal_check(&mut thread, &automation);
         let id = thread.id.clone();
         stored.threads.push(thread.clone());
         if store.save(&stored).await.is_err() {
@@ -387,9 +378,42 @@ async fn run_automation(store: Store, automation: Automation) {
             _ => {}
         }
     }
-    let (status, summary) = completion_result(needs_you, error, completed, reply);
+    let goal_status = if automation.goal_check.is_some() {
+        let stored = store.state.lock().await;
+        stored
+            .threads
+            .iter()
+            .find(|thread| thread.id == thread_id)
+            .and_then(|thread| thread.goal.as_ref().map(|goal| goal.status))
+    } else {
+        None
+    };
+    let Some((status, summary)) = completion_result(
+        needs_you,
+        error,
+        completed,
+        reply,
+        automation.goal_check.is_some(),
+        goal_status,
+    ) else {
+        return;
+    };
 
     finish(&store, &automation, Some(thread_id), status, summary).await;
+}
+
+fn apply_goal_check(thread: &mut Thread, automation: &Automation) {
+    if let Some(check) = automation.goal_check.as_ref() {
+        thread.autonomy = Autonomy::Medium;
+        thread.goal = Some(Goal {
+            objective: automation.prompt.clone(),
+            check: Some(check.clone()),
+            max_turns: 20,
+            turns: 0,
+            status: GoalStatus::Active,
+            last_check: None,
+        });
+    }
 }
 
 fn completion_result(
@@ -397,21 +421,32 @@ fn completion_result(
     error: Option<String>,
     completed: bool,
     reply: String,
-) -> (&'static str, String) {
+    goal_required: bool,
+    goal_status: Option<GoalStatus>,
+) -> Option<(&'static str, String)> {
     if needs_you {
-        (
+        Some((
             "needs_you",
             "Needs approval: open this thread to continue.".to_owned(),
-        )
+        ))
     } else if let Some(error) = error {
-        ("error", error)
+        Some(("error", error))
     } else if !completed {
-        (
+        Some((
             "error",
             "Automation run ended before a final response.".to_owned(),
-        )
+        ))
+    } else if goal_required {
+        match goal_status {
+            Some(GoalStatus::Met) => Some(("met", reply)),
+            Some(GoalStatus::Exhausted) => {
+                Some(("exhausted", "Automation goal exhausted.".into()))
+            }
+            Some(GoalStatus::Stopped) => Some(("stopped", "Automation goal stopped.".into())),
+            Some(GoalStatus::Active) | None => None,
+        }
     } else {
-        ("done", reply)
+        Some(("done", reply))
     }
 }
 
@@ -619,11 +654,58 @@ mod tests {
     #[test]
     fn unattended_approval_is_needs_you() {
         assert_eq!(
-            completion_result(true, None, false, String::new()),
-            (
+            completion_result(true, None, false, String::new(), false, None),
+            Some((
                 "needs_you",
                 "Needs approval: open this thread to continue.".into()
-            )
+            ))
+        );
+    }
+
+    #[test]
+    fn goal_checks_enable_medium_autonomy_and_wait_for_terminal_goal_status() {
+        let mut thread = Thread::new("automation".into(), None, Vec::new());
+        let mut job = automation("every 5 minutes", true, 0);
+        job.goal_check = Some("cargo test".into());
+        apply_goal_check(&mut thread, &job);
+        assert_eq!(thread.autonomy, Autonomy::Medium);
+        assert_eq!(
+            thread.goal.as_ref().and_then(|goal| goal.check.as_deref()),
+            Some("cargo test")
+        );
+
+        assert_eq!(
+            completion_result(
+                false,
+                None,
+                true,
+                "done".into(),
+                true,
+                Some(GoalStatus::Active),
+            ),
+            None
+        );
+        assert_eq!(
+            completion_result(
+                false,
+                None,
+                true,
+                "done".into(),
+                true,
+                Some(GoalStatus::Met),
+            ),
+            Some(("met", "done".into()))
+        );
+        assert_eq!(
+            completion_result(
+                false,
+                None,
+                true,
+                "unfinished".into(),
+                true,
+                Some(GoalStatus::Exhausted),
+            ),
+            Some(("exhausted", "Automation goal exhausted.".into()))
         );
     }
 
