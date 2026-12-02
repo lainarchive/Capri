@@ -30,6 +30,8 @@ type BridgeError = (&'static str, String);
 #[derive(Clone, Default)]
 struct BridgeRuntime {
     inner: Arc<Mutex<RuntimeState>>,
+    #[cfg(test)]
+    store_index_url: Option<String>,
 }
 
 #[derive(Default)]
@@ -96,7 +98,7 @@ pub(crate) async fn upgrade(
     let revoked = revoked
         .map(|Extension(token)| token)
         .unwrap_or_default();
-    upgrade.on_upgrade(move |socket| run(state, socket, revoked))
+    upgrade.on_upgrade(move |socket| run(state, socket, revoked, BridgeRuntime::default()))
 }
 
 fn bridge_origin_allowed(
@@ -165,15 +167,23 @@ fn normalize_authority_host(host: &str) -> &str {
         .unwrap_or(host)
 }
 
-async fn run(state: AppState, socket: WebSocket, revoked: CancellationToken) {
+async fn run(
+    state: AppState,
+    socket: WebSocket,
+    revoked: CancellationToken,
+    runtime: BridgeRuntime,
+) {
     let (mut sink, mut stream) = socket.split();
     let (outgoing, mut messages) = mpsc::unbounded_channel::<Message>();
     let mut events = state.store.subscribe_events();
     let event_outgoing = outgoing.clone();
+    let event_revoked = revoked.clone();
     let (stop_events, mut stop_receiver) = oneshot::channel();
     tokio::spawn(async move {
         loop {
             tokio::select! {
+                biased;
+                _ = event_revoked.cancelled() => break,
                 _ = &mut stop_receiver => break,
                 event = events.recv() => match event {
                     Ok(event) => {
@@ -195,7 +205,6 @@ async fn run(state: AppState, socket: WebSocket, revoked: CancellationToken) {
             }
         }
     });
-    let runtime = BridgeRuntime::default();
     let mut revoked_now = false;
     loop {
         let message = tokio::select! {
@@ -224,24 +233,31 @@ async fn run(state: AppState, socket: WebSocket, revoked: CancellationToken) {
         };
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let op = request.get("op").and_then(Value::as_str).unwrap_or("");
-        let (result, pending) = if op == "chat.send" {
-            let result = prepare_send(&state, &runtime, &outgoing, &request).await;
-            match result {
-                Ok((result, pending)) => (Ok(result), pending.into_iter().collect()),
-                Err(error) => (Err(error), Vec::new()),
+        let (result, pending) = tokio::select! {
+            _ = revoked.cancelled() => {
+                revoked_now = true;
+                break;
             }
-        } else if op == "chat.compare" {
-            match prepare_compare(&state, &runtime, &outgoing, &request).await {
-                Ok((result, pending)) => (Ok(result), pending),
-                Err(error) => (Err(error), Vec::new()),
-            }
-        } else if op == "chat.steer" {
-            (steer(&state, &runtime, &outgoing, &request).await, Vec::new())
-        } else {
-            (
-                dispatch(&state, &runtime, &outgoing, op, &request).await,
-                Vec::new(),
-            )
+            result = async {
+                if op == "chat.send" {
+                    match prepare_send(&state, &runtime, &outgoing, &request).await {
+                        Ok((result, pending)) => (Ok(result), pending.into_iter().collect()),
+                        Err(error) => (Err(error), Vec::new()),
+                    }
+                } else if op == "chat.compare" {
+                    match prepare_compare(&state, &runtime, &outgoing, &request).await {
+                        Ok((result, pending)) => (Ok(result), pending),
+                        Err(error) => (Err(error), Vec::new()),
+                    }
+                } else if op == "chat.steer" {
+                    (steer(&state, &runtime, &outgoing, &request).await, Vec::new())
+                } else {
+                    (
+                        dispatch(&state, &runtime, &outgoing, op, &request).await,
+                        Vec::new(),
+                    )
+                }
+            } => result,
         };
         let frame = match result {
             Ok(result) => json!({"id":id,"ok":true,"result":result}),
@@ -1390,7 +1406,7 @@ async fn dispatch(
             let client = Client::builder()
                 .build()
                 .map_err(|error| ("upstream", error.to_string()))?;
-            let index = plugin_store::fetch_index(&client)
+            let index = fetch_plugin_store_index(runtime, &client)
                 .await
                 .map_err(plugin_store_bridge_error)?;
             let entry = index
@@ -1650,6 +1666,19 @@ fn plugin_store_bridge_error(error: plugin_store::PluginStoreError) -> BridgeErr
             (code, error.to_string())
         }
     }
+}
+
+async fn fetch_plugin_store_index(
+    runtime: &BridgeRuntime,
+    client: &Client,
+) -> Result<plugin_store::StoreIndex, plugin_store::PluginStoreError> {
+    #[cfg(test)]
+    if let Some(url) = runtime.store_index_url.as_deref() {
+        return plugin_store::fetch_index_at(client, url).await;
+    }
+    #[cfg(not(test))]
+    let _ = runtime;
+    plugin_store::fetch_index(client).await
 }
 
 async fn plugin_store_catalog(store: &Store) -> Result<Value, BridgeError> {
@@ -3008,6 +3037,7 @@ mod tests {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
+        sync::Notify,
         time::timeout,
     };
 
@@ -3131,6 +3161,125 @@ mod tests {
         .expect("close frame");
         assert_eq!(close_frame[0] & 0x0f, 0x08);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn bridge_revocation_closes_during_a_slow_store_install() {
+        let data = tempfile::tempdir().expect("data directory");
+        let store = Store::open(data.path()).await.expect("store");
+        let state = AppState::test(store);
+        let revoked = CancellationToken::new();
+
+        let index_requested = Arc::new(Notify::new());
+        let index_app = Router::new().route(
+            "/index.json",
+            get({
+                let index_requested = index_requested.clone();
+                move || {
+                    let index_requested = index_requested.clone();
+                    async move {
+                        index_requested.notify_one();
+                        std::future::pending::<axum::http::StatusCode>().await
+                    }
+                }
+            }),
+        );
+        let index_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("index listener");
+        let index_address = index_listener.local_addr().expect("index address");
+        let index_server = tokio::spawn(async move {
+            axum::serve(index_listener, index_app)
+                .await
+                .expect("index server");
+        });
+
+        let runtime = BridgeRuntime {
+            store_index_url: Some(format!("http://{index_address}/index.json")),
+            ..BridgeRuntime::default()
+        };
+        let route_state = state.clone();
+        let route_revoked = revoked.clone();
+        let route_runtime = runtime.clone();
+        let app = Router::new().route(
+            "/bridge",
+            get(move |upgrade: WebSocketUpgrade| {
+                let state = route_state.clone();
+                let revoked = route_revoked.clone();
+                let runtime = route_runtime.clone();
+                async move {
+                    upgrade.on_upgrade(move |socket| run(state, socket, revoked, runtime))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bridge listener");
+        let address = listener.local_addr().expect("bridge address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("bridge server");
+        });
+
+        let mut stream = TcpStream::connect(address).await.expect("connect");
+        stream
+            .write_all(
+                b"GET /bridge HTTP/1.1\r\n\
+                  Host: localhost\r\n\
+                  Connection: Upgrade\r\n\
+                  Upgrade: websocket\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  Sec-WebSocket-Version: 13\r\n\
+                  \r\n",
+            )
+            .await
+            .expect("websocket request");
+        let mut headers = Vec::new();
+        loop {
+            let mut byte = [0; 1];
+            stream.read_exact(&mut byte).await.expect("response headers");
+            headers.push(byte[0]);
+            if headers.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(headers.starts_with(b"HTTP/1.1 101"));
+
+        let payload = json!({
+            "id":"slow-request",
+            "op":"plugins.store_install",
+            "plugin_id":"word-count"
+        })
+        .to_string();
+        assert!(payload.len() < 126);
+        let mask = [0x13, 0x37, 0x42, 0x99];
+        let mut frame = Vec::with_capacity(payload.len() + 6);
+        frame.push(0x81);
+        frame.push(0x80 | payload.len() as u8);
+        frame.extend_from_slice(&mask);
+        frame.extend(
+            payload
+                .bytes()
+                .enumerate()
+                .map(|(index, byte)| byte ^ mask[index % mask.len()]),
+        );
+        stream.write_all(&frame).await.expect("store request");
+
+        timeout(Duration::from_secs(2), index_requested.notified())
+            .await
+            .expect("store index request timeout");
+        revoked.cancel();
+
+        let mut close_frame = [0; 2];
+        timeout(
+            Duration::from_secs(2),
+            stream.read_exact(&mut close_frame),
+        )
+        .await
+        .expect("websocket close timeout")
+        .expect("close frame");
+        assert_eq!(close_frame[0] & 0x0f, 0x08);
+        server.abort();
+        index_server.abort();
     }
 
     #[tokio::test]
