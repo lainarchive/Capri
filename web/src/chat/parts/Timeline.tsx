@@ -314,6 +314,14 @@ export function Timeline({
     </div>
   ) : null;
 
+  let lastRenderedItem = -1;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.kind === "activity" && chat?.turn?.id === item.turn.id && !turnHasActivity(item.turn)) continue;
+    lastRenderedItem = i;
+    break;
+  }
+
   return (
     <div
       className={`thread${nav.pin ? " pin-on" : ""}`}
@@ -389,7 +397,7 @@ export function Timeline({
             {it.id === slotId && !aboveLine && typingRow}
             {label && <div className="day">{label}</div>}
             {aboveLine && it.id === liveId && typingRow}
-            <div className={`row row-${it.kind === "progress" ? "assistant" : it.kind}${liveLine ? " live-line" : ""}`} data-kind={it.kind} {...(it.kind === "user" ? { "data-item": it.id } : {})}>
+            <div className={`row row-${it.kind === "progress" ? "assistant" : it.kind}${liveLine ? " live-line" : ""}${!liveLine && i !== lastRenderedItem ? " content-skip" : ""}`} data-kind={it.kind} {...(it.kind === "user" ? { "data-item": it.id } : {})}>
               {liveFace && <LiveFace bot={bot.name} face={face} on={!asking} />}
               {render(it, label ? undefined : items[i - 1], i)}
             </div>

@@ -252,6 +252,10 @@
   position: relative;
   padding-block: calc((var(--fs-msg) * var(--lh-msg) + 18px - 30px) / 2);
 }
+.thread > .row.content-skip:not(.live-line) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
 .thread > .row-activity.live-line > .ui-ring-w {
   position: absolute;
   left: 0;
