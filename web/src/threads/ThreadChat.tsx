@@ -65,10 +65,6 @@ export function ThreadChat({ bot, thread, hideHeader = false }: { bot: Bot; thre
   const Picker = slots.modelPicker;
   return (
     <>
-      {setupNotice && <div className="thread-setup-notice" role="status" data-testid="setup-notice">
-        <strong>{setupNotice.status}</strong>
-        {setupNotice.output && <pre>{setupNotice.output}</pre>}
-      </div>}
       {!hideHeader && <header className="head th-head" data-testid="thread-header">
         <button type="button" className="who-btn" onClick={() => void s.openThread(bot.name, null)} title={bot.display_name} data-testid="thread-back">
           <Avatar bot={bot.name} size={26} />
@@ -92,6 +88,10 @@ export function ThreadChat({ bot, thread, hideHeader = false }: { bot: Bot; thre
         </div>
       </header>}
       <div className="pane" data-pane={key} data-testid="thread-chat" data-thread={thread}>
+        {setupNotice && <div className="thread-setup-notice" role="status" data-testid="setup-notice">
+          <strong>{setupNotice.status}</strong>
+          {setupNotice.output && <pre>{setupNotice.output}</pre>}
+        </div>}
         {reviewMode && row?.cwd ? <ThreadReview bot={bot.name} thread={thread} /> : <>
         <Timeline
           bot={as}
