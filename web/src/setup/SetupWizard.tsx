@@ -9,7 +9,7 @@ import capriMark from "../assets/capri-mark.png";
 import "./setup.css";
 
 type OllamaStatus = { running: boolean; models: string[] };
-type ProviderDraft = { name: string; kind: "openai" | "anthropic"; base_url: string; api_key: string };
+export type ProviderDraft = { name: string; kind: "openai" | "anthropic"; base_url: string; api_key: string };
 
 const PRESETS = [
   { id: "openrouter", key: "setup.openrouter" as Key, name: "OpenRouter", kind: "openai", base_url: "https://openrouter.ai/api/v1" },
@@ -17,6 +17,18 @@ const PRESETS = [
   { id: "anthropic", key: "setup.anthropic" as Key, name: "Anthropic", kind: "anthropic", base_url: "https://api.anthropic.com" },
   { id: "google", key: "setup.google" as Key, name: "Google AI Studio", kind: "openai", base_url: "https://generativelanguage.googleapis.com/v1beta/openai/" },
 ] as const;
+
+export function providerDraftForPreset(current: ProviderDraft, id: string): ProviderDraft {
+  const choice = PRESETS.find((item) => item.id === id);
+  return {
+    ...current,
+    name: choice?.name ?? (id === "custom" ? "Custom" : "Ollama"),
+    kind: choice?.kind ?? "openai",
+    base_url: choice?.base_url ?? (id === "custom" ? "" : "http://localhost:11434/v1/"),
+    api_key: "",
+  };
+}
+
 const LAYOUT_KEYS: Record<"omher" | "codex" | "rail", Key> = {
   omher: "setup.layout.omher",
   codex: "setup.layout.codex",
@@ -144,14 +156,7 @@ export function SetupWizard() {
     setConnectedProvider(null);
     setProviderMessage("");
     setError("");
-    const choice = PRESETS.find((item) => item.id === id);
-    setDraft((current) => ({
-      ...current,
-      name: choice?.name ?? (id === "custom" ? "Custom" : "Ollama"),
-      kind: choice?.kind ?? "openai",
-      base_url: choice?.base_url ?? (id === "custom" ? "" : "http://localhost:11434/v1/"),
-      api_key: id === "ollama" ? "" : current.api_key,
-    }));
+    setDraft((current) => providerDraftForPreset(current, id));
   };
 
   const connect = async () => {

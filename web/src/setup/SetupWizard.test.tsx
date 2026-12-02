@@ -5,7 +5,7 @@ const { capriApi, reloadBots } = vi.hoisted(() => ({ capriApi: vi.fn(), reloadBo
 vi.mock("../lib/capriApi", () => ({ capriApi }));
 vi.mock("../state/store", () => ({ getStore: () => ({ actions: { reloadBots } }) }));
 
-import { connectProviderWithModels } from "./SetupWizard";
+import { connectProviderWithModels, providerDraftForPreset } from "./SetupWizard";
 import { markSetupDone, setupWizardReducer, shouldAutoShowSetup, type SetupWizardState } from "./setup";
 
 describe("first-run setup", () => {
@@ -28,6 +28,13 @@ describe("first-run setup", () => {
     const setItem = vi.fn();
     markSetupDone({ setItem });
     expect(setItem).toHaveBeenCalledWith("capri.setup.done", "1");
+  });
+
+  it("clears the API key when switching to any provider preset", () => {
+    const draft = { name: "OpenAI", kind: "openai" as const, base_url: "https://api.openai.com/v1", api_key: "secret" };
+    expect(providerDraftForPreset(draft, "anthropic").api_key).toBe("");
+    expect(providerDraftForPreset(draft, "custom").api_key).toBe("");
+    expect(providerDraftForPreset(draft, "ollama").api_key).toBe("");
   });
 
   it("keeps the wizard open from Agents through Done until Finish", () => {
