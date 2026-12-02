@@ -658,7 +658,7 @@ pub fn make_main<R: Runtime>(app: &AppHandle<R>, home: Option<PathBuf>) -> tauri
                     }
                 })
                 .on_new_window(move |url, _| {
-                    if allows_navigation(&url, &window_origin) {
+                    if allows_new_window(&url, &window_origin) {
                         NewWindowResponse::Allow
                     } else {
                         open_external(&window_opener, &url);
@@ -815,6 +815,17 @@ fn allows_navigation(url: &Url, own: &str) -> bool {
     {
         return true;
     }
+    same_origin(url, &own)
+}
+
+fn allows_new_window(url: &Url, own: &str) -> bool {
+    let Ok(own) = Url::parse(own) else {
+        return false;
+    };
+    same_origin(url, &own)
+}
+
+fn same_origin(url: &Url, own: &Url) -> bool {
     url.scheme() == own.scheme()
         && url.host_str() == own.host_str()
         && url.port_or_known_default() == own.port_or_known_default()
@@ -913,6 +924,27 @@ mod tests {
         assert!(!allows_navigation(
             &Url::parse("https://localhost:5175/").expect("non-HTTP URL"),
             own.as_str()
+        ));
+    }
+
+    #[test]
+    fn new_windows_allow_only_the_app_origin_and_its_blobs() {
+        let own = "http://localhost:5207";
+        assert!(allows_new_window(
+            &Url::parse("http://localhost:5207/settings").expect("same origin"),
+            own
+        ));
+        assert!(!allows_new_window(
+            &Url::parse("blob:http://localhost:5207/preview").expect("same-origin blob"),
+            own
+        ));
+        assert!(!allows_new_window(
+            &Url::parse("http://localhost:5175/").expect("loopback preview"),
+            own
+        ));
+        assert!(!allows_new_window(
+            &Url::parse("https://example.com").expect("external origin"),
+            own
         ));
     }
 

@@ -8,6 +8,7 @@ import "./preview.css";
 
 const STALE_SAVE_MESSAGE = "This file changed since you opened it. Reload to see the new version.";
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+const LOOPBACK_SANDBOX = "allow-scripts allow-same-origin allow-forms allow-popups allow-modals";
 
 function localUrl(value: string): boolean {
   try {
@@ -27,7 +28,8 @@ function externalUrl(value: string): boolean {
   }
 }
 
-export function previewSandbox(projectPath: boolean, contentType: string) {
+export function previewSandbox(projectPath: boolean, contentType: string, url = "") {
+  if (localUrl(url)) return LOOPBACK_SANDBOX;
   return projectPath && contentType.startsWith("text/html") ? "allow-scripts" : undefined;
 }
 
@@ -169,7 +171,7 @@ export function PreviewTab({ bot }: { bot: Bot }) {
     else openCapriExternal(url);
   };
   const editable = projectPath && validText && /^(text\/|application\/json)/.test(contentType);
-  const sandbox = previewSandbox(projectPath, contentType);
+  const sandbox = previewSandbox(projectPath, contentType, url);
   return (
     <section className="preview-tab" data-testid="preview-tab">
       <form className="preview-bar" onSubmit={submit}>
