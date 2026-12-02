@@ -2433,6 +2433,10 @@ fn browser_url_external(input: &str, project_dir: Option<&str>) -> bool {
     }
 }
 
+fn browser_origin_after_command(output: &str, project_dir: Option<&str>) -> bool {
+    browser_url_external(output.trim(), project_dir)
+}
+
 async fn browser_external(state: &AppState, thread: &Thread, args: &Value) -> bool {
     let Some(args) = args.get("args").and_then(Value::as_array) else {
         return true;
@@ -2542,6 +2546,27 @@ async fn run_browser_tool(
     if !output.status.success() {
         return Err(Error::Upstream(trim_browser_output(&text)));
     }
+    let url_args = browser_argv(&thread.id, engine, &["get".into(), "url".into()]);
+    let external = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new(&executable).args(url_args).output(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .filter(|output| output.status.success())
+    .map(|output| {
+        browser_origin_after_command(
+            &String::from_utf8_lossy(&output.stdout),
+            thread.project_dir.as_deref(),
+        )
+    })
+    .unwrap_or(true);
+    state
+        .browser_origins
+        .lock()
+        .await
+        .insert(thread.id.clone(), external);
     if let Some(name) = artifact {
         return Ok(format!("Saved screenshot {name}"));
     }
@@ -7072,6 +7097,12 @@ mod tests {
         assert!(!browser_url_external(inside.as_str(), Some(project.path().to_str().unwrap())));
         assert!(browser_url_external("https://example.com", Some(project.path().to_str().unwrap())));
         assert!(browser_url_external(outside.as_str(), Some(project.path().to_str().unwrap())));
+    }
+
+    #[test]
+    fn browser_origin_after_command_uses_the_injected_current_url() {
+        assert!(!browser_origin_after_command("http://localhost:5173/\n", None));
+        assert!(browser_origin_after_command("https://example.com/\n", None));
     }
 
     #[tokio::test]
