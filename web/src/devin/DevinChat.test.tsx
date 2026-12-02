@@ -9,6 +9,8 @@ import {
   isConversationChangedError,
   listDevinMessages,
   mergeDevinMessages,
+  removeOptimisticMessage,
+  restoreDraftAfterFailedSend,
   sendDevinMessage,
 } from "./DevinChat";
 import type { DevinMessage, DevinSettingsView } from "./types";
@@ -59,6 +61,15 @@ describe("Devin chat", () => {
     const updated = mergeDevinMessages(existing, [message("same", "devin", "updated"), message("new", "user")]);
     expect(updated.map((item) => item.event_id)).toEqual(["same", "user", "new"]);
     expect(updated[0].message).toBe("updated");
+  });
+
+  it("rolls back a failed optimistic send and restores only an empty draft", () => {
+    const optimistic = { ...message("local-1", "user", "retry me"), optimistic: true };
+    const messages = [message("existing", "devin"), optimistic];
+
+    expect(removeOptimisticMessage(messages, optimistic.event_id).map((item) => item.event_id)).toEqual(["existing"]);
+    expect(restoreDraftAfterFailedSend("", optimistic.message)).toBe("retry me");
+    expect(restoreDraftAfterFailedSend("new draft", optimistic.message)).toBe("new draft");
   });
 
   it("shows API errors and the conversation-changed recovery action", () => {

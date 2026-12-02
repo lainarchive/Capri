@@ -34,6 +34,14 @@ export function mergeDevinMessages(current: DevinMessage[], incoming: DevinMessa
   return [...merged.values()].sort((a, b) => milliseconds(a.created_at) - milliseconds(b.created_at));
 }
 
+export function removeOptimisticMessage(messages: DevinMessage[], eventId: string): DevinMessage[] {
+  return messages.filter((message) => message.event_id !== eventId);
+}
+
+export function restoreDraftAfterFailedSend(currentDraft: string, failedDraft: string): string {
+  return currentDraft || failedDraft;
+}
+
 export function isConversationChangedError(error: unknown): boolean {
   const text = String(error);
   const start = text.indexOf("{");
@@ -197,6 +205,8 @@ export function DevinChat() {
       await sendDevinMessage(message);
       await refresh();
     } catch (reason) {
+      setMessages((current) => removeOptimisticMessage(current, optimistic.event_id));
+      setDraft((current) => restoreDraftAfterFailedSend(current, message));
       setError(String(reason));
     } finally {
       setSending(false);
