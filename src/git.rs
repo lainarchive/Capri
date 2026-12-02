@@ -11,6 +11,7 @@ use crate::{Error, Result, store::ThreadWorktree};
 
 async fn run(directory: &Path, args: &[&str]) -> Result<Output> {
     Command::new("git")
+        .arg("--literal-pathspecs")
         .current_dir(directory)
         .args(args)
         .output()
@@ -397,6 +398,39 @@ mod tests {
         assert_eq!(fs::read_to_string(repository.path().join("tracked.txt")).await.expect("restored"), "before\n");
         assert!(!repository.path().join("new.txt").exists());
         assert!(revert(repository.path(), "../outside.txt").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn revert_treats_glob_characters_as_literal_paths() {
+        let repository = repo().await;
+        fs::write(repository.path().join("a*.js"), "before a\n")
+            .await
+            .expect("literal file");
+        fs::write(repository.path().join("ab.js"), "before ab\n")
+            .await
+            .expect("matching file");
+        git(repository.path(), &["add", "a*.js", "ab.js"]).await;
+        git(repository.path(), &["commit", "-qm", "add javascript files"]).await;
+        fs::write(repository.path().join("a*.js"), "changed a\n")
+            .await
+            .expect("edit literal file");
+        fs::write(repository.path().join("ab.js"), "changed ab\n")
+            .await
+            .expect("edit matching file");
+
+        revert(repository.path(), "a*.js").await.expect("literal revert");
+        assert_eq!(
+            fs::read_to_string(repository.path().join("a*.js"))
+                .await
+                .expect("restored literal file"),
+            "before a\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repository.path().join("ab.js"))
+                .await
+                .expect("other file remains"),
+            "changed ab\n"
+        );
     }
 
     #[tokio::test]
