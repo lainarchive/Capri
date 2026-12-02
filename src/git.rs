@@ -429,6 +429,13 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
     }
 
+    async fn read_text(path: impl AsRef<Path>) -> String {
+        fs::read_to_string(path)
+            .await
+            .expect("read text")
+            .replace("\r\n", "\n")
+    }
+
     async fn repo() -> tempfile::TempDir {
         let directory = tempfile::tempdir().expect("repo directory");
         git(directory.path(), &["init", "-q"]).await;
@@ -450,7 +457,10 @@ mod tests {
         let worktree = create_worktree(data.path(), repository.path(), "thread-id", "Fix the parser!")
             .await
             .expect("worktree");
-        assert_eq!(worktree.repo, repository.path().to_string_lossy());
+        assert_eq!(
+            Path::new(&worktree.repo).canonicalize().expect("canonical reported repo"),
+            repository.path().canonicalize().expect("canonical repository")
+        );
         assert_eq!(worktree.base, base);
         assert!(worktree.path.ends_with("worktrees/thread-id"));
         assert!(worktree.branch.starts_with("capri/fix-the-parser-"));
@@ -472,7 +482,7 @@ mod tests {
         assert!(diff(repository.path(), None).await.expect("diff").contains("+new"));
         revert(repository.path(), "tracked.txt").await.expect("tracked revert");
         revert(repository.path(), "new.txt").await.expect("untracked revert");
-        assert_eq!(fs::read_to_string(repository.path().join("tracked.txt")).await.expect("restored"), "before\n");
+        assert_eq!(read_text(repository.path().join("tracked.txt")).await, "before\n");
         assert!(!repository.path().join("new.txt").exists());
         assert!(revert(repository.path(), "../outside.txt").await.is_err());
     }
@@ -480,33 +490,29 @@ mod tests {
     #[tokio::test]
     async fn revert_treats_glob_characters_as_literal_paths() {
         let repository = repo().await;
-        fs::write(repository.path().join("a*.js"), "before a\n")
+        fs::write(repository.path().join("a[1].js"), "before a\n")
             .await
             .expect("literal file");
-        fs::write(repository.path().join("ab.js"), "before ab\n")
+        fs::write(repository.path().join("a1.js"), "before a\n")
             .await
             .expect("matching file");
-        git(repository.path(), &["add", "a*.js", "ab.js"]).await;
+        git(repository.path(), &["add", "-A"]).await;
         git(repository.path(), &["commit", "-qm", "add javascript files"]).await;
-        fs::write(repository.path().join("a*.js"), "changed a\n")
+        fs::write(repository.path().join("a[1].js"), "changed a\n")
             .await
             .expect("edit literal file");
-        fs::write(repository.path().join("ab.js"), "changed ab\n")
+        fs::write(repository.path().join("a1.js"), "changed a1\n")
             .await
             .expect("edit matching file");
 
-        revert(repository.path(), "a*.js").await.expect("literal revert");
+        revert(repository.path(), "a[1].js").await.expect("literal revert");
         assert_eq!(
-            fs::read_to_string(repository.path().join("a*.js"))
-                .await
-                .expect("restored literal file"),
+            read_text(repository.path().join("a[1].js")).await,
             "before a\n"
         );
         assert_eq!(
-            fs::read_to_string(repository.path().join("ab.js"))
-                .await
-                .expect("other file remains"),
-            "changed ab\n"
+            read_text(repository.path().join("a1.js")).await,
+            "changed a1\n"
         );
     }
 
@@ -525,7 +531,7 @@ mod tests {
         assert!(listed["files"].as_array().expect("files").iter().any(|file| file["path"] == "sub/x.txt"));
         assert!(diff(&project, Some("sub/x.txt")).await.expect("subfolder diff").contains("+after"));
         revert(&project, "sub/x.txt").await.expect("subfolder revert");
-        assert_eq!(fs::read_to_string(file).await.expect("restored file"), "before\n");
+        assert_eq!(read_text(file).await, "before\n");
         assert!(revert(&project, "tracked.txt").await.is_err());
     }
 
@@ -618,9 +624,7 @@ mod tests {
 
         revert(repository.path(), "tracked.txt").await.expect("restore staged deletion");
         assert_eq!(
-            fs::read_to_string(repository.path().join("tracked.txt"))
-                .await
-                .expect("restored file"),
+            read_text(repository.path().join("tracked.txt")).await,
             "before\n"
         );
         assert_eq!(git(repository.path(), &["status", "--porcelain"]).await, "");
@@ -633,9 +637,7 @@ mod tests {
 
         revert(repository.path(), "renamed.txt").await.expect("revert staged rename");
         assert_eq!(
-            fs::read_to_string(repository.path().join("tracked.txt"))
-                .await
-                .expect("restored original"),
+            read_text(repository.path().join("tracked.txt")).await,
             "before\n"
         );
         assert!(!repository.path().join("renamed.txt").exists());
@@ -656,8 +658,8 @@ mod tests {
         assert!(error.to_string().contains(
             "Reverting this rename would overwrite tracked.txt, which has new changes."
         ));
-        assert_eq!(fs::read_to_string(&original).await.expect("new file remains"), "new local work\n");
-        assert_eq!(fs::read_to_string(&renamed).await.expect("renamed file remains"), "before\n");
+        assert_eq!(read_text(&original).await, "new local work\n");
+        assert_eq!(read_text(&renamed).await, "before\n");
         assert_eq!(git(repository.path(), &["status", "--porcelain"]).await, before_status);
     }
 
