@@ -7425,11 +7425,16 @@ mod tests {
         )
         .await;
         assert!(matches!(result, PostTurnResult::None));
-        let raw = receiver.recv().await.expect("diagnostic");
-        let event: Value = serde_json::from_str(
-            raw.strip_prefix("data: ").expect("event data").trim(),
-        )
-        .expect("diagnostic JSON");
+        let event = loop {
+            let raw = receiver.recv().await.expect("diagnostic");
+            let event: Value = serde_json::from_str(
+                raw.strip_prefix("data: ").expect("event data").trim(),
+            )
+            .expect("diagnostic JSON");
+            if event["type"] == "diagnostics" {
+                break event;
+            }
+        };
         assert_eq!(event["skipped"], true);
         assert_eq!(event["lines"], json!([]));
         assert!(
@@ -7511,11 +7516,16 @@ mod tests {
         )
         .await;
         assert!(matches!(result, PostTurnResult::None));
-        let raw = receiver.recv().await.expect("diagnostic");
-        let event: Value = serde_json::from_str(
-            raw.strip_prefix("data: ").expect("event data").trim(),
-        )
-        .expect("diagnostic JSON");
+        let event = loop {
+            let raw = receiver.recv().await.expect("diagnostic");
+            let event: Value = serde_json::from_str(
+                raw.strip_prefix("data: ").expect("event data").trim(),
+            )
+            .expect("diagnostic JSON");
+            if event["type"] == "diagnostics" {
+                break event;
+            }
+        };
         assert_eq!(event["failed"], true);
         assert_eq!(event["count"], 0);
         assert!(event["lines"].as_array().is_some_and(|lines| !lines.is_empty()));
