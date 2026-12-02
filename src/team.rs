@@ -347,7 +347,25 @@ async fn put_thread(
         .collect::<Vec<_>>();
     messages.sort_by_key(|message| message.created_at);
     if messages.len() > MESSAGE_LIMIT {
-        messages.drain(..messages.len() - MESSAGE_LIMIT);
+        let mut excess = messages.len() - MESSAGE_LIMIT;
+        if messages
+            .iter()
+            .filter(|message| message.role != "teammate")
+            .count()
+            < excess
+        {
+            return Err(TeamApiError::bad_request(
+                "A team thread supports at most 2000 messages.",
+            ));
+        }
+        messages.retain(|message| {
+            if excess > 0 && message.role != "teammate" {
+                excess -= 1;
+                false
+            } else {
+                true
+            }
+        });
     }
     let updated_at = crate::store::now_ms();
     let thread = TeamThread {
@@ -702,6 +720,74 @@ mod tests {
         )
         .await;
         assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn team_thread_sync_keeps_teammate_comments_when_trimming_old_chat() {
+        let data = tempfile::tempdir().expect("data directory");
+        let app = team_app(data.path()).await;
+        let initial_messages = (0..MESSAGE_LIMIT - 1)
+            .map(|index| message(&format!("old-{index}"), "user", index as u64))
+            .collect::<Vec<_>>();
+        let initial = request(
+            &app,
+            Method::PUT,
+            "/v1/threads/thread-1",
+            Some(TOKEN),
+            Some(json!({
+                "title":"Shared thread",
+                "owner":"Jaden",
+                "messages":initial_messages
+            })),
+        )
+        .await;
+        assert_eq!(initial.status(), StatusCode::OK);
+
+        let comment = request(
+            &app,
+            Method::POST,
+            "/v1/threads/thread-1/comments",
+            Some(TOKEN),
+            Some(json!({"author":"Teammate","content":"Keep this comment."})),
+        )
+        .await;
+        assert_eq!(comment.status(), StatusCode::CREATED);
+        let comment: Value = response_json(comment).await;
+        let comment_id = comment["id"].as_str().expect("comment id");
+        let comment_created_at = comment["created_at"].as_u64().expect("comment timestamp");
+
+        let newer_messages = (0..MESSAGE_LIMIT)
+            .map(|index| {
+                message(
+                    &format!("new-{index}"),
+                    "assistant",
+                    comment_created_at + index as u64 + 1,
+                )
+            })
+            .collect::<Vec<_>>();
+        let update = request(
+            &app,
+            Method::PUT,
+            "/v1/threads/thread-1",
+            Some(TOKEN),
+            Some(json!({
+                "title":"Shared thread",
+                "owner":"Jaden",
+                "messages":newer_messages
+            })),
+        )
+        .await;
+        assert_eq!(update.status(), StatusCode::OK);
+        let thread = response_json(update).await;
+        let messages = thread["messages"].as_array().expect("messages");
+        assert_eq!(messages.len(), MESSAGE_LIMIT);
+        assert!(messages.iter().any(|message| message["id"] == comment_id));
+        assert!(!messages.iter().any(|message| message["id"] == "old-0"));
+        assert!(messages.iter().any(|message| message["id"] == "new-1999"));
+        assert!(messages.windows(2).all(|pair| {
+            pair[0]["created_at"].as_u64().expect("timestamp")
+                <= pair[1]["created_at"].as_u64().expect("timestamp")
+        }));
     }
 
     #[tokio::test]
