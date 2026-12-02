@@ -94,6 +94,17 @@ pub async fn install(
     entry: &StoreEntry,
 ) -> Result<PluginView, PluginStoreError> {
     validate_entry(entry)?;
+    if let Some(installed) = plugin::list(store)
+        .await?
+        .into_iter()
+        .find(|plugin| plugin.id == entry.id)
+        && version_newer(&installed.version, &entry.version)
+    {
+        return Err(PluginStoreError::Invalid(format!(
+            "Installed version {} is newer than the store's {}.",
+            installed.version, entry.version
+        )));
+    }
     let temporary_root = store.data_dir().join("tmp");
     fs::create_dir_all(&temporary_root).await?;
     let staging = temporary_root.join(format!("store-{}", Uuid::new_v4()));
@@ -192,6 +203,50 @@ fn validate_entry(entry: &StoreEntry) -> Result<(), PluginStoreError> {
         ));
     }
     Ok(())
+}
+
+pub(crate) fn version_newer(candidate: &str, installed: &str) -> bool {
+    fn numeric_parts(version: &str) -> Option<Vec<&str>> {
+        let parts = version.split('.').collect::<Vec<_>>();
+        parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+            .then_some(parts)
+    }
+    let (Some(candidate_parts), Some(installed_parts)) =
+        (numeric_parts(candidate), numeric_parts(installed))
+    else {
+        return candidate != installed;
+    };
+    for index in 0..candidate_parts.len().max(installed_parts.len()) {
+        let candidate_part = candidate_parts
+            .get(index)
+            .copied()
+            .unwrap_or("0")
+            .trim_start_matches('0');
+        let installed_part = installed_parts
+            .get(index)
+            .copied()
+            .unwrap_or("0")
+            .trim_start_matches('0');
+        let candidate_part = if candidate_part.is_empty() {
+            "0"
+        } else {
+            candidate_part
+        };
+        let installed_part = if installed_part.is_empty() {
+            "0"
+        } else {
+            installed_part
+        };
+        if candidate_part.len() != installed_part.len() {
+            return candidate_part.len() > installed_part.len();
+        }
+        if candidate_part != installed_part {
+            return candidate_part > installed_part;
+        }
+    }
+    false
 }
 
 fn valid_store_id(id: &str) -> bool {
@@ -403,6 +458,14 @@ mod tests {
         assert_eq!(select_index_url(true, Some("file:///tmp/index")), INDEX_URL);
     }
 
+    #[test]
+    fn version_newer_compares_numeric_parts_and_falls_back_for_non_numeric_versions() {
+        assert!(version_newer("1.10.0", "1.9.0"));
+        assert!(!version_newer("1.0", "1.0.0"));
+        assert!(version_newer("beta.2", "beta.1"));
+        assert!(!version_newer("beta.1", "beta.1"));
+    }
+
     #[tokio::test]
     async fn installs_hashed_plugin_disabled_and_removes_staging() {
         let manifest = sample_manifest("word-count", "1.0.0");
@@ -431,6 +494,51 @@ mod tests {
                 .await
                 .expect("installed plugins")[0]
                 .enabled
+        );
+        assert_staging_is_empty(store.data_dir()).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn refuses_to_downgrade_an_installed_plugin() {
+        let installed_manifest = sample_manifest("word-count", "1.10.0");
+        let (base, server) = mock_store(vec![
+            ("/capri-plugin.json", installed_manifest.clone()),
+            ("/count.mjs", COUNT_SCRIPT.to_vec()),
+        ])
+        .await;
+        let mut installed_entry = entry(
+            &base,
+            &[
+                ("/capri-plugin.json", &installed_manifest),
+                ("/count.mjs", COUNT_SCRIPT),
+            ],
+        );
+        installed_entry.version = "1.10.0".into();
+        let data = tempfile::tempdir().expect("data directory");
+        let store = Store::open(data.path()).await.expect("store");
+        install(&store, &Client::new(), &installed_entry)
+            .await
+            .expect("initial install");
+
+        let older_manifest = sample_manifest("word-count", "1.9.0");
+        let mut older_entry = entry(
+            "https://example.test",
+            &[
+                ("/capri-plugin.json", &older_manifest),
+                ("/count.mjs", COUNT_SCRIPT),
+            ],
+        );
+        older_entry.version = "1.9.0".into();
+        let error = install(&store, &Client::new(), &older_entry)
+            .await
+            .err()
+            .expect("downgrade rejected");
+
+        assert!(
+            error
+                .to_string()
+                .contains("Installed version 1.10.0 is newer than the store's 1.9.0.")
         );
         assert_staging_is_empty(store.data_dir()).await;
         server.abort();

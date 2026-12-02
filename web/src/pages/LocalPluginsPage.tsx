@@ -28,6 +28,26 @@ const errorMessage = (reason: unknown) =>
 
 const countLabel = (count: number, one: Key, many: Key) => t(count === 1 ? one : many, { n: count });
 
+function versionNewer(candidate: string, installed: string) {
+  const numericParts = (version: string) => {
+    const parts = version.split(".");
+    return parts.every((part) => /^[0-9]+$/.test(part))
+      ? parts.map((part) => part.replace(/^0+(?=\d)/, ""))
+      : null;
+  };
+  const candidateParts = numericParts(candidate);
+  const installedParts = numericParts(installed);
+  if (!candidateParts || !installedParts) return candidate !== installed;
+
+  for (let index = 0; index < Math.max(candidateParts.length, installedParts.length); index += 1) {
+    const candidatePart = candidateParts[index] ?? "0";
+    const installedPart = installedParts[index] ?? "0";
+    if (candidatePart.length !== installedPart.length) return candidatePart.length > installedPart.length;
+    if (candidatePart !== installedPart) return candidatePart > installedPart;
+  }
+  return false;
+}
+
 export function createPluginPageActions(store: PluginPageStore) {
   return {
     reload: () => store.pluginManagerReload(),
@@ -94,7 +114,7 @@ export function PluginStorePanel({
         <div className="pl-store-list" data-testid="plugin-store-list">
           {entries.map((entry) => {
             const installed = plugins.find((plugin) => plugin.id === entry.id);
-            const updateAvailable = installed !== undefined && installed.version !== entry.version;
+            const updateAvailable = installed !== undefined && versionNewer(entry.version, installed.version);
             const label = !installed
               ? t("plug.install")
               : updateAvailable

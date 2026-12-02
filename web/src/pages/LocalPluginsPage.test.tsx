@@ -157,6 +157,30 @@ describe("Plugins page", () => {
     expect(pluginManagerStoreInstall).toHaveBeenCalledWith("word-count");
   });
 
+  it("does not offer a downgrade as an update", () => {
+    const olderEntry = {
+      ...storeEntry,
+      version: "1.9.0",
+      installed_version: "1.10.0",
+      update_available: true,
+    };
+    const installed = { ...plugin, version: "1.10.0" };
+    const panel = PluginStorePanel({
+      entries: [olderEntry],
+      plugins: [installed],
+      loading: false,
+      error: "",
+      busy: false,
+      installingId: null,
+      onInstall: vi.fn(),
+      onRetry: vi.fn(),
+    });
+    const markup = renderToStaticMarkup(panel);
+
+    expect(markup).toContain(">Installed</button>");
+    expect(markup).not.toContain("Update to v1.9.0");
+  });
+
   it("shows Install after removing a plugin and reopening Store despite cached catalog state", async () => {
     const cachedEntry = { ...storeEntry, installed_version: "1.0.0" };
     const store = {

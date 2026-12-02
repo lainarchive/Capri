@@ -1708,7 +1708,7 @@ async fn plugin_store_catalog_at(store: &Store, url: &str) -> Result<Value, Brid
                 .map(|version| (*version).to_owned());
             let update_available = installed_version
                 .as_ref()
-                .is_some_and(|version| version != &entry.version);
+                .is_some_and(|version| plugin_store::version_newer(&entry.version, version));
             json!({
                 "id":entry.id,
                 "name":entry.name,
