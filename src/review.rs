@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     env,
+    time::Duration,
 };
 
 use reqwest::{Client, RequestBuilder, Response, header::ACCEPT};
@@ -127,7 +128,9 @@ pub async fn run(args: &[String]) -> Result<()> {
         .github_api_url
         .as_deref()
         .unwrap_or(GITHUB_API_BASE);
-    let client = Client::new();
+    let client = Client::builder()
+        .timeout(Duration::from_secs(5 * 60))
+        .build()?;
     let review = review_pull(
         &client,
         github_api_url,
