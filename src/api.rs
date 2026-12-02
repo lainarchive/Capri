@@ -3206,15 +3206,10 @@ async fn shell_thread(
     if !Path::new(&project_dir).is_dir() {
         return Err(Error::Invalid("Project folder not found.".into()).into());
     }
-    let output = tokio::select! {
-        output = run_project_command(&project_dir, &input.command, port) => {
-            match output {
-                Ok(output) => output,
-                Err(Error::Upstream(output)) => output,
-                Err(error) => error.to_string(),
-            }
-        }
-        _ = cancellation.cancelled() => "Stopped.".into(),
+    let output = match run_project_command(&project_dir, &input.command, port, &cancellation).await {
+        Ok(output) => output,
+        Err(Error::Upstream(output)) => output,
+        Err(error) => error.to_string(),
     };
     let now = now_ms();
     let message = StoredMessage {
@@ -4889,8 +4884,20 @@ async fn run_builtin(
     }
 }
 
-async fn run_project_command(project_dir: &str, command: &str, port: Option<u16>) -> Result<String> {
-    run_project_command_with_timeout(project_dir, command, port, Duration::from_secs(120)).await
+async fn run_project_command(
+    project_dir: &str,
+    command: &str,
+    port: Option<u16>,
+    cancellation: &CancellationToken,
+) -> Result<String> {
+    run_project_command_with_timeout(
+        project_dir,
+        command,
+        port,
+        Duration::from_secs(120),
+        cancellation,
+    )
+    .await
 }
 
 fn docker_argv_builder(
@@ -4999,7 +5006,14 @@ async fn run_project_command_for_thread_with_timeout(
 ) -> Result<String> {
     let settings = state.store.state.lock().await.sandbox.clone();
     if !settings.enabled || thread_autonomy(state, &thread.id).await != Autonomy::High {
-        return run_project_command_with_timeout(project_dir, command, thread.port, timeout).await;
+        return run_project_command_with_timeout(
+            project_dir,
+            command,
+            thread.port,
+            timeout,
+            cancellation,
+        )
+        .await;
     }
     if !sandbox_runtime_available(&settings.runtime) {
         return Err(Error::Upstream(
@@ -5081,6 +5095,7 @@ pub(crate) async fn run_project_command_with_timeout(
     command: &str,
     port: Option<u16>,
     timeout: Duration,
+    cancellation: &CancellationToken,
 ) -> Result<String> {
     #[cfg(windows)]
     let shell = ("cmd", "/C");
@@ -5128,9 +5143,15 @@ pub(crate) async fn run_project_command_with_timeout(
             }))
         }
     };
-    tokio::time::timeout(timeout, execution)
-        .await
-        .map_err(|_| Error::Upstream("Project command timed out.".into()))?
+    tokio::select! {
+        result = tokio::time::timeout(timeout, execution) => {
+            result.map_err(|_| Error::Upstream("Project command timed out.".into()))?
+        }
+        _ = cancellation.cancelled() => {
+            let _ = child.kill().await;
+            Err(Error::Upstream("Stopped.".into()))
+        }
+    }
 }
 
 pub(crate) fn first_project_url(text: &str) -> Option<String> {
@@ -8740,10 +8761,39 @@ data: [DONE]
             "printf '%s:%s' \"$CAPRI_PORT\" \"$PORT\"",
             Some(43123),
             Duration::from_secs(5),
+            &CancellationToken::new(),
         )
         .await
         .expect("project command");
         assert_eq!(output, "43123:43123");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_command_cancellation_kills_the_child_promptly() {
+        let directory = tempfile::tempdir().expect("project directory");
+        let project_dir = directory.path().to_string_lossy().into_owned();
+        let cancellation = CancellationToken::new();
+        let command_cancellation = cancellation.clone();
+        let started = std::time::Instant::now();
+        let command = tokio::spawn(async move {
+            run_project_command_with_timeout(
+                &project_dir,
+                "sleep 30",
+                None,
+                Duration::from_secs(45),
+                &command_cancellation,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancellation.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(2), command)
+            .await
+            .expect("cancelled command did not return promptly")
+            .expect("command task failed");
+        assert!(matches!(result, Err(Error::Upstream(message)) if message == "Stopped."));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     struct NodeFakeServers(Vec<Child>);
