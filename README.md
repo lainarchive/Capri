@@ -57,6 +57,10 @@ OpenAI compatible base URLs should include the version path, like `https://openr
 
 Capri looks for each agent on your `PATH` and runs it in the thread's project folder in its non-interactive mode, so it uses whatever login and permissions that agent already has. Earlier turns of the thread are passed along in the prompt.
 
+## Pull request reviews
+
+Run model-assisted reviews locally with `capri review`; see the [PR review guide](docs/pr-review.md) for provider setup and a GitHub Actions example.
+
 ## Tools and MCP
 
 OpenAI and Anthropic endpoints can use Capri's project tools when a thread has a project folder: read a file, list a directory, write a file, or run a command there. Reads are immediate; writes and commands ask before running. Turn on **Auto-approve** in the composer only when you're comfortable letting that thread act without asking.

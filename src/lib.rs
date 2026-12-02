@@ -10,6 +10,7 @@ pub mod mcp;
 pub mod ollama;
 pub mod plugin;
 pub mod provider;
+pub mod review;
 pub mod server;
 pub mod store;
 pub mod voice;
