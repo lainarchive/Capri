@@ -5179,6 +5179,7 @@ async fn save_done_message(
     };
     current.messages.push(assistant.clone());
     current.updated_at = assistant.created_at;
+    current.run = None;
     let shared_thread = current.shared;
     if state.store.save(&stored).await.is_err() {
         emit(
@@ -6526,6 +6527,59 @@ data: [DONE]
             Some("Auth Provider needs you to sign in again")
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn saving_a_completed_answer_clears_the_run_mark() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let mut thread = Thread::new(String::new(), None, Vec::new());
+        thread.id = "completed-thread".into();
+        thread.run = Some(crate::store::RunMark {
+            started_at: 1,
+            status: "running".into(),
+            reason: None,
+            resumes: 0,
+        });
+        store.state.lock().await.threads.push(thread);
+        let assistant = StoredMessage {
+            id: "answer".into(),
+            role: "assistant".into(),
+            content: "done".into(),
+            provider_id: None,
+            provider_name: None,
+            model: None,
+            duration_ms: None,
+            notes: Vec::new(),
+            tools: Vec::new(),
+            usage: None,
+            attachments: Vec::new(),
+            images: Vec::new(),
+            changes: Vec::new(),
+            kind: None,
+            created_at: now_ms(),
+        };
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        assert!(
+            save_done_message(
+                &AppState::test(store.clone()),
+                "completed-thread",
+                assistant,
+                &sender,
+            )
+            .await
+        );
+        let stored = store.state.lock().await;
+        let thread = stored
+            .threads
+            .iter()
+            .find(|thread| thread.id == "completed-thread")
+            .expect("thread");
+        assert!(thread.run.is_none());
+        assert_eq!(
+            thread.messages.last().map(|message| message.content.as_str()),
+            Some("done")
+        );
     }
 
     #[tokio::test]
