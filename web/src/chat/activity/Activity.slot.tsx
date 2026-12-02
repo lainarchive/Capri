@@ -44,6 +44,9 @@ const stepVerb = (name: string) => (VERBS[name] ? tr(VERBS[name]) : name.replace
 const DAG_STATUS: Record<string, Key> = { failed: "act.dag.failed", working: "act.dag.working", stopped: "act.dag.stopped", returned: "act.dag.returned" };
 /** Code-like details (commands, paths, URLs) render in mono; prose (a subagent's goal) stays text. */
 const isCode = (name: string) => !["delegate_task", "web_search"].includes(name);
+export function saveActivityPreview(store: { selectedBot: string | null; ui: { thread: string | null } }, url: string): void {
+  if (store.selectedBot && store.ui.thread) savePreviewUrl(store.selectedBot, store.ui.thread, url);
+}
 
 export function codexActivitySummary(turn: Turn, live: boolean, now: number, fallback = ""): string {
   const category = (step: Step) => {
@@ -213,7 +216,6 @@ export function StepRow({
   bot?: string;
 }) {
   const store = useStore();
-  const previewBot = bot ?? store.selectedBot;
   // a file edit that carries its change opens to it (closed by default: a long change never moves the chat)
   const [diffOpen, setDiffOpen] = useState(false);
   if (step.name === "delegate_task" && step.dag?.length) return <DagRows step={step} live={live} />;
@@ -274,13 +276,13 @@ export function StepRow({
           {tr("act.errorChip")}
         </span>
       )}
-      {step.url && store.ui.thread && previewBot && (
+      {step.url && store.ui.thread && store.selectedBot && (
         <button
           type="button"
           className="act-preview-chip"
           onClick={(event) => {
             event.stopPropagation();
-            savePreviewUrl(previewBot, store.ui.thread!, step.url!);
+            saveActivityPreview(store, step.url!);
             store.setPanelTab("preview");
           }}
           onKeyDown={(event) => event.stopPropagation()}
