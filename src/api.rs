@@ -2424,7 +2424,10 @@ fn browser_url_external(input: &str, project_dir: Option<&str>) -> bool {
             let Ok(root) = std::fs::canonicalize(project_dir) else {
                 return true;
             };
-            let Ok(path) = std::fs::canonicalize(url.path()) else {
+            let Ok(file_path) = url.to_file_path() else {
+                return true;
+            };
+            let Ok(path) = std::fs::canonicalize(file_path) else {
                 return true;
             };
             !path.starts_with(root)
@@ -7345,17 +7348,23 @@ mod tests {
 
     #[test]
     fn browser_external_detection_allows_loopback_and_project_files_only() {
-        let project = tempfile::tempdir().expect("project");
-        let file = project.path().join("index.html");
+        let root = tempfile::tempdir().expect("root");
+        let project = root.path().join("project");
+        std::fs::create_dir(&project).expect("project");
+        let file = project.join("index.html");
         std::fs::write(&file, "ok").expect("write project file");
         let inside = reqwest::Url::from_file_path(&file).expect("project file URL");
-        let outside_dir = tempfile::tempdir().expect("outside");
-        let outside = reqwest::Url::from_file_path(outside_dir.path()).expect("outside URL");
-        assert!(!browser_url_external("http://localhost:5173", Some(project.path().to_str().unwrap())));
-        assert!(!browser_url_external("http://127.0.0.1:5173", Some(project.path().to_str().unwrap())));
-        assert!(!browser_url_external(inside.as_str(), Some(project.path().to_str().unwrap())));
-        assert!(browser_url_external("https://example.com", Some(project.path().to_str().unwrap())));
-        assert!(browser_url_external(outside.as_str(), Some(project.path().to_str().unwrap())));
+        let outside_file = root.path().join("outside.html");
+        std::fs::write(&outside_file, "outside").expect("write outside file");
+        let outside = reqwest::Url::from_file_path(&outside_file).expect("outside URL");
+        let project_dir = project.to_str().expect("project path");
+        let traversal = inside.as_str().replace("index.html", "../outside.html");
+        assert!(!browser_url_external("http://localhost:5173", Some(project_dir)));
+        assert!(!browser_url_external("http://127.0.0.1:5173", Some(project_dir)));
+        assert!(!browser_url_external(inside.as_str(), Some(project_dir)));
+        assert!(browser_url_external("https://example.com", Some(project_dir)));
+        assert!(browser_url_external(outside.as_str(), Some(project_dir)));
+        assert!(browser_url_external(&traversal, Some(project_dir)));
     }
 
     #[test]
