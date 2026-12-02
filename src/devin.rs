@@ -160,7 +160,12 @@ async fn list_messages_at(
             request = request.query(&[("after", cursor)]);
         }
         let response = request.send().await?;
-        let response = ensure_success(response, settings).await?;
+        let response = ensure_success(
+            response,
+            settings,
+            "ViewOrgSessions (or view access to this session)",
+        )
+        .await?;
         let page: Page = response.json().await?;
         items.extend(page.items);
         end_cursor.clone_from(&page.end_cursor);
@@ -198,13 +203,14 @@ async fn send_message_at(
         .json(&SendMessage { message })
         .send()
         .await?;
-    ensure_success(response, settings).await?;
+    ensure_success(response, settings, "ManageOrgSessions").await?;
     Ok(())
 }
 
 async fn ensure_success(
     response: reqwest::Response,
     settings: &DevinSettings,
+    needs: &str,
 ) -> Result<reqwest::Response> {
     let status = response.status();
     if status.is_success() {
@@ -242,8 +248,8 @@ async fn ensure_success(
                 ""
             };
             format!(
-                "Devin refused access (403): the key needs ManageOrgSessions and ViewOrgSessions in {}{}.",
-                settings.org_id, bot_hint
+                "Devin refused access (403): the key needs {needs} in {}{}.",
+                settings.org_id, bot_hint,
             )
         };
         Err(Error::Upstream(
@@ -427,7 +433,7 @@ mod tests {
         let result = list_messages_at(&test_client(), &base, &config, None).await;
 
         task.abort();
-        let expected = "Devin refused access (403): the key needs ManageOrgSessions and ViewOrgSessions in org-abc — or paste the conversation's devin- session ID instead of the bot ID.";
+        let expected = "Devin refused access (403): the key needs ViewOrgSessions (or view access to this session) in org-abc — or paste the conversation's devin- session ID instead of the bot ID.";
         assert!(matches!(result, Err(Error::Upstream(message)) if message == expected));
     }
 
@@ -442,7 +448,7 @@ mod tests {
         let result = send_message_at(&test_client(), &base, &settings(), "hello").await;
 
         task.abort();
-        let expected = "Devin refused access (403): the key needs ManageOrgSessions and ViewOrgSessions in org-abc.";
+        let expected = "Devin refused access (403): the key needs ManageOrgSessions in org-abc.";
         assert!(matches!(result, Err(Error::Upstream(message)) if message == expected));
     }
 
@@ -489,7 +495,7 @@ mod tests {
             let base_message = if status == StatusCode::UNAUTHORIZED {
                 REJECTED_KEY.to_owned()
             } else {
-                "Devin refused access (403): the key needs ManageOrgSessions and ViewOrgSessions in org-abc."
+                "Devin refused access (403): the key needs ManageOrgSessions in org-abc."
                     .to_owned()
             };
             let safe_detail = detail
