@@ -4404,6 +4404,50 @@ fn docker_argv_builder(
     args
 }
 
+struct SandboxContainerCleanup {
+    runtime: String,
+    name: String,
+    armed: bool,
+}
+
+impl SandboxContainerCleanup {
+    fn new(runtime: String, name: String) -> Self {
+        Self {
+            runtime,
+            name,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SandboxContainerCleanup {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let runtime = self.runtime.clone();
+        let name = self.name.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = Command::new(runtime)
+                    .args(["rm", "-f"])
+                    .arg(name)
+                    .output()
+                    .await;
+            });
+        } else {
+            let _ = std::process::Command::new(&self.runtime)
+                .args(["rm", "-f"])
+                .arg(&self.name)
+                .status();
+        }
+    }
+}
+
 async fn run_project_command_for_thread(
     state: &AppState,
     thread: &Thread,
@@ -4445,6 +4489,7 @@ async fn run_project_command_for_thread(
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| Error::Upstream("Could not start sandbox command.".into()))?;
+    let mut cleanup = SandboxContainerCleanup::new(settings.runtime.clone(), name);
     let stdout = child
         .stdout
         .take()
@@ -4473,16 +4518,17 @@ async fn run_project_command_for_thread(
     };
     tokio::select! {
         result = tokio::time::timeout(Duration::from_secs(120), execution) => match result {
-            Ok(result) => result,
+            Ok(result) => {
+                cleanup.disarm();
+                result
+            }
             Err(_) => {
                 let _ = child.kill().await;
-                let _ = Command::new(&settings.runtime).args(["rm", "-f", &name]).output().await;
                 Err(Error::Upstream("Project command timed out.".into()))
             }
         },
         _ = cancellation.cancelled() => {
             let _ = child.kill().await;
-            let _ = Command::new(&settings.runtime).args(["rm", "-f", &name]).output().await;
             Err(Error::Upstream("Stopped.".into()))
         }
     }
@@ -6649,6 +6695,14 @@ data: [DONE]
             ]
             .map(str::to_owned)
         );
+    }
+
+    #[test]
+    fn sandbox_cleanup_guard_can_be_disarmed() {
+        let mut cleanup =
+            SandboxContainerCleanup::new("docker".into(), "capri-test".into());
+        cleanup.disarm();
+        assert!(!cleanup.armed);
     }
 
     #[test]
