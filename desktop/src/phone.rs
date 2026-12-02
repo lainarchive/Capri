@@ -63,6 +63,7 @@ pub async fn phone_access_status(
 pub async fn phone_access_set(
     app: AppHandle,
     state: State<'_, PhoneAccessState>,
+    server_state: State<'_, capri::api::AppState>,
     on: bool,
 ) -> Result<PhoneAccessStatus, String> {
     let mut runtime = state.runtime.lock().await;
@@ -99,9 +100,14 @@ pub async fn phone_access_set(
         None => String::new(),
     };
     let allowed_hosts = allowed_hosts(wifi, tailscale);
-    let (data_dir, web_dir) = super::capri_server_dirs(&app).map_err(|error| error.to_string())?;
-    let router = capri::server::app(&data_dir, &web_dir, allowed_hosts, Some(token))
-        .await
+    let (_, web_dir) = super::capri_server_dirs(&app).map_err(|error| error.to_string())?;
+    let router = capri::server::router(
+        server_state.inner().clone(),
+        &web_dir,
+        allowed_hosts,
+        Some(token),
+        None,
+    )
         .map_err(|error| error.to_string())?;
     let task = tokio::spawn(async move {
         if let Err(error) = axum::serve(listener, router).await {

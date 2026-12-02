@@ -1479,7 +1479,7 @@ fn capri_server_dirs<R: tauri::Runtime>(
 
 fn start_capri_server<R: tauri::Runtime>(
     app: &AppHandle<R>,
-) -> Result<(u16, String), Box<dyn std::error::Error>> {
+) -> Result<(u16, String, capri::api::AppState), Box<dyn std::error::Error>> {
     let (data_dir, web_dir) = capri_server_dirs(app)?;
     let listener = match TcpListener::bind(("127.0.0.1", 8787)) {
         Ok(listener) => listener,
@@ -1489,12 +1489,15 @@ fn start_capri_server<R: tauri::Runtime>(
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
     let token = Uuid::new_v4().to_string();
-    let router = tauri::async_runtime::block_on(capri::server::app(
-        &data_dir,
+    let server_state = tauri::async_runtime::block_on(capri::server::open_state(&data_dir))
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let router = capri::server::router(
+        server_state.clone(),
         &web_dir,
         Vec::new(),
         Some(token.clone()),
-    ))
+        None,
+    )
     .map_err(|error| std::io::Error::other(error.to_string()))?;
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -1511,7 +1514,7 @@ fn start_capri_server<R: tauri::Runtime>(
             handle.exit(1);
         }
     });
-    Ok((port, token))
+    Ok((port, token, server_state))
 }
 
 pub fn run() {
@@ -1660,7 +1663,8 @@ pub fn run() {
                 }
             }
             // the main window, made at the frame it was left at (tauri.conf.json does not make it: window_state.rs)
-            let (port, token) = start_capri_server(app.handle())?;
+            let (port, token, server_state) = start_capri_server(app.handle())?;
+            app.manage(server_state);
             window_state::make_main(app.handle(), user_home().ok())?;
             // Linux: WebKitGTK's media capture is off until the webview's `enable-media-stream` is on (rule 54)
             #[cfg(target_os = "linux")]

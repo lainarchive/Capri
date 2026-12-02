@@ -42,7 +42,7 @@ pub(crate) type ApprovalMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, onesho
 type ClarificationMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sender<String>>>>;
 
 #[derive(Clone)]
-pub(crate) struct AppState {
+pub struct AppState {
     pub(crate) store: Store,
     client: reqwest::Client,
     running: Arc<Mutex<HashMap<String, CancellationToken>>>,
