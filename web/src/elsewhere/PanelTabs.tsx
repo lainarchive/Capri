@@ -762,7 +762,7 @@ export function GitWorkspace({
     <button type="button" className="codex-chip" disabled={!message.trim() || busy || !status.files.length} onClick={() => void run(async () => { await onCommit(message.trim()); setMessage(""); })} data-testid="git-commit">
       {t("pn.commit")}
     </button>
-    <button type="button" className="codex-chip" disabled={busy || !status.files.length} onClick={() => void run(onPush)} data-testid="git-push">{t("pn.push")}</button>
+    <button type="button" className="codex-chip" disabled={busy} onClick={() => void run(onPush)} data-testid="git-push">{t("pn.push")}</button>
     {compareUrl && <a className="git-compare-link" href={compareUrl} target="_blank" rel="noreferrer">{t("pn.compareGitHub")}</a>}
   </>;
   const renderFiles = (files: GitStatus["files"]) => files.map((file) => (

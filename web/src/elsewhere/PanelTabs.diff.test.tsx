@@ -59,6 +59,19 @@ describe("DiffTab worktree loading", () => {
     expect(html).toContain("data-testid=\"review-file-diff\"");
   });
 
+  it("keeps Push enabled when the committed workspace has no changed files", () => {
+    const html = renderToStaticMarkup(<GitWorkspace
+      status={{ branch: "main", ahead: 1, files: [] }}
+      compareUrl={null}
+      onRevert={vi.fn()}
+      onCommit={vi.fn()}
+      onPush={vi.fn()}
+    />);
+    const push = html.match(/<button[^>]*data-testid="git-push"[^>]*>/)?.[0];
+    expect(push).toBeDefined();
+    expect(push).not.toContain("disabled");
+  });
+
   it("shows the muted no-turn Review empty state", () => {
     const html = renderToStaticMarkup(<ReviewEmptyState />);
     expect(html).toContain("class=\"pn-empty\"");
