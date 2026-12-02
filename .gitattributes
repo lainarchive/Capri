@@ -1,0 +1,4 @@
+/examples/plugins/word-count/SKILL.md text eol=lf
+/examples/plugins/word-count/capri-plugin.json text eol=lf
+/examples/plugins/word-count/count.mjs text eol=lf
+/examples/plugins/word-count/panel.html text eol=lf
