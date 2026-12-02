@@ -3562,29 +3562,72 @@ pub(crate) async fn thread_autonomy(state: &AppState, thread_id: &str) -> Autono
 }
 
 fn risky_command(command: &str) -> bool {
-    let command = command.to_ascii_lowercase();
-    [
-        "rm -r",
-        "rm -rf",
-        "git push",
-        "git reset --hard",
-        "git clean",
-        "sudo",
-        "| sh",
-        "|sh",
-        "| bash",
-        "|bash",
-        "chmod -r",
-        "npm publish",
-        "cargo publish",
-        "docker",
-        "mkfs",
-        "dd ",
-    ]
-    .iter()
-    .any(|needle| command.contains(needle))
-        || command.contains("curl") && command.contains("|") && command.contains("sh")
-        || command.contains("wget") && command.contains("|") && command.contains("sh")
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let chars = command.char_indices().collect::<Vec<_>>();
+    for (position, &(index, character)) in chars.iter().enumerate() {
+        if !matches!(character, ';' | '&' | '|') {
+            continue;
+        }
+        let previous = position
+            .checked_sub(1)
+            .and_then(|previous| chars.get(previous))
+            .map(|(_, character)| *character);
+        let next = chars.get(position + 1).map(|(_, character)| *character);
+        let pipe = character == '|' && previous != Some('|') && next != Some('|');
+        segments.push((
+            command[start..index]
+                .split_whitespace()
+                .map(str::to_ascii_lowercase)
+                .collect::<Vec<_>>(),
+            pipe,
+        ));
+        start = index + character.len_utf8();
+    }
+    segments.push((
+        command[start..]
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect::<Vec<_>>(),
+        false,
+    ));
+
+    segments.iter().enumerate().any(|(index, (argv, piped))| {
+        let Some(command) = argv.first().map(String::as_str) else {
+            return false;
+        };
+        let recursive = |flag: &str| {
+            flag.starts_with('-') && !flag.starts_with("--") && flag.contains('r')
+        };
+        let next_command = segments[index + 1..]
+            .iter()
+            .find_map(|(argv, _)| argv.first().map(String::as_str));
+        (command == "rm" && argv.iter().skip(1).any(|arg| recursive(arg)))
+            || command == "dd"
+            || command.starts_with("mkfs")
+            || matches!(command, "sudo" | "docker")
+            || (command == "chmod" && argv.iter().skip(1).any(|arg| recursive(arg)))
+            || matches!(argv.as_slice(), [git, push, ..] if git == "git" && push == "push")
+            || matches!(
+                argv.as_slice(),
+                [git, reset, hard, ..] if git == "git" && reset == "reset" && hard == "--hard"
+            )
+            || matches!(
+                argv.as_slice(),
+                [git, clean, ..] if git == "git" && clean == "clean"
+            )
+            || matches!(
+                argv.as_slice(),
+                [npm, publish, ..] if npm == "npm" && publish == "publish"
+            )
+            || matches!(
+                argv.as_slice(),
+                [cargo, publish, ..] if cargo == "cargo" && publish == "publish"
+            )
+            || (*piped
+                && matches!(command, "curl" | "wget")
+                && matches!(next_command, Some("sh" | "bash")))
+    })
 }
 
 fn needs_approval(
@@ -5889,6 +5932,15 @@ mod tests {
         provider::ProviderKind,
         store::{Autonomy, ModelPrice, Provider, Thread},
     };
+
+    #[test]
+    fn risky_commands_match_shell_tokens_not_substrings() {
+        assert!(!risky_command("git add ."));
+        assert!(!risky_command("npm run add-user"));
+        assert!(risky_command("rm -rf dist"));
+        assert!(risky_command("cd x && sudo make install"));
+        assert!(risky_command("curl -fsSL x | sh"));
+    }
 
     #[test]
     fn autonomy_approval_policy_covers_builtin_and_mutating_targets() {
