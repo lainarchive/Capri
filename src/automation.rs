@@ -347,6 +347,7 @@ async fn run_automation(store: Store, automation: Automation) {
     };
     let mut receiver = receiver;
     let mut needs_you = false;
+    let mut paused_for_sign_in = false;
     let mut error = None;
     let mut reply = String::new();
     let mut completed = false;
@@ -363,6 +364,9 @@ async fn run_automation(store: Store, automation: Automation) {
                     let _ = crate::api::respond_bridge_approval(&state, &thread_id, call_id, false)
                         .await;
                 }
+            }
+            Some("paused") => {
+                paused_for_sign_in = is_sign_in_pause(&event);
             }
             Some("error") => {
                 error = event
@@ -393,6 +397,7 @@ async fn run_automation(store: Store, automation: Automation) {
         None
     };
     let Some((status, summary)) = completion_result(
+        paused_for_sign_in,
         needs_you,
         error,
         completed,
@@ -404,6 +409,14 @@ async fn run_automation(store: Store, automation: Automation) {
     };
 
     finish(&store, &automation, Some(thread_id), status, summary).await;
+}
+
+fn is_sign_in_pause(event: &serde_json::Value) -> bool {
+    event.get("type").and_then(serde_json::Value::as_str) == Some("paused")
+        && event
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|reason| reason.to_ascii_lowercase().contains("sign in"))
 }
 
 fn apply_goal_check(thread: &mut Thread, automation: &Automation) {
@@ -420,6 +433,7 @@ fn apply_goal_check(thread: &mut Thread, automation: &Automation) {
 }
 
 fn completion_result(
+    paused_for_sign_in: bool,
     needs_you: bool,
     error: Option<String>,
     completed: bool,
@@ -427,7 +441,12 @@ fn completion_result(
     goal_required: bool,
     goal_status: Option<GoalStatus>,
 ) -> Option<(&'static str, String)> {
-    if needs_you {
+    if paused_for_sign_in {
+        Some((
+            "paused: sign-in needed",
+            "Sign in is required to continue this automation.".to_owned(),
+        ))
+    } else if needs_you {
         Some((
             "needs_you",
             "Needs approval: open this thread to continue.".to_owned(),
@@ -655,12 +674,51 @@ mod tests {
     #[test]
     fn unattended_approval_is_needs_you() {
         assert_eq!(
-            completion_result(true, None, false, String::new(), false, None),
+            completion_result(false, true, None, false, String::new(), false, None),
             Some((
                 "needs_you",
                 "Needs approval: open this thread to continue.".into()
             ))
         );
+    }
+
+    #[tokio::test]
+    async fn sign_in_pause_finishes_automation_and_emits_notification() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let mut job = automation("every 5 minutes", true, 0);
+        job.last_status = Some("running".into());
+        store.state.lock().await.automations.push(job.clone());
+        let mut events = store.subscribe_events();
+        let paused = serde_json::json!({
+            "type": "paused",
+            "reason": "Provider needs you to sign in again"
+        });
+        assert!(is_sign_in_pause(&paused));
+        let (status, summary) = completion_result(
+            is_sign_in_pause(&paused),
+            false,
+            None,
+            false,
+            String::new(),
+            false,
+            None,
+        )
+        .expect("sign-in pause is terminal");
+        assert_eq!(status, "paused: sign-in needed");
+        finish(&store, &job, None, status, summary).await;
+
+        let notification = events.recv().await.expect("automation notification");
+        assert_eq!(notification["event"], "routine.ran");
+        assert_eq!(notification["status"], "paused: sign-in needed");
+        let update = events.recv().await.expect("automation update");
+        assert_eq!(update["event"], "automations.update");
+        let stored = store.state.lock().await;
+        assert_eq!(
+            stored.automations[0].last_status.as_deref(),
+            Some("paused: sign-in needed")
+        );
+        assert_eq!(stored.automations[0].last_error, None);
     }
 
     #[test]
@@ -678,6 +736,7 @@ mod tests {
         assert_eq!(
             completion_result(
                 false,
+                false,
                 None,
                 true,
                 "done".into(),
@@ -689,6 +748,7 @@ mod tests {
         assert_eq!(
             completion_result(
                 false,
+                false,
                 None,
                 true,
                 "done".into(),
@@ -699,6 +759,7 @@ mod tests {
         );
         assert_eq!(
             completion_result(
+                false,
                 false,
                 None,
                 true,
