@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import "../theme/tokens.css";
 import "../theme/base.css";
 import "./app.css";
@@ -27,6 +27,7 @@ import { setTerminalCwd, useTermPanel } from "../terminal/state";
 import { RestorePicker } from "./RestorePicker";
 import { openNewChatMenu } from "../sessions/SessionsSection";
 import { t } from "../i18n";
+import { MenuIcon } from "../ui";
 
 // The terminal view (and xterm with it) loads when a session is first opened.
 const SessionView = lazy(() => import("../sessions/SessionView").then((m) => ({ default: m.SessionView })));
@@ -36,6 +37,7 @@ const TerminalPanel = lazy(() => import("../terminal/Panel").then((m) => ({ defa
 
 export function App() {
   const s = useStore();
+  const [drawer, setDrawer] = useState(false);
   useThemeAttribute(s.ui.theme);
   useLookAttributes(s.ui.look);
   useBackground(s.ui.look.background);
@@ -81,9 +83,28 @@ export function App() {
 
   return (
     <MentionContext.Provider value={mentions}>
-    <div className={`window${panelOpen ? " panel-open" : ""}${panelMax ? " panel-max" : ""}`} data-testid="window" lang={s.ui.lang}>
-      {s.ui.look.layout === "rail" ? <BotRail /> : s.ui.look.layout === "codex" ? <CodexSidebar /> : <Sidebar />}
+    <div className={`window${panelOpen ? " panel-open" : ""}${panelMax ? " panel-max" : ""}${drawer ? " drawer-open" : ""}`} data-testid="window" lang={s.ui.lang}>
+      <div
+        className="side-slot"
+        id="thread-sidebar"
+        onClickCapture={(event) => {
+          if (event.target instanceof Element && event.target.closest("button, a")) setDrawer(false);
+        }}
+      >
+        {s.ui.look.layout === "rail" ? <BotRail /> : s.ui.look.layout === "codex" ? <CodexSidebar /> : <Sidebar />}
+      </div>
+      {drawer && <button className="mobile-scrim" type="button" aria-label={t("nav.closeThreads")} onClick={() => setDrawer(false)} />}
       <main className="main" inert={panelMax} aria-hidden={panelMax || undefined}>
+        <button
+          className="mobile-menu"
+          type="button"
+          aria-label={t("nav.threads")}
+          aria-expanded={drawer}
+          aria-controls="thread-sidebar"
+          onClick={() => setDrawer((open) => !open)}
+        >
+          <MenuIcon />
+        </button>
         {view === "settings" ? <SettingsView /> : view === "mission" ? <MissionControl /> : view === "plugins" ? <LocalPluginsPage /> : view === "apps" ? <AppsPage /> : view === "automations" ? <AutomationsPage /> : view === "session" ? (
           <Suspense fallback={null}>
             <SessionView />

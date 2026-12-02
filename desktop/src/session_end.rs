@@ -823,6 +823,7 @@ mod tests {
         ("folder_open.rs", "reveal", Site::Gated),
         ("keep.rs", "start", Site::Gated),
         ("lib.rs", "system_open_url", Site::Gated),
+        ("phone.rs", "tailscale_ipv4", Site::Allowed("the Phone settings opt-in probes the installed Tailscale CLI for its local IPv4 address")),
         ("ports.rs", "run", Site::Gated),
         ("program_resume.rs", "exec_command", Site::Allowed("`omher --resume-exec`: a separate omher process a restored Shell row's own shell runs when the person presses Resume, replacing itself with the program; the app never runs it, and that shell's pty was started through spawn_cmd_with, which asks the gate")),
         ("sessions.rs", "command_for", Site::Builder(&["spawn_cmd_with"])),

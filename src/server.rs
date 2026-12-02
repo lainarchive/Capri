@@ -80,7 +80,7 @@ async fn token_bootstrap(
             .collect::<String>()
     );
     let Ok(cookie) = HeaderValue::from_str(&format!(
-        "{cookie_name}={access_token}; HttpOnly; SameSite=Strict; Path=/"
+        "{cookie_name}={access_token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000"
     )) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -463,7 +463,7 @@ mod tests {
                 .headers()
                 .get(header::SET_COOKIE)
                 .and_then(|value| value.to_str().ok()),
-            Some("capri_token_secret=secret; HttpOnly; SameSite=Strict; Path=/")
+            Some("capri_token_secret=secret; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000")
         );
         assert_eq!(
             response

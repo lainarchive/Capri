@@ -6,8 +6,14 @@ import { listenSessionEnd } from "./app/sessionEnd";
 import { resolveTheme } from "./app/theme";
 import { getStore, readTheme } from "./state/store";
 import { learnThisHost } from "./terminal/host";
+import { isDesktop } from "./settings/accounts/native";
 
 document.documentElement.dataset.theme = resolveTheme(readTheme());
+
+const isTauri = isDesktop();
+if (import.meta.env.PROD && !isTauri && window.isSecureContext && "serviceWorker" in navigator) {
+  void navigator.serviceWorker.register("/sw.js").catch(() => {});
+}
 
 // A reload keeps the shell (and any agent the last page started) alive: stop those before any UI exists.
 void getSessions().reset();

@@ -29,6 +29,7 @@ mod git_branch;
 mod keep;
 mod past_chats;
 mod platform;
+mod phone;
 mod ports;
 mod power;
 mod program_resume;
@@ -1446,9 +1447,9 @@ pub fn claude_hook_capri(args: &[std::ffi::OsString]) -> Option<i32> {
     Some(claude_hooks::capri_main())
 }
 
-fn start_capri_server<R: tauri::Runtime>(
+fn capri_server_dirs<R: tauri::Runtime>(
     app: &AppHandle<R>,
-) -> Result<(u16, String), Box<dyn std::error::Error>> {
+) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
     let data_dir = capri::server::default_data_dir()?;
     let resource_dir = app.path().resource_dir()?;
     let bundled_skills = resource_dir.join("skills");
@@ -1468,6 +1469,13 @@ fn start_capri_server<R: tauri::Runtime>(
     #[cfg(not(debug_assertions))]
     let web_dir = bundled_web;
 
+    Ok((data_dir, web_dir))
+}
+
+fn start_capri_server<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+) -> Result<(u16, String), Box<dyn std::error::Error>> {
+    let (data_dir, web_dir) = capri_server_dirs(app)?;
     let listener = match TcpListener::bind(("127.0.0.1", 8787)) {
         Ok(listener) => listener,
         Err(error) if error.kind() == ErrorKind::AddrInUse => TcpListener::bind(("127.0.0.1", 0))?,
@@ -1546,6 +1554,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             open_external,
+            phone::phone_access_status,
+            phone::phone_access_set,
             capri_api,
             capri_bridge_endpoint,
             account_env,
@@ -1653,6 +1663,7 @@ pub fn run() {
                 voice::enable_media_stream(&w);
             }
             app.manage(Arc::new(tasks::Tasks::default()));
+            app.manage(phone::PhoneAccessState::default());
             app.manage(Arc::new(gh_me::Me::default()));
             // free space on the home folder's volume, read once a minute (disk.rs)
             app.manage(disk::Disk::start(app.handle().clone(), user_home().ok()));

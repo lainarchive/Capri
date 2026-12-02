@@ -7,6 +7,9 @@ export const PlusIcon = ({ size = 15 }: { size?: number }) => (
 export const SearchIcon = () => (
   <svg width="12" height="12" viewBox="0 0 24 24" {...s} strokeWidth="2.2"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
 );
+export const MenuIcon = () => (
+  <svg width="18" height="18" viewBox="0 0 24 24" {...s} strokeWidth="1.8" strokeLinecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" /></svg>
+);
 export const CalendarIcon = () => (
   <svg viewBox="0 0 24 24" {...s} strokeWidth="1.8"><rect x="3" y="5" width="18" height="16" rx="2" /><path d="M3 10h18M8 3v4M16 3v4" /></svg>
 );

@@ -65,7 +65,8 @@ describe("App chat route", () => {
     mocks.state.selectedBot = null;
     const markup = renderToStaticMarkup(<App />);
     expect(markup).toContain('data-testid="agent-start"');
-    expect(markup.match(/<button\b/g)).toHaveLength(1);
+    expect(markup).toContain('aria-label="Threads"');
+    expect(markup.match(/>New chat<\/button>/g)).toHaveLength(1);
   });
 
   it("shows the bot Details panel when opened from chat", () => {
