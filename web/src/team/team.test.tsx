@@ -6,7 +6,7 @@ vi.mock("../lib/capriApi", () => ({ capriApi }));
 
 import { saveTeamSettings, testTeamSettings } from "./TeamSettingsPage";
 import { setThreadShared, teamShareChecked } from "./TeamShareToggle";
-import { restoreTeamDraft, TeamTranscript } from "./TeamThreadView";
+import { focusTeamComment, restoreTeamDraft, TeamTranscript } from "./TeamThreadView";
 import type { TeamThread } from "./types";
 
 describe("team threads", () => {
@@ -67,5 +67,31 @@ describe("team threads", () => {
     expect(markup).toContain("Looks good.");
     expect(restoreTeamDraft("", "Try again")).toBe("Try again");
     expect(restoreTeamDraft("Newer draft", "Try again")).toBe("Newer draft");
+  });
+
+  it("renders user messages as Devin-style bubbles", () => {
+    const thread: TeamThread = {
+      id: "thread-1",
+      title: "Review",
+      owner: "Jaden",
+      updated_at: 10,
+      messages: [
+        { id: "user-1", role: "user", author: "Jaden", content: "Question", created_at: 10 },
+        { id: "assistant-1", role: "assistant", author: "Model", content: "**Answer**", created_at: 11 },
+      ],
+    };
+    const markup = renderToStaticMarkup(<TeamTranscript thread={thread} />);
+    expect(markup).toContain('class="devin-message user"');
+    expect(markup).toContain('class="devin-message devin"');
+    expect(markup).toContain("<strong>Answer</strong>");
+    expect(markup).toContain("Model");
+  });
+
+  it("focuses the comment textarea when the composer container is clicked", () => {
+    const focus = vi.fn();
+    const currentTarget = { querySelector: vi.fn(() => ({ focus })) };
+    focusTeamComment({ currentTarget } as unknown as Parameters<typeof focusTeamComment>[0]);
+    expect(currentTarget.querySelector).toHaveBeenCalledWith("textarea");
+    expect(focus).toHaveBeenCalledOnce();
   });
 });

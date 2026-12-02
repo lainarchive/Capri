@@ -1,29 +1,48 @@
-import { useCallback, useEffect, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from "react";
 import { capriApi } from "../lib/capriApi";
 import { ArrowUp } from "../ui";
 import { Markdown } from "../chat/parts/Markdown";
 import { useStore } from "../state/store";
 import type { TeamThread } from "./types";
+import "../devin/devin.css";
 import "./team.css";
 
 export function restoreTeamDraft(current: string, failed: string): string {
   return current || failed;
 }
 
+export function focusTeamComment(event: MouseEvent<HTMLFormElement>): void {
+  event.currentTarget.querySelector("textarea")?.focus();
+}
+
 export function TeamTranscript({ thread }: { thread: TeamThread }) {
   return (
     <div className="team-transcript" data-testid="team-transcript" aria-live="polite">
-      {thread.messages.map((message) => (
-        <article className={`team-message team-message-${message.role}`} key={message.id}>
-          <div className="team-message-meta">
-            <b>{message.author}</b>
-            <time dateTime={new Date(message.created_at).toISOString()}>
-              {new Date(message.created_at).toLocaleString()}
-            </time>
-          </div>
-          <Markdown text={message.content} />
-        </article>
-      ))}
+      {thread.messages.map((message) => {
+        const teammate = message.role === "teammate";
+        const date = new Date(message.created_at < 1_000_000_000_000 ? message.created_at * 1000 : message.created_at);
+        return (
+          <article
+            className={teammate ? "team-message teammate" : `devin-message ${message.role === "user" ? "user" : "devin"}`}
+            key={message.id}
+          >
+            <div className={teammate ? "team-message-meta" : "devin-message-meta"}>
+              {teammate ? (
+                <>
+                  <b>{message.author}</b>
+                  <small className="team-message-kind">teammate</small>
+                </>
+              ) : <span>{message.author}</span>}
+              <time dateTime={date.toISOString()}>
+                {date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}
+              </time>
+            </div>
+            <div className={teammate ? "team-message-body" : "devin-message-body"}>
+              <Markdown text={message.content} />
+            </div>
+          </article>
+        );
+      })}
     </div>
   );
 }
@@ -92,19 +111,25 @@ export function TeamThreadView() {
       </header>
       {error && <div className="team-error" role="alert">{error}</div>}
       {thread ? <TeamTranscript thread={thread} /> : <div className="team-transcript" data-testid="team-transcript" />}
-      <form className="team-comment composer" onSubmit={submit}>
-        <textarea
-          rows={2}
-          value={draft}
-          maxLength={64 * 1024}
-          aria-label="Add a team comment"
-          placeholder="Add a comment…"
-          onChange={(event) => setDraft(event.target.value)}
-          onKeyDown={keyDown}
-        />
-        <button className="send" type="submit" aria-label="Send comment" disabled={sending || !draft.trim()}>
-          <ArrowUp />
-        </button>
+      <form
+        className={`composer devin-composer team-comment${draft.trim() ? " has" : ""}`}
+        onClick={focusTeamComment}
+        onSubmit={submit}
+      >
+        <div className="composer-row">
+          <textarea
+            rows={1}
+            value={draft}
+            maxLength={64 * 1024}
+            aria-label="Add a team comment"
+            placeholder="Add a comment…"
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={keyDown}
+          />
+          <button className="send" type="submit" aria-label="Send comment" disabled={sending || !draft.trim()}>
+            <ArrowUp />
+          </button>
+        </div>
       </form>
     </section>
   );
