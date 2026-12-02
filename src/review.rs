@@ -60,6 +60,7 @@ impl ReviewEnvironment {
 
 #[derive(Deserialize)]
 struct PullRequest {
+    url: String,
     title: String,
     body: Option<String>,
     head: PullRequestHead,
@@ -118,7 +119,7 @@ struct Hunk {
 
 struct ReviewClients<'a> {
     github: &'a Client,
-    provider: &'a Client,
+    no_redirect: &'a Client,
 }
 
 pub async fn run(args: &[String]) -> Result<()> {
@@ -143,7 +144,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         .build()?;
     let clients = ReviewClients {
         github: &github_client,
-        provider: &provider_client,
+        no_redirect: &provider_client,
     };
     let review = review_pull(
         &clients,
@@ -396,8 +397,15 @@ async fn review_pull(
     )
     .await?;
     let messages = review_messages(&pull_request, &diff);
-    let reply =
-        provider::stream_chat(clients.provider, provider, model, &messages, None, |_| {}).await?;
+    let reply = provider::stream_chat(
+        clients.no_redirect,
+        provider,
+        model,
+        &messages,
+        None,
+        |_| {},
+    )
+    .await?;
     let review = parse_model_review(&reply)?;
     let (comments, dropped) = validate_comments(review.comments, &diff.files);
     let body = review_body(
@@ -421,20 +429,41 @@ async fn review_pull(
         }).collect::<Vec<_>>(),
     });
     if !dry_run {
-        let url = provider::endpoint(
-            github_api_url,
-            &format!(
-                "repos/{}/{}/pulls/{}/reviews",
-                pull_request_ref.owner, pull_request_ref.repo, pull_request_ref.number
-            ),
-        )?;
-        let response = with_github_headers(clients.github.post(url), github_token)
+        let url = github_review_url(github_api_url, &pull_request.url)?;
+        let response = with_github_headers(clients.no_redirect.post(url), github_token)
             .json(&payload)
             .send()
             .await?;
         ensure_github_success(&response)?;
     }
     Ok(payload)
+}
+
+fn github_review_url(github_api_url: &str, pull_request_url: &str) -> Result<Url> {
+    let api_url = Url::parse(github_api_url)
+        .map_err(|_| Error::Invalid("Invalid GitHub API URL.".into()))?;
+    let mut pull_request_url = Url::parse(pull_request_url)
+        .map_err(|_| Error::Upstream("GitHub returned an invalid pull request URL.".into()))?;
+    if api_url.scheme() != pull_request_url.scheme()
+        || api_url.host_str().is_none()
+        || api_url.host_str() != pull_request_url.host_str()
+        || api_url.port_or_known_default() != pull_request_url.port_or_known_default()
+        || !api_url.username().is_empty()
+        || api_url.password().is_some()
+        || !pull_request_url.username().is_empty()
+        || pull_request_url.password().is_some()
+        || pull_request_url.query().is_some()
+        || pull_request_url.fragment().is_some()
+    {
+        return Err(Error::Upstream(
+            "GitHub pull request URL is outside the configured API origin.".into(),
+        ));
+    }
+    pull_request_url
+        .path_segments_mut()
+        .map_err(|_| Error::Upstream("GitHub returned an invalid pull request URL.".into()))?
+        .push("reviews");
+    Ok(pull_request_url)
 }
 
 async fn fetch_pull_request(
@@ -706,6 +735,7 @@ fn review_body(
 fn with_github_headers(request: RequestBuilder, token: &str) -> RequestBuilder {
     request
         .bearer_auth(token)
+        .header(reqwest::header::USER_AGENT, "capri-review")
         .header(ACCEPT, "application/vnd.github+json")
 }
 
@@ -732,7 +762,7 @@ mod tests {
     use axum::{
         Json, Router,
         body::Body,
-        extract::{Query, State},
+        extract::{OriginalUri, Query, State},
         http::{HeaderMap, StatusCode, header},
         routing::{get, post},
     };
@@ -745,6 +775,7 @@ mod tests {
     struct GitHubState {
         pages: Arc<Mutex<Vec<usize>>>,
         reviews: Arc<Mutex<Vec<Value>>>,
+        review_paths: Arc<Mutex<Vec<String>>>,
     }
 
     #[derive(Clone)]
@@ -754,8 +785,16 @@ mod tests {
         authorization: Arc<Mutex<Option<String>>>,
     }
 
-    async fn mock_pull_request() -> Json<Value> {
+    async fn mock_pull_request(
+        headers: HeaderMap,
+        OriginalUri(uri): OriginalUri,
+    ) -> Json<Value> {
+        let host = headers
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("127.0.0.1");
         Json(json!({
+            "url":format!("http://{host}{}", uri.path()),
             "title":"Review title",
             "body":"Review these changes",
             "head":{"sha":"commit-sha"},
@@ -783,8 +822,10 @@ mod tests {
 
     async fn mock_create_review(
         State(state): State<GitHubState>,
+        OriginalUri(uri): OriginalUri,
         Json(review): Json<Value>,
     ) -> StatusCode {
+        state.review_paths.lock().await.push(uri.path().to_owned());
         state.reviews.lock().await.push(review);
         StatusCode::OK
     }
@@ -820,10 +861,7 @@ mod tests {
     }
 
     async fn mock_github() -> (String, GitHubState, JoinHandle<()>) {
-        let state = GitHubState {
-            pages: Arc::new(Mutex::new(Vec::new())),
-            reviews: Arc::new(Mutex::new(Vec::new())),
-        };
+        let state = github_state();
         let app = Router::new()
             .route(
                 "/repos/{owner}/{repo}/pulls/{number}",
@@ -840,6 +878,14 @@ mod tests {
             .with_state(state.clone());
         let (base, server) = mock_server(app).await;
         (base, state, server)
+    }
+
+    fn github_state() -> GitHubState {
+        GitHubState {
+            pages: Arc::new(Mutex::new(Vec::new())),
+            reviews: Arc::new(Mutex::new(Vec::new())),
+            review_paths: Arc::new(Mutex::new(Vec::new())),
+        }
     }
 
     async fn mock_model(reply: &str) -> (String, ModelState, JoinHandle<()>) {
@@ -890,6 +936,14 @@ mod tests {
             .expect("mock HTTP client")
     }
 
+    fn no_redirect_client() -> Client {
+        Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("mock HTTP client")
+    }
+
     #[tokio::test]
     async fn follows_github_permanent_redirects_for_renamed_repositories() {
         let app = Router::new()
@@ -920,6 +974,26 @@ mod tests {
 
         assert_eq!(pull_request.head.sha, "commit-sha");
         server.abort();
+    }
+
+    #[test]
+    fn builds_review_url_only_on_the_configured_github_origin() {
+        let url = github_review_url(
+            "https://api.github.com",
+            "https://api.github.com/repos/owner/renamed/pulls/7",
+        )
+        .expect("same-origin pull request URL");
+        assert_eq!(
+            url.as_str(),
+            "https://api.github.com/repos/owner/renamed/pulls/7/reviews"
+        );
+        assert!(
+            github_review_url(
+                "https://api.github.com",
+                "https://example.com/repos/owner/repo/pulls/7",
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1045,10 +1119,10 @@ mod tests {
         let (github_url, github, github_server) = mock_github().await;
         let (model_url, model, model_server) = mock_model(reply).await;
         let github_client = client();
-        let provider_client = client();
+        let provider_client = no_redirect_client();
         let clients = ReviewClients {
             github: &github_client,
-            provider: &provider_client,
+            no_redirect: &provider_client,
         };
         let review = review_pull(
             &clients,
@@ -1111,15 +1185,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn posts_a_review_to_the_canonical_url_after_a_repository_rename() {
+        let state = github_state();
+        let app = Router::new()
+            .route(
+                "/repos/owner/repo/pulls/42",
+                get(|| async {
+                    (
+                        StatusCode::MOVED_PERMANENTLY,
+                        [(header::LOCATION, "/repos/owner/renamed-repo/pulls/42")],
+                    )
+                }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/pulls/{number}",
+                get(mock_pull_request),
+            )
+            .route(
+                "/repos/{owner}/{repo}/pulls/{number}/files",
+                get(mock_pull_files),
+            )
+            .route(
+                "/repos/{owner}/{repo}/pulls/{number}/reviews",
+                post(mock_create_review),
+            )
+            .with_state(state.clone());
+        let (github_url, github_server) = mock_server(app).await;
+        let reply = r#"{"summary":"Review after rename.","comments":[]}"#;
+        let (model_url, _, model_server) = mock_model(reply).await;
+        let github_client = client();
+        let no_redirect_client = no_redirect_client();
+        let clients = ReviewClients {
+            github: &github_client,
+            no_redirect: &no_redirect_client,
+        };
+        let review = review_pull(
+            &clients,
+            &github_url,
+            "github-token",
+            &parse_reference("owner/repo#42").expect("reference"),
+            &mock_provider(&model_url),
+            "review-model",
+            false,
+        )
+        .await
+        .expect("review");
+
+        assert_eq!(
+            state.review_paths.lock().await.as_slice(),
+            ["/repos/owner/renamed-repo/pulls/42/reviews"]
+        );
+        let posted = state.reviews.lock().await;
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0]["body"], review["body"]);
+
+        github_server.abort();
+        model_server.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_a_redirect_response_to_the_review_post() {
+        let state = github_state();
+        let app = Router::new()
+            .route(
+                "/repos/{owner}/{repo}/pulls/{number}",
+                get(mock_pull_request),
+            )
+            .route(
+                "/repos/{owner}/{repo}/pulls/{number}/files",
+                get(mock_pull_files),
+            )
+            .route(
+                "/repos/{owner}/{repo}/pulls/{number}/reviews",
+                post(|| async {
+                    (
+                        StatusCode::MOVED_PERMANENTLY,
+                        [(header::LOCATION, "/reviews-list")],
+                    )
+                }),
+            )
+            .route("/reviews-list", get(|| async { Json(json!([])) }))
+            .with_state(state);
+        let (github_url, github_server) = mock_server(app).await;
+        let (model_url, _, model_server) =
+            mock_model(r#"{"summary":"Review summary.","comments":[]}"#).await;
+        let github_client = client();
+        let no_redirect_client = no_redirect_client();
+        let clients = ReviewClients {
+            github: &github_client,
+            no_redirect: &no_redirect_client,
+        };
+        let error = review_pull(
+            &clients,
+            &github_url,
+            "github-token",
+            &parse_reference("owner/repo#42").expect("reference"),
+            &mock_provider(&model_url),
+            "review-model",
+            false,
+        )
+        .await
+        .expect_err("redirected review post must fail");
+
+        assert!(matches!(error, Error::Upstream(_)));
+        github_server.abort();
+        model_server.abort();
+    }
+
+    #[tokio::test]
     async fn posts_a_summary_when_all_model_comments_are_dropped() {
         let reply = r#"{"summary":"No actionable issues found.","comments":[{"path":"missing.rs","line":10,"body":"Invalid location."}]}"#;
         let (github_url, github, github_server) = mock_github().await;
         let (model_url, _, model_server) = mock_model(reply).await;
         let github_client = client();
-        let provider_client = client();
+        let provider_client = no_redirect_client();
         let clients = ReviewClients {
             github: &github_client,
-            provider: &provider_client,
+            no_redirect: &provider_client,
         };
         review_pull(
             &clients,
@@ -1151,10 +1333,10 @@ mod tests {
         let (github_url, github, github_server) = mock_github().await;
         let (model_url, _, model_server) = mock_model(reply).await;
         let github_client = client();
-        let provider_client = client();
+        let provider_client = no_redirect_client();
         let clients = ReviewClients {
             github: &github_client,
-            provider: &provider_client,
+            no_redirect: &provider_client,
         };
         let review = review_pull(
             &clients,
