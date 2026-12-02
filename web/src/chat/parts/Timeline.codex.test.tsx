@@ -71,7 +71,7 @@ describe("Codex changed-file activity", () => {
             turn_diffs: [{ path: "src/page.tsx", kind: "update", lines: ["-old", "+new"], added: 1, removed: 1 }],
           },
           { id: "u2", role: "user", text: "Thanks", ts: 30 },
-          { id: "a2", role: "assistant", text: "You're welcome.", ts: 40 },
+          { id: "a2", role: "assistant", text: "Welcome.", ts: 40 },
         ],
       },
     });
@@ -87,7 +87,7 @@ describe("Codex changed-file activity", () => {
 
     expect((html.match(/data-testid="changed-files-card"/g) ?? [])).toHaveLength(1);
     expect(html.indexOf("Changed the page.")).toBeLessThan(card);
-    expect(card).toBeLessThan(html.indexOf("You're welcome."));
+    expect(card).toBeLessThan(html.indexOf("Welcome."));
   });
 
   it("keeps an approval card visible alongside a folded activity summary", () => {
