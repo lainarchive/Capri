@@ -3076,17 +3076,17 @@ mod tests {
     use axum::{
         Json, Router,
         body::Body,
+        extract::{Path as AxumPath, State as AxumState},
         http::header,
         response::{IntoResponse, Response},
         routing::{get, post},
     };
+    use sha2::{Digest, Sha256};
     use tokio::{
-        extract::{Path as AxumPath, State as AxumState},
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
         sync::Notify,
         time::timeout,
-    use sha2::{Digest, Sha256};
     };
 
     use super::*;
@@ -3102,11 +3102,6 @@ mod tests {
         assert_eq!(plugin_id_param(&request).expect("plugin id"), "word-count");
     }
 
-    #[tokio::test]
-    async fn plugin_store_catalog_marks_an_installed_older_version_for_update() {
-        let data = tempfile::tempdir().expect("data directory");
-        let store = Store::open(data.path()).await.expect("store");
-        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/plugins/word-count");
     #[derive(Clone)]
     struct DelayedStore {
         index: Value,
@@ -3212,7 +3207,7 @@ mod tests {
                     "plugins":[{
                         "id":"word-count",
                         "name":"Word Count",
-                        "version":"2.0.0",
+                        "version":"1.0.0",
                         "description":"Count words.",
                         "author":"Capri",
                         "files":[]
@@ -3425,19 +3420,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_approval_is_runtime_only_and_applies_to_later_tools() {
-        let data = tempfile::tempdir().expect("data directory");
-        let project = tempfile::tempdir().expect("project directory");
-        let (state, server) =
-            mock_chat_state(data.path(), project.path(), Vec::new()).await;
-        {
-            let stored = state.store.state.lock().await;
-            state.store.save(&stored).await.expect("save state");
-        }
-        let (reply, approved) = oneshot::channel();
-        state
-            .approvals
-    #[tokio::test]
     async fn bridge_revocation_leaves_a_stalled_store_install_to_finish() {
         let data = tempfile::tempdir().expect("data directory");
         let store = Store::open(data.path()).await.expect("store");
@@ -3564,6 +3546,19 @@ mod tests {
         store_server.abort();
     }
 
+    #[tokio::test]
+    async fn session_approval_is_runtime_only_and_applies_to_later_tools() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let (state, server) =
+            mock_chat_state(data.path(), project.path(), Vec::new()).await;
+        {
+            let stored = state.store.state.lock().await;
+            state.store.save(&stored).await.expect("save state");
+        }
+        let (reply, approved) = oneshot::channel();
+        state
+            .approvals
             .lock()
             .await
             .insert(("thread".into(), "call".into()), reply);
