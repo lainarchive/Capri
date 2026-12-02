@@ -1,6 +1,13 @@
 import { useEffect, useState } from "react";
 import { capriApi } from "../lib/capriApi";
 
+export function goalScriptsProjectPath(thread: {
+  project_dir?: string | null;
+  worktree?: { repo: string } | null;
+}): string | undefined {
+  return thread.worktree?.repo ?? thread.project_dir ?? undefined;
+}
+
 export function GoalSheet({
   thread,
   objective: initialObjective,
@@ -22,11 +29,15 @@ export function GoalSheet({
     let active = true;
     void (async () => {
       try {
-        const data = await capriApi<{ project_dir?: string | null }>("GET", `/api/threads/${encodeURIComponent(thread)}`);
-        if (!data.project_dir) return;
+        const data = await capriApi<{
+          project_dir?: string | null;
+          worktree?: { repo: string } | null;
+        }>("GET", `/api/threads/${encodeURIComponent(thread)}`);
+        const project = goalScriptsProjectPath(data);
+        if (!project) return;
         const scripts = await capriApi<{ check?: string | null; run?: string | null }>(
           "GET",
-          `/api/projects/scripts?project=${encodeURIComponent(data.project_dir)}`,
+          `/api/projects/scripts?project=${encodeURIComponent(project)}`,
         );
         if (active) setCheck(scripts.check || scripts.run || "");
       } catch {
