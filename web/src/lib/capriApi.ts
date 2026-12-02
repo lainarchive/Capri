@@ -25,11 +25,8 @@ export async function capriApi<T>(method: string, path: string, body?: unknown):
     }
   }
   if (!response.ok) {
-    const message = result && typeof result === "object" && "error" in result
-      && typeof result.error === "string"
-      ? result.error
-      : `Capri API returned ${response.status} ${response.statusText}`;
-    throw new Error(message);
+    const status = `${response.status}${response.statusText ? ` ${response.statusText}` : ""}`;
+    throw new Error(`Capri API returned ${status}: ${text}`);
   }
   return result as T;
 }

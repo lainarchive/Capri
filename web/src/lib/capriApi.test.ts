@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 
 import { capriApi } from "./capriApi";
+import { DevinChatContent, isConversationChangedError } from "../devin/DevinChat";
 
 describe("Capri API transport", () => {
   beforeEach(() => {
@@ -56,5 +59,37 @@ describe("Capri API transport", () => {
     }));
 
     await expect(capriApi("GET", "/api/health")).rejects.toThrow("Phone access was revoked.");
+  });
+
+  it("preserves the conversation-changed code from browser errors for session recovery", async () => {
+    vi.stubGlobal("window", {});
+    const body = JSON.stringify({
+      error: "Capri's conversation changed — paste the new session ID in Settings > Devin.",
+      code: "conversation_changed",
+    });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+      ok: false,
+      status: 404,
+      statusText: "Not Found",
+      text: async () => body,
+    }));
+
+    const error = await capriApi("GET", "/api/devin/messages").then(
+      () => undefined,
+      (reason: unknown) => reason,
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect(String(error)).toContain(`Capri API returned 404 Not Found: ${body}`);
+    expect(isConversationChangedError(error)).toBe(true);
+
+    const html = renderToStaticMarkup(
+      createElement(DevinChatContent, {
+        settings: { org_id: "org-abc", bot_id: "bot-abc", session_id: "", has_key: true },
+        messages: [],
+        error: String(error),
+        conversationChanged: isConversationChangedError(error),
+      }),
+    );
+    expect(html).toContain("Settings &gt; Devin</button>");
   });
 });
