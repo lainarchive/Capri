@@ -1987,11 +1987,13 @@ async fn thread_create(state: &AppState, request: &Value) -> Result<Value, Bridg
     if let Some((thread_id, project_dir, port, command)) = setup_task {
         let store = state.store.clone();
         tokio::spawn(async move {
+            let cancellation = tokio_util::sync::CancellationToken::new();
             let result = crate::api::run_project_command_with_timeout(
                 &project_dir,
                 &command,
                 Some(port),
                 std::time::Duration::from_secs(10 * 60),
+                &cancellation,
             )
             .await;
             let (status, output) = match result {
