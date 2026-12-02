@@ -42,7 +42,11 @@ function divider(prev: TimelineItem | undefined, cur: TimelineItem): string | nu
 const botSpoke = (it?: TimelineItem) => it?.kind === "progress" || (it?.kind === "assistant" && !it.command);
 
 function changedTurnForAnswer(items: TimelineItem[], answer: MessageItem, at: number): Turn | undefined {
-  const activity = items.slice(0, at).filter((item) => item.kind === "activity");
+  const before = items.slice(0, at);
+  const lastUserAt = answer.turnId
+    ? -1
+    : before.reduce((last, item, index) => item.kind === "user" ? index : last, -1);
+  const activity = before.slice(lastUserAt + 1).filter((item) => item.kind === "activity");
   const turn = answer.turnId
     ? activity.find((item) => item.turn.id === answer.turnId)?.turn
     : activity.at(-1)?.turn;
