@@ -277,9 +277,7 @@ pub async fn diff(project: &Path, path: Option<&str>) -> Result<String> {
         text(&checked(&root, &["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--", path]).await?)
     } else {
         let empty_tree = empty_tree(&root).await?;
-        let staged = text(&checked(&root, &["diff", "--cached", "--no-ext-diff", "--no-textconv", &empty_tree, "--", path]).await?);
-        let unstaged = text(&checked(&root, &["diff", "--no-ext-diff", "--no-textconv", "--", path]).await?);
-        [staged, unstaged].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n")
+        text(&checked(&root, &["diff", "--no-ext-diff", "--no-textconv", &empty_tree, "--", path]).await?)
     };
     let (_, entries) = status_entries(&root, &scope).await?;
     for (_, file, _) in entries
@@ -570,6 +568,20 @@ mod tests {
         git(repository.path(), &["add", "new.txt"]).await;
 
         assert!(diff(repository.path(), None).await.expect("initial diff").contains("+first line"));
+    }
+
+    #[tokio::test]
+    async fn unborn_repository_diff_uses_the_working_tree_content() {
+        let repository = tempfile::tempdir().expect("repository");
+        git(repository.path(), &["init", "-q"]).await;
+        let file = repository.path().join("new.txt");
+        fs::write(&file, "one\n").await.expect("initial file");
+        git(repository.path(), &["add", "new.txt"]).await;
+        fs::write(&file, "two\n").await.expect("working tree edit");
+
+        let output = diff(repository.path(), None).await.expect("diff before first commit");
+        assert!(output.contains("+two"));
+        assert!(!output.contains("+one"));
     }
 
     #[tokio::test]
