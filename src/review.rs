@@ -128,13 +128,17 @@ pub async fn run(args: &[String]) -> Result<()> {
         .github_api_url
         .as_deref()
         .unwrap_or(GITHUB_API_BASE);
-    let client = Client::builder()
+    let github_client = Client::builder()
         .timeout(Duration::from_secs(5 * 60))
         .user_agent("capri-review")
+        .build()?;
+    let provider_client = Client::builder()
+        .timeout(Duration::from_secs(5 * 60))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let review = review_pull(
-        &client,
+        &github_client,
+        &provider_client,
         github_api_url,
         github_token,
         &pull_request,
@@ -361,7 +365,8 @@ fn valid_repository_part(value: &str) -> bool {
 }
 
 async fn review_pull(
-    client: &Client,
+    github_client: &Client,
+    provider_client: &Client,
     github_api_url: &str,
     github_token: &str,
     pull_request_ref: &PullRequestRef,
@@ -369,11 +374,23 @@ async fn review_pull(
     model: &str,
     dry_run: bool,
 ) -> Result<Value> {
-    let pull_request =
-        fetch_pull_request(client, github_api_url, github_token, pull_request_ref).await?;
-    let diff = fetch_pull_diff(client, github_api_url, github_token, pull_request_ref).await?;
+    let pull_request = fetch_pull_request(
+        github_client,
+        github_api_url,
+        github_token,
+        pull_request_ref,
+    )
+    .await?;
+    let diff = fetch_pull_diff(
+        github_client,
+        github_api_url,
+        github_token,
+        pull_request_ref,
+    )
+    .await?;
     let messages = review_messages(&pull_request, &diff);
-    let reply = provider::stream_chat(client, provider, model, &messages, None, |_| {}).await?;
+    let reply =
+        provider::stream_chat(provider_client, provider, model, &messages, None, |_| {}).await?;
     let review = parse_model_review(&reply)?;
     let (comments, dropped) = validate_comments(review.comments, &diff.files);
     let body = review_body(
@@ -404,7 +421,7 @@ async fn review_pull(
                 pull_request_ref.owner, pull_request_ref.repo, pull_request_ref.number
             ),
         )?;
-        let response = with_github_headers(client.post(url), github_token)
+        let response = with_github_headers(github_client.post(url), github_token)
             .json(&payload)
             .send()
             .await?;
@@ -866,6 +883,38 @@ mod tests {
             .expect("mock HTTP client")
     }
 
+    #[tokio::test]
+    async fn follows_github_permanent_redirects_for_renamed_repositories() {
+        let app = Router::new()
+            .route(
+                "/repos/owner/repo/pulls/7",
+                get(|| async {
+                    (
+                        StatusCode::MOVED_PERMANENTLY,
+                        [(header::LOCATION, "/repos/owner/repo/pulls/7-renamed")],
+                    )
+                }),
+            )
+            .route(
+                "/repos/owner/repo/pulls/7-renamed",
+                get(mock_pull_request),
+            );
+        let (github_url, server) = mock_server(app).await;
+        let pull_request_ref = PullRequestRef {
+            owner: "owner".into(),
+            repo: "repo".into(),
+            number: 7,
+        };
+        let github_client = client();
+        let pull_request =
+            fetch_pull_request(&github_client, &github_url, "github-token", &pull_request_ref)
+                .await
+                .expect("followed permanent redirect");
+
+        assert_eq!(pull_request.head.sha, "commit-sha");
+        server.abort();
+    }
+
     #[test]
     fn parses_pull_request_references_and_rejects_junk() {
         assert_eq!(
@@ -989,8 +1038,11 @@ mod tests {
         let reply = r#"{"summary":"Found a regression.","comments":[{"path":"src/lib.rs","line":10,"body":"This change breaks the branch."},{"path":"src/lib.rs","line":99,"body":"Outside the diff."}]}"#;
         let (github_url, github, github_server) = mock_github().await;
         let (model_url, model, model_server) = mock_model(reply).await;
+        let github_client = client();
+        let provider_client = client();
         let review = review_pull(
-            &client(),
+            &github_client,
+            &provider_client,
             &github_url,
             "github-token",
             &parse_reference("owner/repo#42").expect("reference"),
@@ -1054,8 +1106,11 @@ mod tests {
         let reply = r#"{"summary":"No actionable issues found.","comments":[{"path":"missing.rs","line":10,"body":"Invalid location."}]}"#;
         let (github_url, github, github_server) = mock_github().await;
         let (model_url, _, model_server) = mock_model(reply).await;
+        let github_client = client();
+        let provider_client = client();
         review_pull(
-            &client(),
+            &github_client,
+            &provider_client,
             &github_url,
             "github-token",
             &parse_reference("owner/repo#42").expect("reference"),
@@ -1083,8 +1138,11 @@ mod tests {
         let reply = r#"{"summary":"Found a regression.","comments":[]}"#;
         let (github_url, github, github_server) = mock_github().await;
         let (model_url, _, model_server) = mock_model(reply).await;
+        let github_client = client();
+        let provider_client = client();
         let review = review_pull(
-            &client(),
+            &github_client,
+            &provider_client,
             &github_url,
             "github-token",
             &parse_reference("owner/repo#42").expect("reference"),
