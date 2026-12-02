@@ -69,6 +69,8 @@ export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | 
     { title: "look.background", alias: "look.backgroundAlias" },
     { title: "look.bubbles", alias: "look.bubblesAlias" },
     { title: "look.size", alias: "look.sizeAlias" },
+    { title: "setup.section", alias: "setup.runAgainHint" },
+    { title: "setup.runAgain", alias: "setup.runAgainHint" },
     { title: "lang.title", alias: "lang.titleAlias" },
     { title: "set.notifications", alias: "set.notificationsAlias" },
     { title: "set.notify", alias: "set.notifyAlias" },
@@ -142,6 +144,9 @@ export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | 
     { title: "provider.pricePerMtok", alias: "provider.pricePerMtok" },
     { title: "provider.enabled", alias: "provider.enabled" },
     { title: "provider.configured", alias: "provider.configured" },
+    { title: "ollama.title", alias: "ollama.title" },
+    { title: "ollama.notRunning", alias: "ollama.download" },
+    { title: "ollama.pull", alias: "ollama.title" },
   ],
   voice: [
     { title: "voice.provider", alias: "voice.providerHint" },

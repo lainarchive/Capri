@@ -28,6 +28,7 @@ import { RestorePicker } from "./RestorePicker";
 import { openNewChatMenu } from "../sessions/SessionsSection";
 import { t } from "../i18n";
 import { MenuIcon } from "../ui";
+import { SetupWizard } from "../setup/SetupWizard";
 
 // The terminal view (and xterm with it) loads when a session is first opened.
 const SessionView = lazy(() => import("../sessions/SessionView").then((m) => ({ default: m.SessionView })));
@@ -142,6 +143,7 @@ export function App() {
       </aside>
       <CommandPalette />
     </div>
+    <SetupWizard />
     </MentionContext.Provider>
   );
 }

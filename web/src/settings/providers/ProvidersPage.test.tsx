@@ -39,6 +39,24 @@ describe("provider mutations", () => {
     expect(html).toContain('placeholder="llama3.2"');
   });
 
+  it("shows Connected instead of Connect when Ollama is configured", () => {
+    const html = renderToStaticMarkup(
+      <OllamaCard
+        status={{ running: true, models: ["llama3.2"] }}
+        connected
+        busy={false}
+        error=""
+        model=""
+        onModelChange={() => {}}
+        onConnect={() => {}}
+        onPull={() => {}}
+      />,
+    );
+
+    expect(html).toContain(">Connected</span>");
+    expect(html).not.toContain(">Connect</button>");
+  });
+
   it("links to Ollama's download page when the service is not running", () => {
     const html = renderToStaticMarkup(
       <OllamaCard
@@ -53,7 +71,7 @@ describe("provider mutations", () => {
       />,
     );
 
-    expect(html).toContain("Ollama isn't running on this computer");
+    expect(html).toContain("Ollama isn&#x27;t running on this computer");
     expect(html).toContain('href="https://ollama.com/download"');
   });
 });

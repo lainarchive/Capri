@@ -33,8 +33,22 @@ struct Tag {
     name: String,
 }
 
-pub async fn status(client: &Client) -> Status {
-    match fetch_tags_at(client, TAGS_URL).await {
+async fn status(client: &Client) -> Status {
+    status_at(client, TAGS_URL).await
+}
+
+pub async fn local_status() -> Status {
+    match local_client(TAGS_TIMEOUT, TAGS_TIMEOUT) {
+        Ok(client) => status(&client).await,
+        Err(_) => Status {
+            running: false,
+            models: Vec::new(),
+        },
+    }
+}
+
+async fn status_at(client: &Client, url: &str) -> Status {
+    match fetch_tags_at(client, url).await {
         Ok(models) => Status {
             running: true,
             models,
@@ -46,31 +60,35 @@ pub async fn status(client: &Client) -> Status {
     }
 }
 
-pub async fn connect(client: &Client, store: &Store) -> Result<Provider> {
-    let models = fetch_tags_at(client, TAGS_URL).await?;
+pub async fn connect(store: &Store) -> Result<Provider> {
+    let client = local_client(TAGS_TIMEOUT, TAGS_TIMEOUT)?;
+    let models = fetch_tags_at(&client, TAGS_URL).await?;
     let mut stored = store.state.lock().await;
     let provider = upsert_provider(&mut stored, models);
     store.save(&stored).await?;
     Ok(provider)
 }
 
-pub async fn pull(client: &Client, store: &Store, model: &str) -> Result<Status> {
+pub async fn pull(store: &Store, model: &str) -> Result<Status> {
     validate_model_name(model)?;
-    let pull_client = Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(PULL_TIMEOUT)
-        .build()?;
+    let pull_client = local_client(Duration::from_secs(5), PULL_TIMEOUT)?;
     pull_at(&pull_client, PULL_URL, model).await?;
-    let models = fetch_tags_at(client, TAGS_URL).await?;
+    let models = fetch_tags_at(&pull_client, TAGS_URL).await?;
     let mut stored = store.state.lock().await;
-    if stored.providers.iter().any(|provider| provider.id == OLLAMA_ID) {
-        upsert_provider(&mut stored, models.clone());
-        store.save(&stored).await?;
-    }
+    upsert_provider(&mut stored, models.clone());
+    store.save(&stored).await?;
     Ok(Status {
         running: true,
         models,
     })
+}
+
+fn local_client(connect_timeout: Duration, timeout: Duration) -> Result<Client> {
+    Ok(Client::builder()
+        .no_proxy()
+        .connect_timeout(connect_timeout)
+        .timeout(timeout)
+        .build()?)
 }
 
 async fn fetch_tags_at(client: &Client, url: &str) -> Result<Vec<String>> {
@@ -84,6 +102,7 @@ async fn fetch_tags_at(client: &Client, url: &str) -> Result<Vec<String>> {
     parse_tags(&response.text().await?)
 }
 
+// shortcut: no pull progress, stream /api/pull when the UI needs a progress bar
 async fn pull_at(client: &Client, url: &str, model: &str) -> Result<()> {
     let response = client
         .post(url)
@@ -114,7 +133,7 @@ fn validate_model_name(model: &str) -> Result<()> {
             .any(|character| character.is_whitespace() || character.is_control())
     {
         return Err(Error::Invalid(
-            "Model name must be 1–200 characters without whitespace.".into(),
+            "Model name must be 1–200 characters without whitespace or control characters.".into(),
         ));
     }
     Ok(())
@@ -137,7 +156,7 @@ fn upsert_provider(stored: &mut State, models: Vec<String>) -> Provider {
             prices: BTreeMap::new(),
             cli: None,
         });
-    let prices = models
+    let prices: BTreeMap<String, ModelPrice> = models
         .iter()
         .map(|model| {
             (
@@ -175,6 +194,10 @@ mod tests {
 
     use super::*;
 
+    fn test_client() -> Client {
+        Client::builder().no_proxy().build().expect("mock client")
+    }
+
     async fn mock_server(app: Router) -> (String, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -191,7 +214,7 @@ mod tests {
         assert_eq!(
             parse_tags(r#"{"models":[{"name":"llama3.2:latest"},{"name":"qwen3"}]}"#)
                 .expect("tags"),
-            ["llama3.2:latest", "qwen3"]
+            vec!["llama3.2:latest".to_owned(), "qwen3".to_owned()]
         );
     }
 
@@ -199,12 +222,16 @@ mod tests {
     fn upsert_updates_the_ollama_provider_and_zero_prices() {
         let mut stored = State::default();
         upsert_provider(&mut stored, vec!["llama3.2".into()]);
+        stored.providers[0].api_key = Some("must be cleared".into());
         let provider = upsert_provider(&mut stored, vec!["qwen3".into()]);
 
         assert_eq!(stored.providers.len(), 1);
         assert_eq!(provider.id, OLLAMA_ID);
+        assert_eq!(provider.kind, ProviderKind::Openai);
+        assert_eq!(provider.name, "Ollama");
         assert_eq!(provider.base_url.as_deref(), Some(OLLAMA_BASE_URL));
-        assert_eq!(provider.models, ["qwen3"]);
+        assert!(provider.api_key.is_none());
+        assert_eq!(provider.models, vec!["qwen3".to_owned()]);
         assert_eq!(
             provider.prices["qwen3"],
             ModelPrice {
@@ -217,9 +244,10 @@ mod tests {
 
     #[test]
     fn rejects_invalid_pull_model_names() {
-        for model in ["", "llama 3", "line\nbreak", &"x".repeat(201)] {
+        for model in ["", "llama 3", "line\nbreak", "\u{0007}"] {
             assert!(validate_model_name(model).is_err(), "{model:?}");
         }
+        assert!(validate_model_name(&"x".repeat(201)).is_err());
         assert!(validate_model_name("llama3.2:latest").is_ok());
     }
 
@@ -230,12 +258,19 @@ mod tests {
             get(|| async { Json(json!({"models":[{"name":"llama3.2"}]})) }),
         );
         let (base, server) = mock_server(app).await;
-        let models = fetch_tags_at(&Client::new(), &format!("{base}/api/tags"))
+        let models = fetch_tags_at(&test_client(), &format!("{base}/api/tags"))
             .await
             .expect("tags response");
 
-        assert_eq!(models, ["llama3.2"]);
+        assert_eq!(models, vec!["llama3.2".to_owned()]);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn reports_stopped_when_tags_cannot_be_reached() {
+        let status = status_at(&test_client(), "http://127.0.0.1:0/api/tags").await;
+        assert!(!status.running);
+        assert!(status.models.is_empty());
     }
 
     #[tokio::test]
@@ -255,7 +290,7 @@ mod tests {
             }),
         );
         let (base, server) = mock_server(app).await;
-        pull_at(&Client::new(), &format!("{base}/api/pull"), "llama3.2")
+        pull_at(&test_client(), &format!("{base}/api/pull"), "llama3.2")
             .await
             .expect("pull response");
 

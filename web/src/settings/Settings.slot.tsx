@@ -41,6 +41,7 @@ import { busy } from "../sidebar/updateFlow";
 import { searchSettings, settingsEntries, type SearchEntry } from "./search";
 import { closeReport, openReport, ReportDialog, useReportOpen } from "./ReportDialog";
 import { onTrace, setTrace, traceLines, traceState } from "../sessions/inputTrace";
+import { reopenSetupWizard } from "../setup/setup";
 
 export const slot = "settings";
 
@@ -661,6 +662,12 @@ function GeneralPage() {
     <div className="st-page">
       <div className="st-gh st-gh0">{t("set.appearance")}</div>
       <Appearance />
+      <div className="st-gh">{t("setup.section")}</div>
+      <div className="st-grp">
+        <Row title={t("setup.runAgain")} hint={t("setup.runAgainHint")}>
+          <button className="st-btn" type="button" onClick={reopenSetupWizard}>{t("setup.runAgain")}</button>
+        </Row>
+      </div>
       <div className="st-grp st-grp-lang">
         <Row title={t("lang.title")} hint={t("lang.hint")}>
           <Seg

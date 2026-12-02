@@ -44,7 +44,7 @@ type ClarificationMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sen
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) store: Store,
-    pub(crate) client: reqwest::Client,
+    client: reqwest::Client,
     running: Arc<Mutex<HashMap<String, CancellationToken>>>,
     pub(crate) approvals: ApprovalMap,
     pub(crate) session_auto_approve: Arc<tokio::sync::Mutex<HashSet<String>>>,
@@ -237,14 +237,14 @@ async fn health() -> Json<Value> {
     Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }))
 }
 
-async fn ollama_status(State(state): State<AppState>) -> Json<crate::ollama::Status> {
-    Json(crate::ollama::status(&state.client).await)
+async fn ollama_status() -> Json<crate::ollama::Status> {
+    Json(crate::ollama::local_status().await)
 }
 
 async fn ollama_connect(
     State(state): State<AppState>,
 ) -> std::result::Result<Json<ProviderView>, ApiError> {
-    let provider = crate::ollama::connect(&state.client, &state.store).await?;
+    let provider = crate::ollama::connect(&state.store).await?;
     Ok(Json(provider::view(&provider)))
 }
 
@@ -258,18 +258,24 @@ async fn ollama_pull(
     Json(input): Json<OllamaPull>,
 ) -> std::result::Result<Json<crate::ollama::Status>, ApiError> {
     Ok(Json(
-        crate::ollama::pull(&state.client, &state.store, &input.model).await?,
+        crate::ollama::pull(&state.store, &input.model).await?,
     ))
 }
 
 async fn list_providers(State(state): State<AppState>) -> Json<Vec<ProviderView>> {
     let providers = state.store.state.lock().await.providers.clone();
-    let mut views: Vec<_> = providers.iter().map(provider::view).collect();
-    views.extend(
-        provider::cli_providers()
+    let mut views: Vec<_> = providers
+        .iter()
+        .filter(|provider| provider.kind != ProviderKind::Cli)
+        .map(provider::view)
+        .collect();
+    views.extend(provider::cli_providers().iter().map(|(builtin, available)| {
+        let configured = providers
             .iter()
-            .map(|(provider, available)| ProviderView::from_provider(provider, *available)),
-    );
+            .find(|provider| provider.id == builtin.id)
+            .unwrap_or(builtin);
+        ProviderView::from_provider(configured, *available)
+    }));
     Json(views)
 }
 
@@ -459,6 +465,22 @@ async fn patch_provider(
     Json(input): Json<PatchProvider>,
 ) -> std::result::Result<Json<ProviderView>, ApiError> {
     let mut stored = state.store.state.lock().await;
+    if provider::cli_provider(&id).is_some() {
+        if input.name.is_some()
+            || input.base_url.is_some()
+            || input.api_key.is_some()
+            || input.models.is_some()
+            || input.prices.is_some()
+        {
+            return Err(Error::Invalid("Only the enabled state can be changed for a CLI provider.".into()).into());
+        }
+        let view = update_cli_provider(&mut stored.providers, &id, input.enabled)
+            .ok_or_else(|| Error::NotFound("Provider not found.".into()))?;
+        if input.enabled.is_some() {
+            state.store.save(&stored).await?;
+        }
+        return Ok(Json(view));
+    }
     let provider = stored
         .providers
         .iter_mut()
@@ -489,6 +511,39 @@ async fn patch_provider(
     let view = provider::view(provider);
     state.store.save(&stored).await?;
     Ok(Json(view))
+}
+
+fn update_cli_provider(
+    providers: &mut Vec<Provider>,
+    id: &str,
+    enabled: Option<bool>,
+) -> Option<ProviderView> {
+    let (mut builtin, available) = provider::cli_provider(id)?;
+    if let Some(configured) = providers.iter_mut().find(|provider| provider.id == id) {
+        if let Some(enabled) = enabled {
+            configured.enabled = enabled;
+        }
+        return Some(ProviderView::from_provider(configured, available));
+    }
+    if let Some(enabled) = enabled {
+        builtin.enabled = enabled;
+        providers.push(builtin.clone());
+    }
+    Some(ProviderView::from_provider(&builtin, available))
+}
+
+fn route_provider(providers: &[Provider], id: &str) -> Option<(Provider, bool)> {
+    if let Some(configured) = providers.iter().find(|provider| provider.id == id) {
+        if !configured.enabled {
+            return None;
+        }
+        return if configured.kind == ProviderKind::Cli {
+            provider::cli_provider(id).map(|(_, available)| (configured.clone(), available))
+        } else {
+            Some((configured.clone(), true))
+        };
+    }
+    provider::cli_provider(id)
 }
 
 async fn delete_provider(
@@ -1352,13 +1407,7 @@ async fn compact_thread(
     for entry in &thread.route {
         let candidate = {
             let stored = state.store.state.lock().await;
-            stored
-                .providers
-                .iter()
-                .find(|provider| provider.id == entry.provider_id && provider.enabled)
-                .cloned()
-                .map(|provider| (provider, true))
-                .or_else(|| provider::cli_provider(&entry.provider_id))
+            route_provider(&stored.providers, &entry.provider_id)
         };
         let Some((candidate, available)) = candidate else {
             last_error = format!(
@@ -3477,13 +3526,7 @@ async fn run_route(
         }
         let candidate = {
             let stored = state.store.state.lock().await;
-            stored
-                .providers
-                .iter()
-                .find(|provider| provider.id == entry.provider_id && provider.enabled)
-                .cloned()
-                .map(|provider| (provider, true))
-                .or_else(|| provider::cli_provider(&entry.provider_id))
+            route_provider(&stored.providers, &entry.provider_id)
         };
         let Some((candidate, available)) = candidate else {
             let error = "Provider not found or disabled.".to_owned();
@@ -3807,6 +3850,19 @@ mod tests {
         provider::ProviderKind,
         store::{ModelPrice, Provider, Thread},
     };
+
+    #[test]
+    fn cli_provider_toggle_persists_and_controls_route_availability() {
+        let mut providers = Vec::new();
+        assert!(update_cli_provider(&mut providers, "cli:claude", Some(false))
+            .is_some_and(|view| !view.enabled));
+        assert!(route_provider(&providers, "cli:claude").is_none());
+
+        assert!(update_cli_provider(&mut providers, "cli:claude", Some(true))
+            .is_some_and(|view| view.enabled));
+        assert_eq!(providers.len(), 1);
+        assert!(route_provider(&providers, "cli:claude").is_some());
+    }
 
     #[tokio::test]
     async fn fallback_usage_uses_the_provider_that_answered() {
