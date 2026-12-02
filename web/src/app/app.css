@@ -692,3 +692,9 @@ html[data-layout="rail"][data-theme="dark"][data-palette="tahoe"] .codex-sidebar
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+
+html[data-theme][data-palette][data-bg],
+html[data-theme][data-palette][data-bg] body {
+  background: var(--capri-wallpaper) center / cover no-repeat, #090b12 !important;
+  background-attachment: fixed !important;
+}

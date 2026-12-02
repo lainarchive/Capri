@@ -1,5 +1,7 @@
 // Settings > General > Appearance: theme, colour set, bubble style and text size, with a live preview.
 // The choices only change how Capri looks on this computer (saved in localStorage).
+import { useState } from "react";
+import { BACKGROUNDS, importBackground, readCustomBackground } from "../theme/backgrounds";
 import { useStore, PALETTES, BUBBLE_STYLES, type BubbleStyle, type Layout, type Palette, type TextSize, type Theme } from "../state/store";
 import { Seg } from "../chat/model/Seg";
 import { t, tx, type Key } from "../i18n";
@@ -37,6 +39,21 @@ export function Appearance() {
   const s = useStore();
   const look = s.ui.look;
   const shortcut = isMacPlatform();
+  const [custom, setCustom] = useState(readCustomBackground);
+  const [importFailed, setImportFailed] = useState(false);
+  const tiles = [
+    { id: "default", name: t("look.bgDefault"), thumb: null as string | null },
+    ...BACKGROUNDS.map((background) => ({ id: background.id, name: t(background.name), thumb: background.thumb as string | null })),
+    ...(custom ? [{ id: "custom", name: t("look.bgCustom"), thumb: custom as string | null }] : []),
+  ];
+  const onImport = async (file: File | undefined) => {
+    if (!file) return;
+    const ok = await importBackground(file);
+    setImportFailed(!ok);
+    if (!ok) return;
+    setCustom(readCustomBackground());
+    s.setLook({ background: "custom" });
+  };
   return (
     <div className="ap" data-testid="appearance">
       <div className="ap-preview" aria-hidden="true" data-testid="appearance-preview">
@@ -118,6 +135,37 @@ export function Appearance() {
               );
             })}
           </div>
+        </div>
+        <div className="st-row ap-row-col">
+          <div className="st-k">
+            <b>{t("look.background")}</b>
+            <span>{t("look.backgroundHint")}</span>
+          </div>
+          <div className="ap-bg" role="radiogroup" aria-label={t("look.background")} data-testid="backgrounds">
+            {tiles.map((tile) => {
+              const on = look.background === tile.id;
+              return (
+                <button
+                  key={tile.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={on}
+                  className={"ap-bgb" + (on ? " on" : "")}
+                  onClick={() => s.setLook({ background: tile.id })}
+                  data-testid={"background-" + tile.id}
+                >
+                  <span className={"ap-bgi" + (tile.thumb ? "" : " tahoe")} style={tile.thumb ? { backgroundImage: 'url("' + tile.thumb + '")' } : undefined} />
+                  {tile.name}
+                </button>
+              );
+            })}
+            <label className="ap-bgb ap-bg-import" data-testid="background-import">
+              <input type="file" accept="image/png,image/jpeg,image/webp" onChange={(event) => { void onImport(event.target.files?.[0]); event.target.value = ""; }} />
+              <span className="ap-bgi">+</span>
+              {t("look.bgImport")}
+            </label>
+          </div>
+          {importFailed && <span className="ap-bg-err" role="alert">{t("look.bgImportError")}</span>}
         </div>
         <div className="st-row">
           <div className="st-k">

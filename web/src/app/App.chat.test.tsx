@@ -30,7 +30,7 @@ vi.mock("../features", () => ({ slots: { detailsPanel: () => "BOT_DETAILS_SLOT" 
 vi.mock("../chat/Chat", () => ({ Chat: () => "CAPRI_CHAT" }));
 vi.mock("../sidebar/Sidebar", () => ({ Sidebar: () => "SIDEBAR" }));
 vi.mock("../sidebar/CodexSidebar", () => ({ CodexSidebar: () => "CODEX_SIDEBAR" }));
-vi.mock("./theme", () => ({ useLookAttributes: () => {}, useThemeAttribute: () => {} }));
+vi.mock("./theme", () => ({ useLookAttributes: () => {}, useBackground: () => {}, useThemeAttribute: () => {} }));
 vi.mock("./shortcuts", () => ({ useShortcuts: () => {} }));
 vi.mock("./badge", () => ({ useAsksBadge: () => {} }));
 vi.mock("../lib/power", () => ({ startPower: async () => {} }));

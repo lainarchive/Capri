@@ -1497,3 +1497,48 @@ a.bp-row:hover {
   font-size: 11.5px;
   color: var(--muted);
 }
+
+.ap-bg {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  gap: 10px;
+  width: 100%;
+}
+.ap-bgb {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 4px 6px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.ap-bgi {
+  display: grid;
+  place-items: center;
+  aspect-ratio: 3 / 2;
+  border-radius: 9px;
+  background: center / cover no-repeat rgba(255, 255, 255, 0.04);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.1);
+  font-size: 20px;
+  color: var(--ink);
+}
+.ap-bgi.tahoe {
+  background:
+    radial-gradient(80% 90% at 6% 0%, #2f5bb0 0%, transparent 60%),
+    radial-gradient(70% 90% at 96% 18%, #6a3790 0%, transparent 60%),
+    radial-gradient(90% 100% at 55% 110%, #137a7f 0%, transparent 62%),
+    #090b12;
+}
+.ap-bgb:hover .ap-bgi { box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.28); }
+.ap-bgb.on { color: var(--ink); }
+.ap-bgb.on .ap-bgi { box-shadow: 0 0 0 2px var(--accent, #4f8cff); }
+.ap-bgb:focus-visible { outline: 2px solid var(--accent, #4f8cff); outline-offset: 2px; }
+.ap-bg-import input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.ap-bg-import:has(input:focus-visible) .ap-bgi { box-shadow: 0 0 0 2px var(--accent, #4f8cff); }
+.ap-bg-err { color: var(--danger, #ff6b6b); font-size: 12px; }

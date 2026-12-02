@@ -34,7 +34,7 @@ describe("appearance defaults", () => {
     const { ui } = initialState();
 
     expect(ui.theme).toBe("light");
-    expect(ui.look).toEqual({ palette: "ocean", bubbles: "solid", text: "medium", layout: "codex", missionControl: true, reviewMode: true, commandPalette: true });
+    expect(ui.look).toEqual({ palette: "ocean", bubbles: "solid", text: "medium", layout: "codex", missionControl: true, reviewMode: true, commandPalette: true, background: "default" });
     expect(localStorage.getItem("capri.theme")).toBe("light");
     expect(localStorage.getItem("capri.look")).toBe(JSON.stringify({ palette: "ocean", bubbles: "solid", text: "medium", layout: "codex" }));
     expect(localStorage.getItem("omher.theme")).toBeNull();
@@ -51,5 +51,11 @@ describe("appearance defaults", () => {
     persistReviewMode(modes);
     expect(localStorage.getItem("capri.reviewMode")).toBe(JSON.stringify(modes));
     expect(readReviewMode()).toEqual(modes);
+  });
+  it("keeps a known background and drops an unknown one", () => {
+    localStorage.setItem("capri.look", JSON.stringify({ background: "aurora" }));
+    expect(initialState().ui.look.background).toBe("aurora");
+    localStorage.setItem("capri.look", JSON.stringify({ background: "../evil" }));
+    expect(initialState().ui.look.background).toBe("default");
   });
 });

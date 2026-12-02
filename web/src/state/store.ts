@@ -1,5 +1,6 @@
 // The whole app view model: one reducer, one store, one React hook. UI nodes only read this and call
 // its actions; they never edit this file.
+import { isBackgroundId } from "../theme/backgrounds";
 import { SESSIONS_ENTRY } from "../sessions/entry";
 import { useSyncExternalStore } from "react";
 import { BridgeClient, type BridgeStatus } from "../lib/bridge";
@@ -601,6 +602,8 @@ export interface Look {
   missionControl: boolean;
   reviewMode: boolean;
   commandPalette: boolean;
+  /** "default" (the palette's own gradient), a built-in wallpaper id, or "custom" (an imported image). */
+  background: string;
 }
 export const PALETTES: Palette[] = ["omh", "graphite", "ocean", "forest", "sunset", "rose", "tahoe"];
 export interface Ui {
@@ -825,7 +828,7 @@ const emptyChat = (): Chat => ({
   turnSeq: 0,
 });
 
-const DEFAULT_LOOK: Look = { palette: "tahoe", bubbles: "soft", text: "small", layout: "omher", missionControl: true, reviewMode: true, commandPalette: true };
+const DEFAULT_LOOK: Look = { palette: "tahoe", bubbles: "soft", text: "small", layout: "omher", missionControl: true, reviewMode: true, commandPalette: true, background: "default" };
 
 function readStoreItem(key: string): string | null {
   try {
@@ -864,6 +867,7 @@ function readLook(): Look {
       missionControl: v.missionControl !== false,
       reviewMode: v.reviewMode !== false,
       commandPalette: v.commandPalette !== false,
+      background: isBackgroundId(v.background) ? v.background : DEFAULT_LOOK.background,
     };
   } catch {
     return { ...DEFAULT_LOOK };

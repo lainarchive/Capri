@@ -19,7 +19,7 @@ import { SettingsView } from "./SettingsView";
 import { LocalPluginsPage } from "../pages/LocalPluginsPage";
 import { AutomationsPage } from "../pages/Automations";
 import { AppsPage } from "../apps/AppsPage";
-import { useLookAttributes, useThemeAttribute } from "./theme";
+import { useLookAttributes, useBackground, useThemeAttribute } from "./theme";
 import { useShortcuts } from "./shortcuts";
 import { useAsksBadge } from "./badge";
 import { startPower } from "../lib/power";
@@ -38,6 +38,7 @@ export function App() {
   const s = useStore();
   useThemeAttribute(s.ui.theme);
   useLookAttributes(s.ui.look);
+  useBackground(s.ui.look.background);
   useShortcuts();
   useAsksBadge();
   const term = useTermPanel();

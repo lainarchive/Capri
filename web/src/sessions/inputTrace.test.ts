@@ -172,7 +172,7 @@ const SESSION_WRITE = /(["'`])session_write\1/;
 /** Files under src that hold code the page can run, scanned whatever their kind; and files that hold none (styles,
  *  data, pictures, fonts, notes). Any other kind fails the scan until it is put in one list or the other. */
 const CODE = /\.(?:[cm]?[jt]sx?|html?)$/;
-const NOT_CODE = /\.(?:css|json|md|txt|svg|png|woff2|bin)$/;
+const NOT_CODE = /\.(?:css|json|md|txt|svg|png|webp|woff2|bin)$/;
 
 /** Every source file (tests aside) and how many write forms it holds. */
 function writeCalls(): Record<string, number> {
