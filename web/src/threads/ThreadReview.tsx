@@ -5,6 +5,7 @@ import { t } from "../i18n";
 import type { GitStatus } from "../threads/types";
 import type { DiffFile } from "../lib/protocol";
 import { DiffView } from "../chat/activity/Work";
+import { DiffCommentBar } from "./DiffCommentBar";
 import { savePreviewUrl } from "./preview";
 
 export function parseReviewDiff(path: string, patch: string, status = " M", added = 0, removed = 0): DiffFile {
@@ -35,6 +36,8 @@ export function ThreadReview({ bot, thread }: { bot: string; thread: string }) {
   const [compareUrl, setCompareUrl] = useState<string | null>(null);
   const signature = chat?.turn?.steps.flatMap((step) => step.diff?.map((file) => file.path) ?? []).join("|") ?? "";
   const fallback = chat?.lastTurn?.steps.flatMap((step) => step.diff ?? []) ?? [];
+  const onComment = (path: string, side: "old" | "new", line: number, lineText: string, comment: string) =>
+    s.addDiffComment(bot, thread, { id: `${Date.now()}-${Math.random()}`, path, side, line, lineText, comment });
   const reload = async () => {
     try {
       const result = await s.threadGitStatus(bot, thread);
@@ -53,12 +56,13 @@ export function ThreadReview({ bot, thread }: { bot: string; thread: string }) {
     return () => { active = false; };
   }, [bot, thread, selected, signature, status, s.threadGitDiff]);
   if (!status) return error && fallback.length
-    ? <section className="thread-review" data-testid="thread-review-fallback"><DiffView files={fallback} onPreview={(path) => { savePreviewUrl(bot, thread, path); s.setPanelTab("preview"); }} /></section>
+    ? <section className="thread-review" data-testid="thread-review-fallback"><DiffView files={fallback} onPreview={(path) => { savePreviewUrl(bot, thread, path); s.setPanelTab("preview"); }} onComment={onComment} /><DiffCommentBar bot={bot} thread={thread} /></section>
     : error ? <div role="alert" className="thread-review-error">{error}</div> : <div className="thread-review" />;
   return <div className="thread-review">
     <GitWorkspace status={status} compareUrl={compareUrl} reviewLayout
       selectedPath={selected} fileDiff={diff} onSelectFile={setSelected}
       onPreviewFile={(path) => { savePreviewUrl(bot, thread, path); s.setPanelTab("preview"); }}
+      onComment={onComment}
       onRevert={async (path) => {
         if (!window.confirm(t("pn.confirmRevert", { file: path }))) return;
         await s.threadGitRevert(bot, thread, path);
@@ -74,5 +78,6 @@ export function ThreadReview({ bot, thread }: { bot: string; thread: string }) {
       }}
     />
     {error && <p role="status">{error}</p>}
+    <DiffCommentBar bot={bot} thread={thread} />
   </div>;
 }

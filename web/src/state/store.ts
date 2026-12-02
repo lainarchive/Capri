@@ -15,6 +15,7 @@ import { getDraft } from "../app/drafts";
 import { openModelPicker } from "../lib/modelPickerEvent";
 import { moveInSidebar } from "./order";
 import { lang, LANG_KEY, readLang, setLang, t as tr, type Key, type Lang } from "../i18n";
+import { composeDiffComments, type DiffComment } from "../threads/diffComments";
 import type {
   PlatformsRead,
   Away,
@@ -668,6 +669,7 @@ export interface AppState {
   bots: Bot[];
   selectedBot: string | null;
   chats: Record<string, Chat>;
+  diffComments: Record<string, DiffComment[]>;
   unread: Record<string, number>;
   elsewhere: Record<string, Away[]>;
   routines: Record<string, Routine[]>;
@@ -936,6 +938,7 @@ export function initialState(): AppState {
     bots: [],
     selectedBot: null,
     chats: {},
+    diffComments: {},
     unread: {},
     elsewhere: {},
     routines: {},
@@ -1497,6 +1500,8 @@ export type Action =
   | { type: "ui.settings"; page?: string }
   | { type: "ui.devin" }
   | { type: "ui.team-thread"; id: string }
+  | { type: "diff-comment.add"; bot: string; thread: string; comment: DiffComment }
+  | { type: "diff-comment.remove"; bot: string; thread: string; ids: string[] }
   | { type: "ui.closeSettings" }
   | { type: "system.note"; bot: string; text: string; now: number }
   | { type: "ui.pin"; bot: string; on: boolean }
@@ -2412,6 +2417,14 @@ export function reduce(state: AppState, a: Action): AppState {
       return { ...state, ui: { ...state.ui, view: "devin", back: backOf(state.ui) } };
     case "ui.team-thread":
       return { ...state, ui: { ...state.ui, view: "team-thread", teamThread: a.id, back: state.ui.view === "team-thread" ? state.ui.back : backOf(state.ui) } };
+    case "diff-comment.add": {
+      const key = threadKey(a.bot, a.thread);
+      return { ...state, diffComments: { ...state.diffComments, [key]: [...(state.diffComments[key] ?? []), a.comment] } };
+    }
+    case "diff-comment.remove": {
+      const key = threadKey(a.bot, a.thread);
+      return { ...state, diffComments: { ...state.diffComments, [key]: (state.diffComments[key] ?? []).filter((comment) => !a.ids.includes(comment.id)) } };
+    }
     case "ui.closeSettings":
       // back to the session the page was opened from, when it is still open; otherwise the chat
       return { ...state, ui: { ...state.ui, view: state.ui.back === "session" && state.ui.session ? "session" : state.ui.back === "devin" ? "devin" : state.ui.back === "team-thread" ? "team-thread" : "chat", back: "chat" } };
@@ -2994,6 +3007,8 @@ export interface Actions {
   ensureThreadLoaded(bot: string, thread: string): Promise<void>;
   /** Send in a thread; the first message names it. */
   threadSend(bot: string, thread: string, text: string): Promise<void>;
+  addDiffComment(bot: string, thread: string, comment: DiffComment): void;
+  sendDiffComments(bot: string, thread: string): Promise<void>;
   /** Send in a thread with files (paste, +, drop): each is attached in that thread (`chat.attach` with its session),
    *  then sent; rejects, sending nothing, if any attach fails. */
   threadSendWithFiles(bot: string, thread: string, text: string, files: OutFile[]): Promise<void>;
@@ -4378,6 +4393,15 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
       } catch (e) {
         dispatch({ type: "send.failed", bot: key, id, error: errText(e) });
       }
+    },
+    addDiffComment(bot, thread, comment) {
+      dispatch({ type: "diff-comment.add", bot, thread, comment });
+    },
+    async sendDiffComments(bot, thread) {
+      const comments = state.diffComments[threadKey(bot, thread)] ?? [];
+      if (!comments.length) return;
+      await actions.threadSend(bot, thread, composeDiffComments(comments));
+      dispatch({ type: "diff-comment.remove", bot, thread, ids: comments.map((comment) => comment.id) });
     },
     async discardLost(bot, session) {
       await bridge.request("chat.discard", session ? { bot, session } : { bot });

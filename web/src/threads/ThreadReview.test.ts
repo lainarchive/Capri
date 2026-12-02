@@ -59,4 +59,13 @@ describe("thread review", () => {
     expect(html).toContain("data-new=\"2\"");
     expect(html).toContain("data-testid=\"diff-preview\"");
   });
+
+  it("opens old and new line comment controls only when a callback is supplied", () => {
+    const file = { path: "src/a.ts", kind: "update" as const, lines: ["@@ -1 +1 @@", "-old", "+new"], added: 1, removed: 1 };
+    const withComments = renderToStaticMarkup(createElement(DiffView, { files: [file], onComment: () => {} }));
+    const withoutComments = renderToStaticMarkup(createElement(DiffView, { files: [file] }));
+    expect(withComments).toContain('aria-label="Comment on old line 1"');
+    expect(withComments).toContain('aria-label="Comment on new line 1"');
+    expect(withoutComments).not.toContain("Comment on old line");
+  });
 });

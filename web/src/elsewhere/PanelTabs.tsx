@@ -15,6 +15,7 @@ import { HandoverCard, handBots, type HandoverFrom } from "../handover/HandoverC
 import { SessionMenu, MENU_W_PX, menuHeight } from "../sessions/SessionsSection";
 import { NEEDS_ICON } from "../needs/NeedsTab";
 import { threadKey, type GitStatus } from "../threads/types";
+import { DiffCommentBar } from "../threads/DiffCommentBar";
 import { firstLoopbackUrl, previewableFile, savePreviewUrl } from "../threads/preview";
 import "./panel.css";
 
@@ -561,6 +562,10 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
   const trees = useLoad(`w:${bot.name}`, () => loadTrees(bot.name));
   const target = path ?? trees.data?.worktrees[0]?.path ?? null;
   const session = store.ui.thread;
+  const onComment = session
+    ? (file: string, side: "old" | "new", line: number, lineText: string, comment: string) =>
+        store.addDiffComment(bot.name, session, { id: `${Date.now()}-${Math.random()}`, path: file, side, line, lineText, comment })
+    : undefined;
   const chat = store.chats[session ? threadKey(bot.name, session) : bot.name];
   const review = store.ui.reviewTurn
     ? [chat?.turn, chat?.lastTurn, ...(chat?.items ?? []).flatMap((item) => item.kind === "activity" ? [item.turn] : [])]
@@ -618,7 +623,7 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
               {t("pn.turnChanges")}
               <span>{turnFiles.length === 1 ? t("pn.file1") : t("pn.files", { n: turnFiles.length })}</span>
             </div>
-            <DiffView files={turnFiles} onPreview={previewFile} />
+            <DiffView files={turnFiles} onPreview={previewFile} onComment={onComment} />
           </section>
         )}
         {git.data ? (
@@ -626,6 +631,7 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
             status={git.data}
             compareUrl={compareUrl}
             onPreviewFile={previewFile}
+            onComment={onComment}
             onRevert={async (file) => {
               if (!chat.sessionId || !window.confirm(t("pn.confirmRevert", { file }))) return;
               await act().threadGitRevert(bot.name, chat.sessionId, file);
@@ -643,6 +649,7 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
             }}
           />
         ) : <Loading error={git.error} />}
+        {session && <DiffCommentBar bot={bot.name} thread={session} />}
         <div className="pn-foot">{t("pn.foot", { bot: bot.display_name })}</div>
       </div>
     );
@@ -674,7 +681,7 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
                 {t("pn.turnChanges")}
                 <span>{reviewFiles.length === 1 ? t("pn.file1") : t("pn.files", { n: reviewFiles.length })}</span>
               </div>
-              <DiffView files={reviewFiles} onPreview={previewFile} />
+              <DiffView files={reviewFiles} onPreview={previewFile} onComment={onComment} />
             </section>
           ) : d.turn_files && (
             <section className="pn-turn-diff" data-testid="turn-diff">
@@ -684,21 +691,7 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
                 {d.turn_id && <button type="button" className="ui-btn" onClick={() => void undo()}>{t("pn.undoTurn")}</button>}
               </div>
               {undoError && <div className="pn-empty" role="alert">{undoError}</div>}
-              {d.turn_files.map((file) => (
-                <div key={file.path} className="pn-turn-file">
-                  <div className="df-f">
-                    {file.path}
-                    {previewableFile(file.path) && <button type="button" className="ui-btn" onClick={() => previewFile(file.path)}>{t("pn.preview")}</button>}
-                  </div>
-                  <pre className="pn-diff">
-                    {file.lines.map((line, index) => (
-                      <span key={index} className={`df-l ${line.startsWith("@@") ? "h" : line.startsWith("+") ? "a" : line.startsWith("-") ? "d" : ""}`}>
-                        {line || " "}{index < file.lines.length - 1 ? "\n" : ""}
-                      </span>
-                    ))}
-                  </pre>
-                </div>
-              ))}
+              <DiffView files={d.turn_files} onPreview={previewFile} onComment={onComment} />
             </section>
           )}
           <div className="pn-sec">
@@ -754,6 +747,7 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
           <div className="pn-foot">{t("pn.foot", { bot: bot.display_name })}</div>
         </>
       )}
+      {session && <DiffCommentBar bot={bot.name} thread={session} />}
     </div>
   );
 }
@@ -769,6 +763,7 @@ export function GitWorkspace({
   onSelectFile,
   reviewLayout = false,
   onPreviewFile,
+  onComment,
 }: {
   status: GitStatus;
   compareUrl: string | null;
@@ -780,6 +775,7 @@ export function GitWorkspace({
   onSelectFile?: (path: string) => void;
   reviewLayout?: boolean;
   onPreviewFile?: (path: string) => void;
+  onComment?: (path: string, side: "old" | "new", line: number, lineText: string, comment: string) => void;
 }) {
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
@@ -822,7 +818,7 @@ export function GitWorkspace({
       <button type="button" className="git-revert" title={t("pn.revert")} aria-label={`${t("pn.revert")} ${file.path}`} disabled={busy} onClick={() => void run(() => onRevert(file.path))}>
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 5.5H9a3.5 3.5 0 0 1 0 7H7" /><path d="m6.5 2.5-3 3 3 3" /></svg>
       </button>
-      {!reviewLayout && selectedPath === file.path && fileDiff && <DiffView files={[fileDiff]} onPreview={onPreviewFile} />}
+      {!reviewLayout && selectedPath === file.path && fileDiff && <DiffView files={[fileDiff]} onPreview={onPreviewFile} onComment={onComment} />}
     </div>
   ));
   type Directory = { folders: Map<string, Directory>; files: GitStatus["files"] };
@@ -861,7 +857,7 @@ export function GitWorkspace({
       <div className="git-review-grid">
         <nav className="git-review-tree" aria-label={t("pn.workspaceChanges")}>{files}</nav>
         <div className="git-review-diff" data-testid="review-file-diff">
-          {fileDiff ? <DiffView files={[fileDiff]} /> : <div className="pn-empty">{t("pn.noChangesYet")}</div>}
+          {fileDiff ? <DiffView files={[fileDiff]} onComment={onComment} /> : <div className="pn-empty">{t("pn.noChangesYet")}</div>}
         </div>
       </div>
     </section>
