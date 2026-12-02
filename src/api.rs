@@ -3538,7 +3538,7 @@ async fn rewind_thread(
     let index = snapshot
         .messages
         .iter()
-        .rposition(|message| message.role == "user")
+        .rposition(|message| message.role == "user" && !message.auto)
         .ok_or_else(|| Error::Invalid("There is no user turn to rewind.".into()))?;
     let turn_id = snapshot.messages[index].id.clone();
     if let Some(project_dir) = snapshot.project_dir.as_deref() {
@@ -3560,7 +3560,7 @@ async fn rewind_thread(
     let index = thread
         .messages
         .iter()
-        .rposition(|message| message.role == "user")
+        .rposition(|message| message.role == "user" && !message.auto)
         .ok_or_else(|| Error::Invalid("There is no user turn to rewind.".into()))?;
     thread.messages.truncate(index);
     thread.updated_at = now_ms();
@@ -10984,6 +10984,12 @@ data: [DONE]
             stored_message("assistant-1", "assistant", "answer"),
             stored_message("user-2", "user", "second"),
             stored_message("assistant-2", "assistant", "later"),
+            {
+                let mut automatic = stored_message("auto-user", "user", "continue");
+                automatic.auto = true;
+                automatic
+            },
+            stored_message("assistant-3", "assistant", "continued"),
         ];
         store.state.lock().await.threads.push(thread);
         let snapshot =
