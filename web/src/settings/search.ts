@@ -38,7 +38,7 @@ export type RowDef = { title: Key; alias: Key; when?: When };
 const KEYBOARD = "keyboard";
 
 /** The labelled rows and headings of each page, in the order the page shows them. */
-export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | "agents" | "providers" | "mcp" | "computer" | "voice" | "phone" | "devin", readonly (RowDef | typeof KEYBOARD)[]> = {
+export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | "agents" | "providers" | "mcp" | "computer" | "voice" | "phone" | "devin" | "team", readonly (RowDef | typeof KEYBOARD)[]> = {
   accounts: [{ title: "acc.gh.title", alias: "acc.gh.titleAlias" }],
   bot: [
     { title: "bp.persona", alias: "bp.personaAlias" },
@@ -171,6 +171,7 @@ export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | 
     { title: "mcp.enabled", alias: "mcp.enabled" },
     { title: "mcp.configured", alias: "mcp.configured" },
   ],
+  team: [],
 };
 
 /** The App pages, in the Settings list's order (Accounts and the bots come before them). */
@@ -183,6 +184,7 @@ const APP_PAGES = [
   { id: "mcp", title: "set.mcp", alias: "set.mcpAlias" },
   { id: "phone", title: "set.phone", alias: "set.phoneAlias" },
   { id: "devin", title: "set.devin", alias: "set.devinAlias" },
+  { id: "team", title: "set.team", alias: "set.team" },
   { id: "computer", title: "set.computer", alias: "set.computerAlias" },
 ] as const satisfies readonly { id: keyof typeof SETTING_ROWS; title: Key; alias: Key }[];
 

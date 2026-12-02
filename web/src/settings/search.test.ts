@@ -87,6 +87,10 @@ describe("Settings search: matching and ranking", () => {
     expect(titles("remote pairing")).toContain("Phone · App");
     expect(titles("phone access")).toContain("Allow phone access · Phone");
   });
+
+  it("finds the Team page from the Settings navigation", () => {
+    expect(titles("team")[0]).toBe("Team · App");
+  });
 });
 
 describe("Settings search: only what is shown is offered", () => {
@@ -154,6 +158,7 @@ const PAGE_SOURCE: Record<keyof typeof SETTING_ROWS, string[]> = {
   voice: [read("settings/voice/VoicePage.tsx")],
   phone: [read("settings/phone/PhonePage.tsx")],
   devin: [read("settings/devin/DevinPage.tsx")],
+  team: [],
 };
 
 /** Labels on a page that are not entries, and why. */

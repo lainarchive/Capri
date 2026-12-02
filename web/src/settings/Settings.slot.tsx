@@ -56,7 +56,7 @@ const APP_PAGES: { id: string; label: Key }[] = [
   { id: "mcp", label: "set.mcp" },
   { id: "phone", label: "set.phone" },
   { id: "devin", label: "set.devin" },
-  { id: "team", label: "Team" as Key },
+  { id: "team", label: "set.team" },
 ];
 
 const STATUS: Record<string, Key> = { online: "bot.online", offline: "bot.offline", starting: "bot.starting" };
@@ -223,11 +223,7 @@ export default function Settings({ page }: SlotProps["settings"]) {
         ) : (
           <>
             <div className="st-sh st-sh2">{t("set.app")}</div>
-            {APP_PAGES.map((p) => (
-              <NavItem key={p.id} id={p.id} current={current} onPick={s.openSettings}>
-                {t(p.label)}
-              </NavItem>
-            ))}
+            <AppPagesNav current={current} onPick={s.openSettings} />
           </>
         )}
       </nav>
@@ -296,6 +292,18 @@ function NavItem({
     >
       {children}
     </button>
+  );
+}
+
+export function AppPagesNav({ current, onPick }: { current: string; onPick: (id: string) => void }) {
+  return (
+    <>
+      {APP_PAGES.map((page) => (
+        <NavItem key={page.id} id={page.id} current={current} onPick={onPick}>
+          {t(page.label)}
+        </NavItem>
+      ))}
+    </>
   );
 }
 

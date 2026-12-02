@@ -459,6 +459,7 @@ export const en = {
   "set.phoneAlias": "phone mobile remote PWA web app QR pairing",
   "set.devin": "Devin",
   "set.devinAlias": "Devin Bot chat API key organization bot conversation session",
+  "set.team": "Team",
   "set.computer": "Computer",
   "set.computerAlias": "computer use click type screen accessibility",
   "set.agents": "Capri",
