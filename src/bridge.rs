@@ -3644,18 +3644,21 @@ async fn media_read(state: &AppState, request: &Value) -> Result<Value, BridgeEr
             || data_root
                 .as_ref()
                 .is_some_and(|root| candidate.starts_with(root));
-        if let Ok(path) = tokio::fs::canonicalize(candidate).await
-            && ((!data_candidate
-                && !data_root
-                    .as_ref()
-                    .is_some_and(|root| path.starts_with(root)))
-                || data_media_roots
-                    .iter()
-                    .any(|root| path.starts_with(root)))
-            && roots.iter().any(|root| path.starts_with(root))
-        {
-            resolved = Some(path);
-            break;
+        if let Ok(path) = tokio::fs::canonicalize(candidate).await {
+            let in_project = project_roots.iter().any(|root| {
+                path.starts_with(root) && !data_root.as_ref().is_some_and(|data| root == data)
+            });
+            let in_data_root = data_root
+                .as_ref()
+                .is_some_and(|root| path.starts_with(root));
+            if ((!data_candidate && !in_data_root)
+                || in_project
+                || data_media_roots.iter().any(|root| path.starts_with(root)))
+                && roots.iter().any(|root| path.starts_with(root))
+            {
+                resolved = Some(path);
+                break;
+            }
         }
     }
     let path = resolved.ok_or((
@@ -4531,13 +4534,13 @@ mod tests {
         let project = tempfile::tempdir().expect("project directory");
         let store = Store::open(directory.path()).await.expect("store");
         {
-            let mut stored = store.state.lock().await;
-            stored.agents.push(Agent {
-                id: "bot".into(),
-                name: "Capri".into(),
-                avatar_rev: None,
-                system_prompt: String::new(),
-            });
+        let mut stored = store.state.lock().await;
+        stored.agents.push(Agent {
+            id: "bot".into(),
+            name: "Capri".into(),
+            avatar_rev: None,
+            system_prompt: String::new(),
+        });
             let mut thread = Thread::new(
                 "Bot Chat".into(),
                 Some(project.path().to_string_lossy().into_owned()),
@@ -4545,6 +4548,15 @@ mod tests {
             );
             thread.agent_id = Some("bot".into());
             stored.threads.push(thread);
+            let worktree = directory.path().join("worktrees/thread-worktree");
+            std::fs::create_dir_all(&worktree).expect("create worktree project");
+            let mut worktree_thread = Thread::new(
+                "Worktree".into(),
+                Some(worktree.to_string_lossy().into_owned()),
+                Vec::new(),
+            );
+            worktree_thread.agent_id = Some("bot".into());
+            stored.threads.push(worktree_thread);
         }
         let state = AppState::test(store);
         let state_file = directory.path().join("state.json");
@@ -4556,6 +4568,17 @@ mod tests {
         .await
         .expect_err("data directory root must not be readable");
         assert_eq!(refused.0, "forbidden");
+        let worktree_file = directory
+            .path()
+            .join("worktrees/thread-worktree/note.txt");
+        std::fs::write(&worktree_file, "worktree").expect("write worktree file");
+        let worktree = media_read(
+            &state,
+            &json!({"bot":"bot","path":worktree_file.to_string_lossy()}),
+        )
+        .await
+        .expect("read a file in a worktree under the data directory");
+        assert_eq!(worktree["data_base64"], "d29ya3RyZWU=");
         let avatar_path = directory.path().join("avatars/bot");
         std::fs::create_dir_all(avatar_path.parent().expect("avatar directory"))
             .expect("create avatar directory");
