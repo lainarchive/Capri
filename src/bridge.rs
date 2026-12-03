@@ -1202,13 +1202,21 @@ async fn dispatch(
             let agent = Agent {
                 id: Uuid::new_v4().to_string(),
                 name: name.trim().to_owned(),
-                system_prompt: request
-                    .get("system_prompt")
-                    .and_then(Value::as_str)
-                    .filter(|prompt| !prompt.trim().is_empty())
-                    .or_else(|| request.get("description").and_then(Value::as_str))
-                    .unwrap_or("")
-                    .to_owned(),
+                system_prompt: match (
+                    request
+                        .get("system_prompt")
+                        .and_then(Value::as_str)
+                        .filter(|prompt| !prompt.trim().is_empty()),
+                    request
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .filter(|role| !role.trim().is_empty()),
+                ) {
+                    (Some(prompt), Some(role)) => format!("{prompt}\n\n{role}"),
+                    (Some(prompt), None) => prompt.to_owned(),
+                    (None, Some(role)) => role.to_owned(),
+                    (None, None) => String::new(),
+                },
                 avatar_rev: None,
             };
             stored.agents.push(agent.clone());
@@ -4492,7 +4500,10 @@ mod tests {
         let id = result["bot"].as_str().expect("created id");
         let stored = store.state.lock().await;
         let agent = stored.agents.iter().find(|agent| agent.id == id).expect("created agent");
-        assert_eq!(agent.system_prompt, "Research using reliable sources.");
+        assert_eq!(
+            agent.system_prompt,
+            "Research using reliable sources.\n\nResearch a topic"
+        );
     }
 
     #[tokio::test]
