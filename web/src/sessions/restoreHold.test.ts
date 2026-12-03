@@ -39,6 +39,19 @@ function fresh() {
 }
 
 describe("a held restore", () => {
+  it("waits for home or opens the folder picker before starting a terminal", async () => {
+    const g: Record<string, unknown> = { __omherPickFolder: "/w/chosen" };
+    const store = createStore(quietBridge());
+    const host = new MockHost(g);
+    host.home = async () => "";
+    const ss = createSessions(host, () => store);
+
+    expect(ss.startTerminal("shell")).toBeNull();
+    await flush();
+
+    expect(ss.getState().list[0]).toMatchObject({ agent: "shell", cwd: "/w/chosen", status: "starting" });
+  });
+
   it("restores everything the question does not list at once, and keeps the held rows' files meanwhile", async () => {
     const { ss, ops } = fresh();
     ss.hold(saved);

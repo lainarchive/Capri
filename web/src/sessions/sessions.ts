@@ -1166,14 +1166,35 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
   };
 
   /**
-   * TERMINALS +: start `agent` (or the Shell, `SHELL`) in a terminal in `cwd` (none: the last folder used, else home)
-   * at once, and open it. Never a chat: an agent that usually opens as omher's chat is opened as its own terminal.
+   * TERMINALS +: start `agent` (or the Shell, `SHELL`) in a terminal in `cwd` (none: the last folder used, else home;
+   * if unknown, wait for home or open the folder picker), and open it. Never a chat: an agent that usually opens as
+   * omher's chat is opened as its own terminal.
    * A Shell runs `shell` (an id from the shell's list; none: Settings › Terminal › Default shell, else the login shell).
    * `conv`: the conversation it continues (continuePast), as a row that had it continues it after a restart.
    */
   const startTerminal = (agent: AgentId, cwd?: string, shell?: string, conv?: Pick<SessionRec, "agentSession" | "used" | "agentTitle" | "promptTitle">): string | null => {
     const at = cwd || draftFolder(state.recent, state.home);
-    if (!at) return null;
+    if (!at) {
+      void (async () => {
+        let home = "";
+        try {
+          home = await host.home();
+        } catch {
+          /* the folder picker is still available */
+        }
+        if (home.trim()) {
+          startTerminal(agent, home, shell, conv);
+          return;
+        }
+        try {
+          const folder = await host.pickFolder("");
+          if (folder) startTerminal(agent, folder, shell, conv);
+        } catch {
+          /* the picker did not provide a folder */
+        }
+      })();
+      return null;
+    }
     const id = `s${++seq}`;
     const startedAt = Date.now();
     const asTerminal = !isShell(agent) && sessionMode(state.agents, { agent }) !== "terminal";
