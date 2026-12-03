@@ -19,6 +19,10 @@ pub struct State {
     pub providers: Vec<Provider>,
     pub threads: Vec<Thread>,
     #[serde(default)]
+    pub runs: Vec<GraphRun>,
+    #[serde(default)]
+    pub lanes: BTreeMap<String, Vec<RouteEntry>>,
+    #[serde(default)]
     pub usage_ledger: Vec<UsageMark>,
     #[serde(default)]
     pub mcp_servers: Vec<McpServer>,
@@ -53,6 +57,8 @@ impl Default for State {
         Self {
             providers: Vec::new(),
             threads: Vec::new(),
+            runs: Vec::new(),
+            lanes: BTreeMap::new(),
             usage_ledger: Vec::new(),
             mcp_servers: Vec::new(),
             agents: Vec::new(),
@@ -335,6 +341,61 @@ pub struct RouteEntry {
     pub model: String,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct GraphRun {
+    pub id: String,
+    pub agent_id: String,
+    pub thread_id: String,
+    pub title: String,
+    pub goal: String,
+    pub cwd: Option<String>,
+    pub check: Option<String>,
+    pub state: String,
+    pub nodes: Vec<GraphNode>,
+    pub started: u64,
+    pub updated: u64,
+    pub ended: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct GraphNode {
+    pub id: String,
+    pub label: String,
+    pub prompt: String,
+    pub deps: Vec<String>,
+    pub lane: Option<String>,
+    pub role: String,
+    pub repair_of: Option<String>,
+    pub state: String,
+    pub attempts: Vec<GraphAttempt>,
+    pub provider_id: Option<String>,
+    pub model: Option<String>,
+    pub child_thread_id: Option<String>,
+    pub summary: Option<String>,
+    pub comments: Vec<GraphComment>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct GraphAttempt {
+    pub n: u32,
+    pub outcome: String,
+    pub reason: Option<String>,
+    pub started: Option<u64>,
+    pub ended: Option<u64>,
+    pub lane: Option<String>,
+    pub model: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct GraphComment {
+    pub author: String,
+    pub text: String,
+    pub at: u64,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ChatMessage {
     pub id: String,
@@ -504,13 +565,40 @@ impl Store {
             Err(error) => return Err(error.into()),
         };
         normalize_legacy_thread_access(&mut state);
+        let now = now_seconds();
+        state.runs.sort_by(|left, right| {
+            right.started.cmp(&left.started).then_with(|| right.updated.cmp(&left.updated))
+        });
+        let runs_before_truncate = state.runs.len();
+        state.runs.truncate(100);
+        let mut runs_changed = state.runs.len() != runs_before_truncate;
+        for run in &mut state.runs {
+            if run.state != "running" {
+                continue;
+            }
+            run.state = "cancelled".into();
+            run.ended = Some(now);
+            run.updated = now;
+            for node in &mut run.nodes {
+                if node.state == "running" || node.state == "waiting" {
+                    node.state = "cancelled".into();
+                    node.summary = Some("Capri restarted".into());
+                }
+            }
+            runs_changed = true;
+        }
         let (events, _) = broadcast::channel(256);
-        Ok(Self {
+        let store = Self {
             state: Arc::new(Mutex::new(state)),
             state_path,
             data_dir: data_dir.to_path_buf(),
             events,
-        })
+        };
+        if runs_changed {
+            let stored = store.state.lock().await;
+            store.save(&stored).await?;
+        }
+        Ok(store)
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -564,6 +652,46 @@ pub fn now_ms() -> u64 {
         .map_or(0, |duration| {
             duration.as_millis().min(u128::from(u64::MAX)) as u64
         })
+}
+
+pub fn now_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod graph_run_recovery_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn startup_cancels_running_graphs_and_open_nodes() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = Store::open(directory.path()).await.expect("open store");
+        {
+            let mut state = store.state.lock().await;
+            state.runs.push(GraphRun {
+                id: "run".into(),
+                state: "running".into(),
+                nodes: vec![
+                    GraphNode { id: "open".into(), state: "waiting".into(), ..GraphNode::default() },
+                    GraphNode { id: "active".into(), state: "running".into(), ..GraphNode::default() },
+                    GraphNode { id: "done".into(), state: "done".into(), ..GraphNode::default() },
+                ],
+                ..GraphRun::default()
+            });
+            store.save(&state).await.expect("save state");
+        }
+        let reopened = Store::open(directory.path()).await.expect("reopen store");
+        let state = reopened.state.lock().await;
+        assert_eq!(state.runs[0].state, "cancelled");
+        assert_eq!(state.runs[0].nodes[0].state, "cancelled");
+        assert_eq!(state.runs[0].nodes[0].summary.as_deref(), Some("Capri restarted"));
+        assert_eq!(state.runs[0].nodes[1].state, "cancelled");
+        assert_eq!(state.runs[0].nodes[1].summary.as_deref(), Some("Capri restarted"));
+        assert_eq!(state.runs[0].nodes[2].state, "done");
+    }
 }
 
 #[cfg(test)]
