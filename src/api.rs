@@ -6511,23 +6511,6 @@ async fn execute_agent_tool(
         });
         return (ok, output, false);
     }
-    if matches!(target, Some(ToolTarget::Builtin(BuiltinTool::PlanGraph))) {
-        execution.tools_ran = true;
-        let result = run_plan_graph(state, thread, &call.arguments, sender, cancellation).await;
-        let (ok, output) = result.map_or_else(|output| (false, output), |output| (true, output));
-        emit(
-            sender,
-            json!({"type":"tool_result","id":call.id,"ok":ok,"output":output}),
-        );
-        execution.tools.push(ToolRun {
-            id: call.id.clone(),
-            name: call.name.clone(),
-            args: safe_args,
-            ok,
-            output: output.clone(),
-        });
-        return (ok, output, false);
-    }
     let mut refresh_toolset = false;
     let mut result = tokio::select! {
         result = async {
@@ -6562,6 +6545,14 @@ async fn execute_agent_tool(
                             },
                             |output| mcp::ToolResult { ok: true, output },
                         )
+                    } else if matches!(tool, BuiltinTool::PlanGraph) {
+                        execution.tools_ran = true;
+                        run_plan_graph(state, thread, &call.arguments, sender, cancellation)
+                            .await
+                            .map_or_else(
+                                |output| mcp::ToolResult { ok: false, output },
+                                |output| mcp::ToolResult { ok: true, output },
+                            )
                     } else if matches!(tool, BuiltinTool::LoadSkill) {
                         let name = call
                             .arguments
@@ -13000,6 +12991,136 @@ data: [DONE]
                 })
         );
         drop(stored);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn plan_graph_finalizes_the_parent_turn_checkpoint() {
+        let data = tempfile::tempdir().expect("graph data");
+        let project = tempfile::tempdir().expect("graph project");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake provider listener");
+        let address = listener.local_addr().expect("fake provider address");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fake = Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let calls = Arc::clone(&calls);
+                move |_body: Json<Value>| {
+                    let call = calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        let content = if call == 0 {
+                            "Build complete."
+                        } else {
+                            "VERDICT: PASS"
+                        };
+                        let body = format!(
+                            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{content}\"}}}}]}}\n\ndata: [DONE]\n\n"
+                        );
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(body))
+                            .expect("fake provider response")
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, fake)
+                .await
+                .expect("fake provider server");
+        });
+        let store = Store::open(data.path()).await.expect("store");
+        let route = vec![RouteEntry {
+            provider_id: "mock".into(),
+            model: "test-model".into(),
+        }];
+        let now = now_seconds().saturating_mul(1_000);
+        let mut parent = Thread::new(
+            "Parent".into(),
+            Some(project.path().to_string_lossy().into_owned()),
+            route,
+        );
+        parent.id = "parent".into();
+        parent.agent_id = Some("agent".into());
+        parent.mode = Mode::Build;
+        parent.autonomy = Autonomy::High;
+        parent.auto_approve = true;
+        parent.messages.push(crate::store::ChatMessage {
+            id: "user-turn".into(),
+            role: "user".into(),
+            content: "Run a task graph".into(),
+            provider_id: None,
+            provider_name: None,
+            model: None,
+            duration_ms: None,
+            notes: Vec::new(),
+            auto: false,
+            tools: Vec::new(),
+            usage: None,
+            attachments: Vec::new(),
+            images: Vec::new(),
+            changes: Vec::new(),
+            kind: None,
+            created_at: now,
+        });
+        let provider = Provider {
+            id: "mock".into(),
+            kind: ProviderKind::Openai,
+            name: "Mock".into(),
+            enabled: true,
+            base_url: Some(format!("http://{address}/v1")),
+            api_key: None,
+            models: vec!["test-model".into()],
+            prices: Default::default(),
+            cli: None,
+            pool: None,
+            limits: None,
+        };
+        {
+            let mut stored = store.state.lock().await;
+            stored.providers.push(provider.clone());
+            stored.threads.push(parent.clone());
+            store.save(&stored).await.expect("persist parent thread");
+        }
+        let state = AppState::test(store.clone());
+        let mut notes = Vec::new();
+        let toolset = agent_toolset(
+            &state,
+            parent.project_dir.as_deref(),
+            Mode::Build,
+            &mut notes,
+        )
+        .await;
+        let call = provider::ToolCall {
+            id: "graph-call".into(),
+            name: "plan_graph".into(),
+            arguments: json!({
+                "title":"Checkpoint",
+                "goal":"Create a checked marker",
+                "check":"echo checkpoint > graph.txt",
+                "nodes":[{"id":"build","label":"Build","prompt":"Complete the build task","deps":[]}]
+            }),
+        };
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let cancellation = CancellationToken::new();
+        let context = AgentToolContext {
+            state: &state,
+            thread: &parent,
+            provider: &provider,
+            toolset: &toolset,
+            sender: &sender,
+            cancellation: &cancellation,
+        };
+        let (ok, output, _) =
+            execute_agent_tool(&context, &call, &mut AgentToolRunState::default()).await;
+        assert!(ok, "{output}");
+        let files = crate::checkpoint::turn_diff(data.path(), "parent", "user-turn")
+            .await
+            .expect("finalized turn checkpoint");
+        assert!(files.iter().any(|file| file["path"] == "graph.txt"));
         server.abort();
     }
 
