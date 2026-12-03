@@ -7,11 +7,14 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::{fs, sync::{Mutex, broadcast}};
+use tokio::{
+    fs,
+    sync::{Mutex, broadcast},
+};
 use uuid::Uuid;
 
-use crate::{Result, automation::Automation};
 use crate::provider::ProviderKind;
+use crate::{Result, automation::Automation};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
@@ -208,6 +211,8 @@ pub struct PluginRecord {
 pub struct Agent {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub avatar_rev: Option<u64>,
     pub system_prompt: String,
 }
 
@@ -655,7 +660,11 @@ mod tests {
     async fn thread_port_and_project_scripts_persist() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let store = Store::open(directory.path()).await.expect("open store");
-        let mut thread = Thread::new("worktree".into(), Some("/project/worktree".into()), Vec::new());
+        let mut thread = Thread::new(
+            "worktree".into(),
+            Some("/project/worktree".into()),
+            Vec::new(),
+        );
         thread.port = Some(43123);
         {
             let mut state = store.state.lock().await;

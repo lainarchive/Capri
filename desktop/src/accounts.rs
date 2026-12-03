@@ -49,7 +49,9 @@ pub fn valid_account_id(id: &str) -> bool {
         && id != "default"
         && b[0].is_ascii_alphanumeric()
         && !b[0].is_ascii_uppercase()
-        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
+        && b.iter().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-')
+        })
         && !id.contains("..")
 }
 
@@ -93,8 +95,218 @@ pub fn active_account(home: &Path, cli: &str) -> String {
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .and_then(|v| v.get(cli).and_then(|x| x.as_str()).map(str::to_string));
     match id {
-        Some(id) if account_dir(home, cli, &id).map(|d| d.is_dir() && !d.is_symlink()).unwrap_or(false) => id,
+        Some(id)
+            if account_dir(home, cli, &id)
+                .map(|d| d.is_dir() && !d.is_symlink())
+                .unwrap_or(false) =>
+        {
+            id
+        }
         _ => "default".to_string(),
+    }
+}
+
+pub fn bridge_op(
+    home: &Path,
+    op: &str,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    use serde_json::{json, Value};
+
+    let cli = || {
+        params
+            .get("cli")
+            .and_then(Value::as_str)
+            .filter(|cli| ACCOUNT_CLIS.contains(cli))
+            .ok_or_else(|| "Unknown coding CLI.".to_owned())
+    };
+    let account = || {
+        params
+            .get("account")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "An account id is required.".to_owned())
+    };
+    let root = home.join(".omher").join("accounts");
+    let labels_path = root.join("labels.json");
+    let read_labels = || -> HashMap<String, String> {
+        std::fs::read_to_string(&labels_path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    };
+    let write_labels = |labels: &HashMap<String, String>| -> Result<(), String> {
+        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        let temp = root.join("labels.json.tmp");
+        std::fs::write(
+            &temp,
+            serde_json::to_vec(labels).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        match std::fs::rename(&temp, &labels_path) {
+            Ok(()) => Ok(()),
+            Err(_) if labels_path.exists() => {
+                std::fs::remove_file(&labels_path).map_err(|e| e.to_string())?;
+                std::fs::rename(temp, &labels_path).map_err(|e| e.to_string())
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    };
+    let account_path = |cli: &str, id: &str| -> Result<PathBuf, String> {
+        if id != "default" && !valid_account_id(id) {
+            return Err("Invalid account id.".into());
+        }
+        account_dir(home, cli, id)
+    };
+
+    match op {
+        "accounts.list" => {
+            let labels = read_labels();
+            let installed = clis_on_this_computer()
+                .into_iter()
+                .collect::<HashMap<_, _>>();
+            let groups = ACCOUNT_CLIS.iter().map(|name| {
+                let cli = *name;
+                let active = active_account(home, cli);
+                let base_status = status(home, cli, "default").ok().flatten();
+                let mut accounts = vec![json!({
+                    "id":"default","label":labels.get(&format!("{cli}:default")).cloned().unwrap_or_default(),
+                    "email":base_status.as_ref().and_then(|s|s.email.clone()).unwrap_or_default(),
+                    "state":if active == "default" { "active" } else if base_status.as_ref().is_some_and(|s|s.logged_in) { "ready" } else { "login" },
+                    "resets_at":null,"dir":null,"usage":null
+                })];
+                let folder = root.join(cli);
+                if let Ok(entries) = std::fs::read_dir(&folder) {
+                    for entry in entries.flatten() {
+                        let id = entry.file_name().to_string_lossy().into_owned();
+                        if !valid_account_id(&id) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                            continue;
+                        }
+                        let state = status(home, cli, &id).ok().flatten();
+                        accounts.push(json!({
+                            "id":id,"label":labels.get(&format!("{cli}:{id}")).cloned().unwrap_or_default(),
+                            "email":state.as_ref().and_then(|s|s.email.clone()).unwrap_or_default(),
+                            "state":if active == id { "active" } else if state.as_ref().is_some_and(|s|s.logged_in) { "ready" } else { "login" },
+                            "resets_at":null,"dir":account_path(cli,&id)?.to_string_lossy(),"usage":null
+                        }));
+                    }
+                }
+                Ok::<_, String>(json!({"cli":cli,"installed":installed.get(cli).copied().unwrap_or(false),"active":active,"accounts":accounts}))
+            }).collect::<Result<Vec<_>, String>>()?;
+            Ok(json!({"groups":groups}))
+        }
+        "accounts.add" => {
+            let cli = cli()?;
+            let label = params
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if label.is_empty() || label.len() > 100 || label.chars().any(char::is_control) {
+                return Err("Enter a label of 1–100 characters.".into());
+            }
+            let slug = label
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>();
+            let base = slug
+                .split('-')
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join("-");
+            let base = base.chars().take(32).collect::<String>();
+            let base = if base.is_empty() {
+                "account".to_owned()
+            } else {
+                base
+            };
+            let dir = root.join(cli);
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let mut id = base.clone();
+            let mut suffix = 2;
+            while account_path(cli, &id)?.exists() {
+                id = format!("{base}-{suffix}");
+                suffix += 1;
+            }
+            let path = account_path(cli, &id)?;
+            std::fs::create_dir(&path).map_err(|e| e.to_string())?;
+            let mut labels = read_labels();
+            labels.insert(format!("{cli}:{id}"), label.to_owned());
+            write_labels(&labels)?;
+            Ok(json!({"id":id,"dir":path.to_string_lossy()}))
+        }
+        "accounts.label" => {
+            let cli = cli()?;
+            let id = account()?;
+            account_path(cli, id)?;
+            let label = params
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if label.len() > 100 || label.chars().any(char::is_control) {
+                return Err("Account labels must be at most 100 characters.".into());
+            }
+            let mut labels = read_labels();
+            let key = format!("{cli}:{id}");
+            if label.is_empty() {
+                labels.remove(&key);
+            } else {
+                labels.insert(key, label.to_owned());
+            }
+            write_labels(&labels)?;
+            Ok(json!({}))
+        }
+        "accounts.set_active" => {
+            let cli = cli()?;
+            let id = account()?;
+            let dir = account_path(cli, id)?;
+            if id != "default" && (!dir.is_dir() || dir.is_symlink()) {
+                return Err("That account does not exist.".into());
+            }
+            std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+            let path = root.join("active.json");
+            let mut active = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default();
+            active.insert(cli.to_owned(), Value::String(id.to_owned()));
+            let temp = root.join("active.json.tmp");
+            std::fs::write(
+                &temp,
+                serde_json::to_vec(&active).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            std::fs::rename(temp, path).map_err(|e| e.to_string())?;
+            Ok(json!({}))
+        }
+        "accounts.remove" | "accounts.discard" => {
+            let cli = cli()?;
+            let id = account()?;
+            if id == "default" {
+                return Err("The computer's own account cannot be removed.".into());
+            }
+            let path = account_path(cli, id)?;
+            if !path.is_dir() || path.is_symlink() {
+                return Err("That account does not exist.".into());
+            }
+            if op == "accounts.discard" {
+                let has_files = std::fs::read_dir(&path)
+                    .map_err(|e| e.to_string())?
+                    .next()
+                    .is_some();
+                if has_files || status(home, cli, id)?.is_some_and(|s| s.logged_in) {
+                    return Err("This account has completed sign-in; use Remove instead.".into());
+                }
+            }
+            std::fs::remove_dir_all(&path).map_err(|e| e.to_string())?;
+            let mut labels = read_labels();
+            labels.remove(&format!("{cli}:{id}"));
+            write_labels(&labels)?;
+            Ok(json!({}))
+        }
+        _ => Err("Unknown accounts operation.".into()),
     }
 }
 
@@ -116,7 +328,13 @@ pub fn session_env_for(home: &Path, agent: &str, account: Option<&str>) -> Vec<(
     };
     match account {
         Some("default") => Vec::new(),
-        Some(id) if account_dir(home, cli, id).map(|d| d.is_dir() && !d.is_symlink()).unwrap_or(false) => account_env(home, cli, id).unwrap_or_default(),
+        Some(id)
+            if account_dir(home, cli, id)
+                .map(|d| d.is_dir() && !d.is_symlink())
+                .unwrap_or(false) =>
+        {
+            account_env(home, cli, id).unwrap_or_default()
+        }
         _ => session_env(home, agent),
     }
 }
@@ -180,7 +398,9 @@ struct ClaudeStatus {
 /// Days in `month` (1-12) of `year` in the Gregorian calendar.
 fn days_in_month(year: u32, month: u32) -> u32 {
     match month {
-        2 if (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400) => 29,
+        2 if (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400) => {
+            29
+        }
         2 => 28,
         4 | 6 | 9 | 11 => 30,
         _ => 31,
@@ -196,9 +416,24 @@ fn iso_time(s: Option<String>) -> Option<String> {
     }
     let digits = |r: std::ops::Range<usize>| b[r].iter().all(|c| c.is_ascii_digit());
     let num = |r: std::ops::Range<usize>| v[r].parse::<u32>().unwrap_or(99);
-    let head = digits(0..4) && b[4] == b'-' && digits(5..7) && b[7] == b'-' && digits(8..10) && b[10] == b'T'
-        && digits(11..13) && b[13] == b':' && digits(14..16) && b[16] == b':' && digits(17..19);
-    if !head || !(1..=12).contains(&num(5..7)) || !(1..=31).contains(&num(8..10)) || num(11..13) > 23 || num(14..16) > 59 || num(17..19) > 60 {
+    let head = digits(0..4)
+        && b[4] == b'-'
+        && digits(5..7)
+        && b[7] == b'-'
+        && digits(8..10)
+        && b[10] == b'T'
+        && digits(11..13)
+        && b[13] == b':'
+        && digits(14..16)
+        && b[16] == b':'
+        && digits(17..19);
+    if !head
+        || !(1..=12).contains(&num(5..7))
+        || !(1..=31).contains(&num(8..10))
+        || num(11..13) > 23
+        || num(14..16) > 59
+        || num(17..19) > 60
+    {
         return None;
     }
     // a day the month does not have (11-31, 02-29 off a leap year) is not a time: the page's date parser would roll
@@ -220,12 +455,23 @@ fn iso_time(s: Option<String>) -> Option<String> {
     let tail = &v[i..];
     let tb = tail.as_bytes();
     let zone = tail == "Z"
-        || (tb.len() == 6 && matches!(tb[0], b'+' | b'-') && tb[1..3].iter().all(u8::is_ascii_digit) && tb[3] == b':' && tb[4..6].iter().all(u8::is_ascii_digit));
+        || (tb.len() == 6
+            && matches!(tb[0], b'+' | b'-')
+            && tb[1..3].iter().all(u8::is_ascii_digit)
+            && tb[3] == b':'
+            && tb[4..6].iter().all(u8::is_ascii_digit));
     zone.then_some(v)
 }
 
 fn short(s: Option<String>, n: usize) -> Option<String> {
-    s.map(|v| v.trim().chars().filter(|c| !c.is_control()).take(n).collect::<String>()).filter(|v| !v.is_empty())
+    s.map(|v| {
+        v.trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(n)
+            .collect::<String>()
+    })
+    .filter(|v| !v.is_empty())
 }
 
 pub fn parse_claude_status(stdout: &str) -> Option<LoginStatus> {
@@ -233,11 +479,23 @@ pub fn parse_claude_status(stdout: &str) -> Option<LoginStatus> {
     let logged_in = s.logged_in.unwrap_or(false);
     Some(LoginStatus {
         logged_in,
-        email: if logged_in { short(s.email, 120).filter(|e| e.contains('@')) } else { None },
-        plan: if logged_in { short(s.plan_tier.or(s.subscription_type), 40) } else { None },
+        email: if logged_in {
+            short(s.email, 120).filter(|e| e.contains('@'))
+        } else {
+            None
+        },
+        plan: if logged_in {
+            short(s.plan_tier.or(s.subscription_type), 40)
+        } else {
+            None
+        },
         method: short(s.auth_method, 40),
         last_refresh: None,
-        login_expires_at: if logged_in { iso_time(s.login_expires_at) } else { None },
+        login_expires_at: if logged_in {
+            iso_time(s.login_expires_at)
+        } else {
+            None
+        },
     })
 }
 
@@ -251,7 +509,14 @@ pub fn parse_codex_status(code: Option<i32>, stderr: &str) -> LoginStatus {
     } else {
         None
     };
-    LoginStatus { logged_in: code == Some(0) && method.is_some(), email: None, plan: None, method, last_refresh: None, login_expires_at: None }
+    LoginStatus {
+        logged_in: code == Some(0) && method.is_some(),
+        email: None,
+        plan: None,
+        method,
+        last_refresh: None,
+        login_expires_at: None,
+    }
 }
 
 /// The two fields of Codex's `auth.json` omher may read when the CLI has no status command. The `tokens`
@@ -278,11 +543,22 @@ pub fn codex_status_from_file(path: &Path) -> LoginStatus {
     };
     match serde_json::from_str::<CodexAuthFile>(&text) {
         Ok(f) => {
-            let method = short(f.auth_mode, 40)
-                .filter(|m| m.len() <= 24 && m.bytes().all(|c| c.is_ascii_lowercase() || c == b'_'));
-            let refresh = short(f.last_refresh, 40)
-                .filter(|r| r.bytes().all(|c| c.is_ascii_digit() || matches!(c, b'-' | b':' | b'.' | b'T' | b'Z' | b'+')));
-            LoginStatus { logged_in: method.is_some(), email: None, plan: None, method, last_refresh: refresh, login_expires_at: None }
+            let method = short(f.auth_mode, 40).filter(|m| {
+                m.len() <= 24 && m.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
+            });
+            let refresh = short(f.last_refresh, 40).filter(|r| {
+                r.bytes().all(|c| {
+                    c.is_ascii_digit() || matches!(c, b'-' | b':' | b'.' | b'T' | b'Z' | b'+')
+                })
+            });
+            LoginStatus {
+                logged_in: method.is_some(),
+                email: None,
+                plan: None,
+                method,
+                last_refresh: refresh,
+                login_expires_at: None,
+            }
         }
         Err(_) => LoginStatus::default(),
     }
@@ -317,7 +593,10 @@ pub fn parse_version(stdout: &str) -> Option<String> {
         }
         // the suffix is one `-pre-release.1` run (letters, digits, dots, hyphens), nothing after it
         let tail = if b.get(end) == Some(&b'-') {
-            1 + b[end + 1..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'.' || **c == b'-').count()
+            1 + b[end + 1..]
+                .iter()
+                .take_while(|c| c.is_ascii_alphanumeric() || **c == b'.' || **c == b'-')
+                .count()
         } else {
             0
         };
@@ -352,13 +631,24 @@ pub fn codex_has_login(help: &str) -> bool {
 /// the npm and WinGet folders.
 pub fn search_dirs<E: Fn(&str) -> Option<String>>(env: &E, os: Os) -> Vec<PathBuf> {
     let sep = if os == Os::Windows { ';' } else { ':' };
-    let mut dirs: Vec<PathBuf> =
-        env("PATH").unwrap_or_default().split(sep).filter(|s| !s.is_empty()).map(PathBuf::from).collect();
+    let mut dirs: Vec<PathBuf> = env("PATH")
+        .unwrap_or_default()
+        .split(sep)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
     match os {
         Os::Unix => {
             if let Some(home) = env("HOME").filter(|h| !h.is_empty()) {
                 let h = Path::new(&home);
-                for rel in [".local/bin", ".npm-global/bin", "Library/pnpm", ".bun/bin", ".cargo/bin", ".volta/bin"] {
+                for rel in [
+                    ".local/bin",
+                    ".npm-global/bin",
+                    "Library/pnpm",
+                    ".bun/bin",
+                    ".cargo/bin",
+                    ".volta/bin",
+                ] {
                     dirs.push(h.join(rel));
                 }
             }
@@ -371,7 +661,12 @@ pub fn search_dirs<E: Fn(&str) -> Option<String>>(env: &E, os: Os) -> Vec<PathBu
                 dirs.push(Path::new(&app).join("npm"));
             }
             if let Some(local) = env("LOCALAPPDATA").filter(|h| !h.is_empty()) {
-                dirs.push(Path::new(&local).join("Microsoft").join("WinGet").join("Links"));
+                dirs.push(
+                    Path::new(&local)
+                        .join("Microsoft")
+                        .join("WinGet")
+                        .join("Links"),
+                );
                 dirs.push(Path::new(&local).join("pnpm"));
             }
             if let Some(home) = env("USERPROFILE").filter(|h| !h.is_empty()) {
@@ -388,14 +683,24 @@ pub fn search_dirs<E: Fn(&str) -> Option<String>>(env: &E, os: Os) -> Vec<PathBu
 pub fn file_names(program: &str, os: Os) -> Vec<String> {
     match os {
         Os::Unix => vec![program.to_string()],
-        Os::Windows => ["exe", "cmd"].iter().map(|e| format!("{program}.{e}")).collect(),
+        Os::Windows => ["exe", "cmd"]
+            .iter()
+            .map(|e| format!("{program}.{e}"))
+            .collect(),
     }
 }
 
 /// The first `dir/name` that `is_program` accepts.
-pub fn resolve<X: Fn(&Path) -> bool>(program: &str, dirs: &[PathBuf], is_program: X, os: Os) -> Option<PathBuf> {
+pub fn resolve<X: Fn(&Path) -> bool>(
+    program: &str,
+    dirs: &[PathBuf],
+    is_program: X,
+    os: Os,
+) -> Option<PathBuf> {
     let names = file_names(program, os);
-    dirs.iter().flat_map(|d| names.iter().map(move |n| d.join(n))).find(|p| is_program(p))
+    dirs.iter()
+        .flat_map(|d| names.iter().map(move |n| d.join(n)))
+        .find(|p| is_program(p))
 }
 
 fn host_env(k: &str) -> Option<String> {
@@ -405,7 +710,9 @@ fn host_env(k: &str) -> Option<String> {
 #[cfg(unix)]
 fn is_program_file(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+    std::fs::metadata(p)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
 }
 
 #[cfg(not(unix))]
@@ -416,7 +723,15 @@ fn is_program_file(p: &Path) -> bool {
 /// Which of [`ACCOUNT_CLIS`] are on this computer (PATH and install folders).
 pub fn clis_on_this_computer() -> Vec<(&'static str, bool)> {
     let dirs = search_dirs(&host_env, Os::current());
-    ACCOUNT_CLIS.iter().map(|c| (*c, resolve(c, &dirs, is_program_file, Os::current()).is_some())).collect()
+    ACCOUNT_CLIS
+        .iter()
+        .map(|c| {
+            (
+                *c,
+                resolve(c, &dirs, is_program_file, Os::current()).is_some(),
+            )
+        })
+        .collect()
 }
 
 type Prepared = (PathBuf, &'static [&'static str], Vec<(String, OsString)>);
@@ -425,19 +740,31 @@ type Prepared = (PathBuf, &'static [&'static str], Vec<(String, OsString)>);
 /// and a PATH that starts with the program's folder (so `#!/usr/bin/env node` shims find Node).
 pub fn command_for(home: &Path, cli: &str, id: &str, step: Step) -> Result<Prepared, String> {
     let args = fixed_args(cli, step).ok_or("not something omher runs")?;
-    let mut env: Vec<(String, OsString)> =
-        account_env(home, cli, id)?.into_iter().map(|(k, v)| (k, v.into())).collect();
+    let mut env: Vec<(String, OsString)> = account_env(home, cli, id)?
+        .into_iter()
+        .map(|(k, v)| (k, v.into()))
+        .collect();
     let os = Os::current();
     let dirs = search_dirs(&host_env, os);
-    let program = resolve(cli, &dirs, is_program_file, os).ok_or_else(|| format!("{cli} is not on this computer"))?;
-    let mut child_dirs: Vec<PathBuf> = program.parent().map(|p| vec![p.to_path_buf()]).unwrap_or_default();
+    let program = resolve(cli, &dirs, is_program_file, os)
+        .ok_or_else(|| format!("{cli} is not on this computer"))?;
+    let mut child_dirs: Vec<PathBuf> = program
+        .parent()
+        .map(|p| vec![p.to_path_buf()])
+        .unwrap_or_default();
     child_dirs.extend(dirs.into_iter().filter(|d| d.is_dir()));
-    env.push(("PATH".into(), std::env::join_paths(child_dirs).map_err(|e| e.to_string())?));
+    env.push((
+        "PATH".into(),
+        std::env::join_paths(child_dirs).map_err(|e| e.to_string())?,
+    ));
     Ok((program, args, env))
 }
 
 fn command(program: &Path, args: &[&str], env: &[(String, OsString)]) -> Command {
-    let shim = Os::current() == Os::Windows && program.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd"));
+    let shim = Os::current() == Os::Windows
+        && program
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("cmd"));
     let mut cmd = if shim {
         // CreateProcess does not start a batch shim on its own. The path comes from the install folders above
         // and the arguments are fixed.
@@ -447,7 +774,10 @@ fn command(program: &Path, args: &[&str], env: &[(String, OsString)]) -> Command
     } else {
         Command::new(program)
     };
-    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -457,10 +787,15 @@ fn command(program: &Path, args: &[&str], env: &[(String, OsString)]) -> Command
 }
 
 /// Run a fixed command to the end (or `STATUS_TIMEOUT`): `(exit code, stdout, stderr)`.
-fn run_to_end(program: &Path, args: &[&str], env: &[(String, OsString)]) -> Result<(Option<i32>, String, String), String> {
+fn run_to_end(
+    program: &Path,
+    args: &[&str],
+    env: &[(String, OsString)],
+) -> Result<(Option<i32>, String, String), String> {
     crate::session_end::may_start()?; // nothing new starts while omher is quitting (session_end.rs)
-    let mut child =
-        command(program, args, env).spawn().map_err(|e| format!("could not start {}: {e}", program.display()))?;
+    let mut child = command(program, args, env)
+        .spawn()
+        .map_err(|e| format!("could not start {}: {e}", program.display()))?;
     let read = |s: Option<Box<dyn Read + Send>>| {
         thread::spawn(move || {
             let mut buf = Vec::new();
@@ -470,8 +805,18 @@ fn run_to_end(program: &Path, args: &[&str], env: &[(String, OsString)]) -> Resu
             String::from_utf8_lossy(&buf).into_owned()
         })
     };
-    let out = read(child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
-    let err = read(child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+    let out = read(
+        child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    );
+    let err = read(
+        child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    );
     let start = Instant::now();
     let code = loop {
         if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
@@ -484,7 +829,11 @@ fn run_to_end(program: &Path, args: &[&str], env: &[(String, OsString)]) -> Resu
         }
         thread::sleep(Duration::from_millis(30));
     };
-    Ok((code, out.join().unwrap_or_default(), err.join().unwrap_or_default()))
+    Ok((
+        code,
+        out.join().unwrap_or_default(),
+        err.join().unwrap_or_default(),
+    ))
 }
 
 /// The login status of `cli` account `id` (`default` = the CLI's own home), or `None` for CLIs without a
@@ -494,7 +843,9 @@ pub fn status(home: &Path, cli: &str, id: &str) -> Result<Option<LoginStatus>, S
         "claude" => {
             let (program, args, env) = command_for(home, cli, id, Step::Status)?;
             let (_, out, _) = run_to_end(&program, args, &env)?;
-            Ok(Some(parse_claude_status(&out).ok_or("Claude Code gave no status")?))
+            Ok(Some(
+                parse_claude_status(&out).ok_or("Claude Code gave no status")?,
+            ))
         }
         "codex" => {
             let (program, help_args, env) = command_for(home, cli, id, Step::Help)?;
@@ -504,7 +855,11 @@ pub fn status(home: &Path, cli: &str, id: &str) -> Result<Option<LoginStatus>, S
                 let (code, _, err) = run_to_end(&program, args, &env)?;
                 Ok(Some(parse_codex_status(code, &err)))
             } else {
-                let codex_home = if id == "default" { home.join(".codex") } else { account_dir(home, cli, id)? };
+                let codex_home = if id == "default" {
+                    home.join(".codex")
+                } else {
+                    account_dir(home, cli, id)?
+                };
                 Ok(Some(codex_status_from_file(&codex_home.join("auth.json"))))
             }
         }
@@ -527,7 +882,11 @@ pub enum LoginEvent {
 /// One output line for the page: colour codes and carriage-return redraws removed, and any prompt for a code
 /// or key dropped (omher never asks for one; the browser hands the sign-in back to the CLI).
 pub fn clean_line(raw: &str) -> Option<String> {
-    let last = raw.trim_end_matches(['\r', '\n']).rsplit('\r').next().unwrap_or("");
+    let last = raw
+        .trim_end_matches(['\r', '\n'])
+        .rsplit('\r')
+        .next()
+        .unwrap_or("");
     let mut out = String::with_capacity(last.len());
     let mut chars = last.chars().peekable();
     while let Some(c) = chars.next() {
@@ -551,7 +910,11 @@ pub fn clean_line(raw: &str) -> Option<String> {
     }
     let text = out.trim().to_string();
     let lower = text.to_ascii_lowercase();
-    if text.is_empty() || lower.contains("paste") || lower.contains("api key") || lower.contains("token") {
+    if text.is_empty()
+        || lower.contains("paste")
+        || lower.contains("api key")
+        || lower.contains("token")
+    {
         return None;
     }
     Some(text.chars().take(600).collect())
@@ -586,13 +949,25 @@ impl Logins {
         self.spawn(command(&program, args, &env), emit)
     }
 
-    fn spawn<F: FnMut(LoginEvent) + Send + 'static>(self: &Arc<Self>, mut cmd: Command, mut emit: F) -> Result<u32, String> {
+    fn spawn<F: FnMut(LoginEvent) + Send + 'static>(
+        self: &Arc<Self>,
+        mut cmd: Command,
+        mut emit: F,
+    ) -> Result<u32, String> {
         crate::session_end::may_start()?; // nothing new starts while omher is quitting (session_end.rs)
-        let mut child = cmd.spawn().map_err(|e| format!("could not start the sign-in: {e}"))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("could not start the sign-in: {e}"))?;
         let (tx, rx) = mpsc::channel::<String>();
         let readers: Vec<_> = [
-            child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
-            child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
+            child
+                .stdout
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Read + Send>),
+            child
+                .stderr
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Read + Send>),
         ]
         .into_iter()
         .flatten()
@@ -627,7 +1002,9 @@ impl Logins {
                         continue;
                     }
                     // both pipes closed: the process is ending; poll its status without spinning
-                    Err(mpsc::RecvTimeoutError::Disconnected) => thread::sleep(Duration::from_millis(30)),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        thread::sleep(Duration::from_millis(30))
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
                 if let Ok(Some(st)) = child.lock().unwrap().try_wait() {
@@ -674,20 +1051,49 @@ impl Logins {
 mod tests {
     use super::*;
 
-    const TOKEN_KEYS: [&str; 6] = ["access_token", "refresh_token", "id_token", "api_key", "OPENAI_API_KEY", "tokens"];
+    const TOKEN_KEYS: [&str; 6] = [
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "api_key",
+        "OPENAI_API_KEY",
+        "tokens",
+    ];
     const SECRET: &str = "sk-SECRET-never-shown";
 
     #[test]
     fn env_per_cli_points_at_the_account_folder() {
         let home = Path::new("/h");
         // joined part by part as the code does, so the separators match on Windows too
-        let dir = |cli: &str| home.join(".omher").join("accounts").join(cli).join("work").to_string_lossy().into_owned();
-        assert_eq!(account_env(home, "claude", "work").unwrap(), vec![("CLAUDE_CONFIG_DIR".to_string(), dir("claude"))]);
-        assert_eq!(account_env(home, "codex", "work").unwrap(), vec![("CODEX_HOME".to_string(), dir("codex"))]);
-        assert_eq!(account_env(home, "pi", "work").unwrap(), vec![("PI_CODING_AGENT_DIR".to_string(), dir("pi"))]);
-        assert_eq!(account_env(home, "omp", "work").unwrap()[0].0, "PI_CODING_AGENT_DIR");
+        let dir = |cli: &str| {
+            home.join(".omher")
+                .join("accounts")
+                .join(cli)
+                .join("work")
+                .to_string_lossy()
+                .into_owned()
+        };
+        assert_eq!(
+            account_env(home, "claude", "work").unwrap(),
+            vec![("CLAUDE_CONFIG_DIR".to_string(), dir("claude"))]
+        );
+        assert_eq!(
+            account_env(home, "codex", "work").unwrap(),
+            vec![("CODEX_HOME".to_string(), dir("codex"))]
+        );
+        assert_eq!(
+            account_env(home, "pi", "work").unwrap(),
+            vec![("PI_CODING_AGENT_DIR".to_string(), dir("pi"))]
+        );
+        assert_eq!(
+            account_env(home, "omp", "work").unwrap()[0].0,
+            "PI_CODING_AGENT_DIR"
+        );
         assert_eq!(account_env(home, "grok", "work").unwrap()[0].0, "GROK_HOME");
-        assert_eq!(account_env(home, "gemini", "work").unwrap()[0].0, "GEMINI_CLI_HOME");
+        assert_eq!(
+            account_env(home, "gemini", "work").unwrap()[0].0,
+            "GEMINI_CLI_HOME"
+        );
         assert_eq!(account_env(home, "claude", "default").unwrap(), vec![]);
     }
 
@@ -696,24 +1102,106 @@ mod tests {
         let home = std::env::temp_dir().join(format!("omher-acct-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         for (cli, id) in folders {
-            std::fs::create_dir_all(home.join(".omher").join("accounts").join(cli).join(id)).unwrap();
+            std::fs::create_dir_all(home.join(".omher").join("accounts").join(cli).join(id))
+                .unwrap();
         }
         std::fs::create_dir_all(home.join(".omher").join("accounts")).unwrap();
-        std::fs::write(home.join(".omher").join("accounts").join("active.json"), active).unwrap();
+        std::fs::write(
+            home.join(".omher").join("accounts").join("active.json"),
+            active,
+        )
+        .unwrap();
         home
     }
 
     #[test]
+    fn bridge_account_ops_label_activate_refuse_discard_and_remove() {
+        let home = session_home("bridge-ops", "{}", &[]);
+        let added = bridge_op(
+            &home,
+            "accounts.add",
+            &serde_json::json!({"cli":"claude","label":"Work Account"}),
+        )
+        .expect("add account");
+        let id = added["id"].as_str().expect("account id");
+        let directory = account_dir(&home, "claude", id).expect("account directory");
+        assert!(directory.is_dir());
+
+        bridge_op(
+            &home,
+            "accounts.label",
+            &serde_json::json!({"cli":"claude","account":id,"label":"Work profile"}),
+        )
+        .expect("label account");
+        bridge_op(
+            &home,
+            "accounts.set_active",
+            &serde_json::json!({"cli":"claude","account":id}),
+        )
+        .expect("activate account");
+        assert_eq!(active_account(&home, "claude"), id);
+        let labels: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(home.join(".omher/accounts/labels.json")).expect("labels"),
+        )
+        .expect("label JSON");
+        let key = format!("claude:{id}");
+        assert_eq!(
+            labels
+                .as_object()
+                .and_then(|labels| labels.get(&key))
+                .and_then(serde_json::Value::as_str),
+            Some("Work profile")
+        );
+
+        std::fs::write(directory.join("credentials"), "signed in").expect("credential marker");
+        assert!(bridge_op(
+            &home,
+            "accounts.discard",
+            &serde_json::json!({"cli":"claude","account":id}),
+        )
+        .expect_err("signed-in account must not be discarded")
+        .contains("completed sign-in"));
+        bridge_op(
+            &home,
+            "accounts.remove",
+            &serde_json::json!({"cli":"claude","account":id}),
+        )
+        .expect("remove account");
+        assert!(!directory.exists());
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
     fn session_env_follows_the_account_chosen_for_new_sessions() {
-        let home = session_home("sess", r#"{"claude":"work","codex":"default","grok":"gone","pi":"p"}"#, &[("claude", "work"), ("pi", "p")]);
-        let work = home.join(".omher").join("accounts").join("claude").join("work").to_string_lossy().into_owned();
-        assert_eq!(session_env(&home, "claude"), vec![("CLAUDE_CONFIG_DIR".to_string(), work)]);
+        let home = session_home(
+            "sess",
+            r#"{"claude":"work","codex":"default","grok":"gone","pi":"p"}"#,
+            &[("claude", "work"), ("pi", "p")],
+        );
+        let work = home
+            .join(".omher")
+            .join("accounts")
+            .join("claude")
+            .join("work")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            session_env(&home, "claude"),
+            vec![("CLAUDE_CONFIG_DIR".to_string(), work)]
+        );
         // "This computer", a folder that is gone, an agent without accounts (pi / omp for now, omh never)
         for agent in ["codex", "grok", "pi", "omp", "omh", "bash"] {
             assert_eq!(session_env(&home, agent), vec![], "{agent}");
         }
         // nothing chosen, or an active.json that is not ours to trust
-        for active in ["", "{}", "[]", r#"{"claude":"../../x"}"#, r#"{"claude":{"id":"work"}}"#, r#"{"claude":"Work"}"#] {
+        for active in [
+            "",
+            "{}",
+            "[]",
+            r#"{"claude":"../../x"}"#,
+            r#"{"claude":{"id":"work"}}"#,
+            r#"{"claude":"Work"}"#,
+        ] {
             let h = session_home("sess-bad", active, &[("claude", "work")]);
             assert_eq!(session_env(&h, "claude"), vec![], "{active}");
             let _ = std::fs::remove_dir_all(h);
@@ -723,19 +1211,41 @@ mod tests {
 
     #[test]
     fn a_restarted_session_keeps_its_account_while_it_exists() {
-        let home = session_home("again", r#"{"claude":"work","codex":"work"}"#, &[("claude", "work"), ("claude", "old"), ("codex", "work")]);
-        let dir = |cli: &str, id: &str| home.join(".omher").join("accounts").join(cli).join(id).to_string_lossy().into_owned();
+        let home = session_home(
+            "again",
+            r#"{"claude":"work","codex":"work"}"#,
+            &[("claude", "work"), ("claude", "old"), ("codex", "work")],
+        );
+        let dir = |cli: &str, id: &str| {
+            home.join(".omher")
+                .join("accounts")
+                .join(cli)
+                .join(id)
+                .to_string_lossy()
+                .into_owned()
+        };
         // the account it ran with, even when another one is picked for new sessions now
-        assert_eq!(session_env_for(&home, "claude", Some("old")), vec![("CLAUDE_CONFIG_DIR".to_string(), dir("claude", "old"))]);
+        assert_eq!(
+            session_env_for(&home, "claude", Some("old")),
+            vec![("CLAUDE_CONFIG_DIR".to_string(), dir("claude", "old"))]
+        );
         // it ran as "This computer": still nothing, whatever is picked now
         assert_eq!(session_env_for(&home, "codex", Some("default")), vec![]);
         // no account saved, a folder that is gone, or an id that is not ours to trust: the one picked for new sessions
         for acct in [None, Some("gone"), Some("../work"), Some("Work"), Some("")] {
-            assert_eq!(session_env_for(&home, "claude", acct), vec![("CLAUDE_CONFIG_DIR".to_string(), dir("claude", "work"))], "{acct:?}");
+            assert_eq!(
+                session_env_for(&home, "claude", acct),
+                vec![("CLAUDE_CONFIG_DIR".to_string(), dir("claude", "work"))],
+                "{acct:?}"
+            );
         }
         // agents without accounts never get one
         for agent in ["pi", "omp", "omh", "bash"] {
-            assert_eq!(session_env_for(&home, agent, Some("work")), vec![], "{agent}");
+            assert_eq!(
+                session_env_for(&home, agent, Some("work")),
+                vec![],
+                "{agent}"
+            );
         }
         let _ = std::fs::remove_dir_all(home);
     }
@@ -743,7 +1253,17 @@ mod tests {
     #[test]
     fn env_refuses_other_paths_and_clis() {
         let home = Path::new("/h");
-        for id in ["../x", "..", "a/b", "a\\b", "", "Work", "/tmp", "a..b", &"x".repeat(41)] {
+        for id in [
+            "../x",
+            "..",
+            "a/b",
+            "a\\b",
+            "",
+            "Work",
+            "/tmp",
+            "a..b",
+            &"x".repeat(41),
+        ] {
             assert!(account_env(home, "claude", id).is_err(), "{id}");
         }
         assert!(account_env(home, "bash", "work").is_err());
@@ -753,42 +1273,83 @@ mod tests {
 
     #[test]
     fn the_fixed_argv_is_the_whole_allow_list() {
-        assert_eq!(fixed_args("claude", Step::Status), Some(&["auth", "status", "--json"][..]));
-        assert_eq!(fixed_args("claude", Step::Login), Some(&["auth", "login"][..]));
+        assert_eq!(
+            fixed_args("claude", Step::Status),
+            Some(&["auth", "status", "--json"][..])
+        );
+        assert_eq!(
+            fixed_args("claude", Step::Login),
+            Some(&["auth", "login"][..])
+        );
         assert_eq!(fixed_args("codex", Step::Help), Some(&["--help"][..]));
-        assert_eq!(fixed_args("codex", Step::Status), Some(&["login", "status"][..]));
+        assert_eq!(
+            fixed_args("codex", Step::Status),
+            Some(&["login", "status"][..])
+        );
         assert_eq!(fixed_args("codex", Step::Login), Some(&["login"][..]));
-        assert_eq!(fixed_args("claude", Step::Version), Some(&["--version"][..]));
+        assert_eq!(
+            fixed_args("claude", Step::Version),
+            Some(&["--version"][..])
+        );
         assert_eq!(fixed_args("codex", Step::Version), Some(&["--version"][..]));
         let mut n = 0;
-        for cli in ACCOUNT_CLIS.iter().chain(["bash", "sh", "claude --x"].iter()) {
+        for cli in ACCOUNT_CLIS
+            .iter()
+            .chain(["bash", "sh", "claude --x"].iter())
+        {
             for step in [Step::Help, Step::Status, Step::Login, Step::Version] {
                 n += usize::from(fixed_args(cli, step).is_some());
             }
         }
         assert_eq!(n, 7, "only the seven commands above");
-        assert!(fixed_args("pi", Step::Login).is_none() && fixed_args("omp", Step::Login).is_none());
+        assert!(
+            fixed_args("pi", Step::Login).is_none() && fixed_args("omp", Step::Login).is_none()
+        );
     }
 
     #[test]
     fn version_keeps_only_the_version_token() {
-        assert_eq!(parse_version("2.1.322 (Claude Code)\n").as_deref(), Some("2.1.322"));
-        assert_eq!(parse_version("codex-cli 0.167.0-alpha.4.1\n").as_deref(), Some("0.167.0-alpha.4.1"));
+        assert_eq!(
+            parse_version("2.1.322 (Claude Code)\n").as_deref(),
+            Some("2.1.322")
+        );
+        assert_eq!(
+            parse_version("codex-cli 0.167.0-alpha.4.1\n").as_deref(),
+            Some("0.167.0-alpha.4.1")
+        );
         assert_eq!(parse_version("v1.2.3.").as_deref(), Some("1.2.3"));
         assert_eq!(parse_version("tool 12.34 build 7"), None);
         assert_eq!(parse_version(""), None);
-        assert_eq!(parse_version("x 1.2.3-beta.1-rest of the text").as_deref(), Some("1.2.3-beta.1-rest"));
-        assert_eq!(parse_version("1.2.3-alpha-beta.1 rest").as_deref(), Some("1.2.3-alpha-beta.1"));
+        assert_eq!(
+            parse_version("x 1.2.3-beta.1-rest of the text").as_deref(),
+            Some("1.2.3-beta.1-rest")
+        );
+        assert_eq!(
+            parse_version("1.2.3-alpha-beta.1 rest").as_deref(),
+            Some("1.2.3-alpha-beta.1")
+        );
         assert_eq!(version(Path::new("/h"), "pi"), Ok(None));
-        assert!(fixed_args("pi", Step::Version).is_none() && fixed_args("bash", Step::Version).is_none());
+        assert!(
+            fixed_args("pi", Step::Version).is_none()
+                && fixed_args("bash", Step::Version).is_none()
+        );
     }
 
     #[test]
     fn command_for_refuses_before_looking_for_a_program() {
         let home = Path::new("/h");
-        assert_eq!(command_for(home, "pi", "default", Step::Login).unwrap_err(), "not something omher runs");
-        assert_eq!(command_for(home, "bash", "default", Step::Status).unwrap_err(), "not something omher runs");
-        assert_eq!(command_for(home, "claude", "../x", Step::Status).unwrap_err(), "bad account id");
+        assert_eq!(
+            command_for(home, "pi", "default", Step::Login).unwrap_err(),
+            "not something omher runs"
+        );
+        assert_eq!(
+            command_for(home, "bash", "default", Step::Status).unwrap_err(),
+            "not something omher runs"
+        );
+        assert_eq!(
+            command_for(home, "claude", "../x", Step::Status).unwrap_err(),
+            "bad account id"
+        );
     }
 
     #[test]
@@ -813,27 +1374,56 @@ mod tests {
             }
         );
         let out = serde_json::to_string(&s).unwrap();
-        for k in TOKEN_KEYS.iter().chain(["primaryApiKey", SECRET, "configDirectory", "orgId"].iter()) {
+        for k in TOKEN_KEYS
+            .iter()
+            .chain(["primaryApiKey", SECRET, "configDirectory", "orgId"].iter())
+        {
             assert!(!out.contains(k), "{k}");
         }
-        let signed_out = parse_claude_status(r#"{"loggedIn":false,"authMethod":"none","email":"x@y.z"}"#).unwrap();
+        let signed_out =
+            parse_claude_status(r#"{"loggedIn":false,"authMethod":"none","email":"x@y.z"}"#)
+                .unwrap();
         assert!(!signed_out.logged_in && signed_out.email.is_none());
         assert!(parse_claude_status("not json").is_none());
     }
 
     #[test]
     fn claude_login_expiry_is_kept_only_as_a_plain_time() {
-        let with = |v: &str| parse_claude_status(&format!(r#"{{"loggedIn":true,"loginExpiresAt":{v}}}"#)).unwrap().login_expires_at;
-        assert_eq!(with(r#""2026-12-07T05:24:39.079Z""#).as_deref(), Some("2026-12-07T05:24:39.079Z"));
-        assert_eq!(with(r#""2026-12-07T05:24:39Z""#).as_deref(), Some("2026-12-07T05:24:39Z"));
-        assert_eq!(with(r#""2026-12-07T14:24:39+09:00""#).as_deref(), Some("2026-12-07T14:24:39+09:00"));
-        assert_eq!(with(r#""2028-02-29T00:00:00Z""#).as_deref(), Some("2028-02-29T00:00:00Z"));
+        let with = |v: &str| {
+            parse_claude_status(&format!(r#"{{"loggedIn":true,"loginExpiresAt":{v}}}"#))
+                .unwrap()
+                .login_expires_at
+        };
+        assert_eq!(
+            with(r#""2026-12-07T05:24:39.079Z""#).as_deref(),
+            Some("2026-12-07T05:24:39.079Z")
+        );
+        assert_eq!(
+            with(r#""2026-12-07T05:24:39Z""#).as_deref(),
+            Some("2026-12-07T05:24:39Z")
+        );
+        assert_eq!(
+            with(r#""2026-12-07T14:24:39+09:00""#).as_deref(),
+            Some("2026-12-07T14:24:39+09:00")
+        );
+        assert_eq!(
+            with(r#""2028-02-29T00:00:00Z""#).as_deref(),
+            Some("2028-02-29T00:00:00Z")
+        );
         for leap in ["0000", "0004", "2000", "2024"] {
             let v = format!("{leap}-02-29T00:00:00Z");
-            assert_eq!(with(&format!("\"{v}\"")).as_deref(), Some(v.as_str()), "{v}");
+            assert_eq!(
+                with(&format!("\"{v}\"")).as_deref(),
+                Some(v.as_str()),
+                "{v}"
+            );
         }
         for not_leap in ["0001", "0099", "1900", "2100"] {
-            assert_eq!(with(&format!("\"{not_leap}-02-29T00:00:00Z\"")), None, "{not_leap}");
+            assert_eq!(
+                with(&format!("\"{not_leap}-02-29T00:00:00Z\"")),
+                None,
+                "{not_leap}"
+            );
         }
         // a secret, a wrong type, a nested token, a bad date or trailing text is dropped, never echoed
         for bad in [
@@ -847,25 +1437,36 @@ mod tests {
             format!(r#""2026-12-07T05:24:39Z{SECRET}""#),
             "null".to_string(),
         ] {
-            let s = parse_claude_status(&format!(r#"{{"loggedIn":true,"loginExpiresAt":{bad}}}"#)).unwrap();
+            let s = parse_claude_status(&format!(r#"{{"loggedIn":true,"loginExpiresAt":{bad}}}"#))
+                .unwrap();
             assert_eq!(s.login_expires_at, None, "{bad}");
             let out = serde_json::to_string(&s).unwrap();
-            assert!(!out.contains(SECRET) && !out.contains("access_token"), "{out}");
+            assert!(
+                !out.contains(SECRET) && !out.contains("access_token"),
+                "{out}"
+            );
         }
         // signed out: no expiry either
-        let out = parse_claude_status(r#"{"loggedIn":false,"loginExpiresAt":"2026-12-07T05:24:39Z"}"#).unwrap();
+        let out =
+            parse_claude_status(r#"{"loggedIn":false,"loginExpiresAt":"2026-12-07T05:24:39Z"}"#)
+                .unwrap();
         assert_eq!(out.login_expires_at, None);
     }
 
     #[test]
     fn codex_status_keeps_only_the_kind_of_login() {
-        let s = parse_codex_status(Some(0), "API key configured - sk-proj-***abcd\nsome notice\n");
+        let s = parse_codex_status(
+            Some(0),
+            "API key configured - sk-proj-***abcd\nsome notice\n",
+        );
         assert_eq!((s.logged_in, s.method.as_deref()), (true, Some("api_key")));
         assert!(!serde_json::to_string(&s).unwrap().contains("sk-"));
         let c = parse_codex_status(Some(0), "Logged in using ChatGPT\n");
         assert_eq!((c.logged_in, c.method.as_deref()), (true, Some("chatgpt")));
         assert!(!parse_codex_status(Some(1), "Not logged in\n").logged_in);
-        assert!(codex_has_login("Commands:\n  exec        Run Codex\n  login       Manage login\n"));
+        assert!(codex_has_login(
+            "Commands:\n  exec        Run Codex\n  login       Manage login\n"
+        ));
         assert!(!codex_has_login("Commands:\n  exec  Run\n"));
     }
 
@@ -881,10 +1482,18 @@ mod tests {
                 r#"{{"id_token":"{SECRET}.{round}","access_token":"{SECRET}","refresh_token":"{SECRET}","account_id":"a"}}"#
             );
             let body = match (rnd >> 8) % 5 {
-                0 => format!(r#"{{"OPENAI_API_KEY":"{SECRET}","auth_mode":"chatgpt","last_refresh":"2026-11-09T00:00:00Z","tokens":{tokens}}}"#),
-                1 => format!(r#"{{"tokens":{tokens},"auth_mode":"{SECRET}","last_refresh":"{SECRET}"}}"#),
-                2 => format!(r#"{{"auth_mode":{{"access_token":"{SECRET}"}},"last_refresh":{tokens},"tokens":{tokens}}}"#),
-                3 => format!(r#"{{"OPENAI_API_KEY":"{SECRET}","auth_mode":"apikey","tokens":null}}"#),
+                0 => format!(
+                    r#"{{"OPENAI_API_KEY":"{SECRET}","auth_mode":"chatgpt","last_refresh":"2026-11-09T00:00:00Z","tokens":{tokens}}}"#
+                ),
+                1 => format!(
+                    r#"{{"tokens":{tokens},"auth_mode":"{SECRET}","last_refresh":"{SECRET}"}}"#
+                ),
+                2 => format!(
+                    r#"{{"auth_mode":{{"access_token":"{SECRET}"}},"last_refresh":{tokens},"tokens":{tokens}}}"#
+                ),
+                3 => {
+                    format!(r#"{{"OPENAI_API_KEY":"{SECRET}","auth_mode":"apikey","tokens":null}}"#)
+                }
                 _ => format!(r#"[{tokens}]"#),
             };
             std::fs::write(&f, body).unwrap();
@@ -913,24 +1522,43 @@ mod tests {
         let dirs = search_dirs(&env, Os::Unix);
         assert_eq!(dirs[0], PathBuf::from("/usr/bin"));
         assert!(dirs.contains(&PathBuf::from("/Users/k/.local/bin")));
-        assert_eq!(dirs.iter().filter(|d| d.as_path() == Path::new("/opt/homebrew/bin")).count(), 1);
+        assert_eq!(
+            dirs.iter()
+                .filter(|d| d.as_path() == Path::new("/opt/homebrew/bin"))
+                .count(),
+            1
+        );
         let claude = PathBuf::from("/Users/k/.local/bin/claude");
-        assert_eq!(resolve("claude", &dirs, |p| p == claude, Os::Unix), Some(claude.clone()));
+        assert_eq!(
+            resolve("claude", &dirs, |p| p == claude, Os::Unix),
+            Some(claude.clone())
+        );
         // the ChatGPT app's bundled Codex comes after every install folder, so it counts only when it is the one
         let tail: Vec<PathBuf> = dirs[dirs.len() - 4..].to_vec();
         assert_eq!(tail, crate::sessions::app_bundle_cli_dirs(Some("/Users/k")));
-        assert_eq!(tail[0], PathBuf::from("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin"));
+        assert_eq!(
+            tail[0],
+            PathBuf::from("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin")
+        );
         assert_eq!(dirs[dirs.len() - 5], PathBuf::from("/usr/local/bin"));
         let bundled = tail[0].join("codex");
-        assert_eq!(resolve("codex", &dirs, |p| p == bundled, Os::Unix), Some(bundled.clone()));
+        assert_eq!(
+            resolve("codex", &dirs, |p| p == bundled, Os::Unix),
+            Some(bundled.clone())
+        );
         let wenv = |k: &str| match k {
             "PATH" => Some(r"C:\Windows".to_string()),
             "APPDATA" => Some(r"C:\Users\k\AppData\Roaming".to_string()),
             _ => None,
         };
         let wdirs = search_dirs(&wenv, Os::Windows);
-        let shim = Path::new(r"C:\Users\k\AppData\Roaming").join("npm").join("codex.cmd");
-        assert_eq!(resolve("codex", &wdirs, |p| p == shim, Os::Windows), Some(shim.clone()));
+        let shim = Path::new(r"C:\Users\k\AppData\Roaming")
+            .join("npm")
+            .join("codex.cmd");
+        assert_eq!(
+            resolve("codex", &wdirs, |p| p == shim, Os::Windows),
+            Some(shim.clone())
+        );
     }
 
     #[test]
@@ -950,9 +1578,20 @@ mod tests {
     fn logins_refuse_the_default_home_and_missing_folders() {
         let logins = Logins::new();
         let home = std::env::temp_dir().join(format!("omher-acct-login-{}", std::process::id()));
-        assert_eq!(logins.start(&home, "claude", "default", |_| {}).unwrap_err(), "bad account id");
-        assert_eq!(logins.start(&home, "claude", "work", |_| {}).unwrap_err(), "no such account folder");
-        assert_eq!(logins.start(&home, "bash", "work", |_| {}).unwrap_err(), "unknown cli");
+        assert_eq!(
+            logins
+                .start(&home, "claude", "default", |_| {})
+                .unwrap_err(),
+            "bad account id"
+        );
+        assert_eq!(
+            logins.start(&home, "claude", "work", |_| {}).unwrap_err(),
+            "no such account folder"
+        );
+        assert_eq!(
+            logins.start(&home, "bash", "work", |_| {}).unwrap_err(),
+            "unknown cli"
+        );
         assert_eq!(logins.count(), 0);
     }
 
@@ -962,12 +1601,20 @@ mod tests {
         let logins = Logins::new();
         let (tx, rx) = mpsc::channel();
         let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", "printf 'Opening browser\\nPaste code here > '; echo; sleep 30"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args([
+            "-c",
+            "printf 'Opening browser\\nPaste code here > '; echo; sleep 30",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
         let id = logins.spawn(cmd, move |e| tx.send(e).unwrap()).unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), LoginEvent::Line { text: "Opening browser".into() });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            LoginEvent::Line {
+                text: "Opening browser".into()
+            }
+        );
         assert_eq!(logins.count(), 1);
         logins.cancel(id);
         let exit = loop {
