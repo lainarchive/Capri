@@ -24,7 +24,7 @@ function useMedia(bot: string, path: string, kind: MediaKind): Loaded {
     readMedia(bot, path, kind === "file")
       .then(async (file) => {
         if (file.data_base64 && !file.too_big) {
-          const blob = await (await fetch(`data:${file.mime};base64,${file.data_base64}`)).blob();
+          const blob = mediaBlob(file.data_base64, file.mime);
           url = URL.createObjectURL(blob);
         }
         if (alive) setLoaded({ state: "ready", file, url });
@@ -37,6 +37,12 @@ function useMedia(bot: string, path: string, kind: MediaKind): Loaded {
     };
   }, [bot, path, kind, readMedia]);
   return loaded;
+}
+
+export function mediaBlob(data: string, mime: string): Blob {
+  const binary = atob(data);
+  const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+  return new Blob([bytes], { type: mime });
 }
 
 /** How a set of files lays out: one picture keeps its own shape (up to 420px); two or more pictures go in a
