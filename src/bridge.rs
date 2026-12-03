@@ -1709,7 +1709,9 @@ fn to_agent_run(run: &GraphRun, summary_only: bool) -> Value {
             "deps":node.deps,
             "layer":layers.get(&node.id).copied().unwrap_or(0),
             "state":match node.state.as_str() {
-                "running" | "done" | "failed" | "blocked" | "cancelled" => node.state.as_str(),
+            "running" | "done" | "failed" | "blocked" | "parked" | "cancelled" => {
+                node.state.as_str()
+            }
                 _ => "waiting"
             },
             "attempts":node.attempts.iter().map(|attempt| {
@@ -1908,11 +1910,11 @@ fn graph_kanban_task(run: &GraphRun, node: &GraphNode) -> Value {
         "running" if node.role == "verify" => "review",
         "running" => "running",
         "done" => "done",
-        "failed" | "blocked" => "blocked",
+        "failed" | "blocked" | "parked" => "blocked",
         "cancelled" => "archived",
         _ => "todo",
     };
-    let error = if matches!(node.state.as_str(), "failed" | "blocked") {
+    let error = if matches!(node.state.as_str(), "failed" | "blocked" | "parked") {
         node.attempts
             .iter()
             .rev()
@@ -4954,6 +4956,19 @@ mod tests {
                         summary: Some("Fixed".into()),
                         ..GraphNode::default()
                     },
+                    GraphNode {
+                        id: "waiting".into(),
+                        label: "Waiting".into(),
+                        state: "parked".into(),
+                        summary: Some("Needs you: Which greeting?".into()),
+                        attempts: vec![crate::store::GraphAttempt {
+                            n: 1,
+                            outcome: "blocked".into(),
+                            reason: Some("Needs you: Which greeting?".into()),
+                            ..crate::store::GraphAttempt::default()
+                        }],
+                        ..GraphNode::default()
+                    },
                 ],
                 ..GraphRun::default()
             });
@@ -4979,12 +4994,18 @@ mod tests {
         .expect("runs get");
         assert_eq!(detail["run"]["nodes"][1]["repairOf"], "base");
         assert_eq!(detail["run"]["nodes"][1]["layer"], 1);
+        assert_eq!(detail["run"]["nodes"][2]["state"], "parked");
         assert_eq!(detail["handoffs"]["base"], "Build the base");
         let tasks = dispatch(&state, &runtime, &sender, "kanban.list", &json!({"bot":"Bot"}))
             .await
             .expect("kanban list");
         assert_eq!(tasks["tasks"][0]["status"], "blocked");
         assert_eq!(tasks["tasks"][0]["id"], "run-id/base");
+        assert_eq!(tasks["tasks"][2]["status"], "blocked");
+        assert_eq!(
+            tasks["tasks"][2]["waiting"],
+            "Needs you: Which greeting?"
+        );
         let task = dispatch(
             &state,
             &runtime,

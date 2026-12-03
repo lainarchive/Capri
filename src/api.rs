@@ -4796,7 +4796,7 @@ fn merge_graph_state(run: &mut GraphRun, stored: &GraphRun) {
             }
         }
         if node.state == "running"
-            && stored_node.state == "blocked"
+            && stored_node.state == "parked"
             && stored_node
                 .summary
                 .as_deref()
@@ -5024,7 +5024,7 @@ async fn graph_node_waiting(
     let Some(node) = run.nodes.iter_mut().find(|node| node.id == node_id) else {
         return Err("Graph node not found.".into());
     };
-    node.state = "blocked".into();
+    node.state = "parked".into();
     node.summary = Some(waiting.clone());
     if let Some(attempt) = node.attempts.last_mut() {
         attempt.outcome = "blocked".into();
@@ -5239,7 +5239,7 @@ fn settle_graph_node(run: &mut GraphRun, node_id: &str, result: &GraphChildResul
 fn cancel_graph_nodes(run: &mut GraphRun) {
     let now = now_seconds();
     for node in &mut run.nodes {
-        if node.state == "running" || node.state == "waiting" {
+        if node.state == "running" || node.state == "waiting" || node.state == "parked" {
             node.state = "cancelled".into();
             node.summary = Some("Turn cancelled.".into());
             if let Some(attempt) = node.attempts.last_mut()
@@ -13433,7 +13433,7 @@ data: [DONE]
             nodes: vec![
                 GraphNode {
                     id: "waiting".into(),
-                    state: "blocked".into(),
+                    state: "parked".into(),
                     summary: Some(waiting_summary.into()),
                     attempts: vec![GraphAttempt {
                         n: 1,
@@ -13473,7 +13473,7 @@ data: [DONE]
             .expect("save sibling");
         let stored = store.state.lock().await;
         let waiting = &stored.runs[0].nodes[0];
-        assert_eq!(waiting.state, "blocked");
+        assert_eq!(waiting.state, "parked");
         assert_eq!(waiting.summary.as_deref(), Some(waiting_summary));
         assert_eq!(waiting.attempts[0].outcome, "blocked");
         assert_eq!(waiting.attempts[0].reason.as_deref(), Some(waiting_summary));
@@ -13629,7 +13629,7 @@ data: [DONE]
     }
 
     #[tokio::test]
-    async fn graph_child_forwards_questions_and_persists_blocked_then_running() {
+    async fn graph_parked_dependency_runs_after_resume() {
         let data = tempfile::tempdir().expect("graph data");
         let project = tempfile::tempdir().expect("graph project");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -13647,15 +13647,16 @@ data: [DONE]
                         if call > 0 {
                             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                         }
-                        let body = if call == 0 {
-                            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"ask-1\",\"type\":\"function\",\"function\":{\"name\":\"ask_user\",\"arguments\":\"{\\\"question\\\":\\\"Which greeting?\\\",\\\"choices\\\":[\\\"hello\\\"]}\"}}]}}]}\n\ndata: [DONE]\n\n"
-                        } else {
-                            "data: {\"choices\":[{\"delta\":{\"content\":\"The greeting is hello.\"}}]}\n\ndata: [DONE]\n\n"
+                        let content = match call {
+                            0 => "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"ask-1\",\"type\":\"function\",\"function\":{\"name\":\"ask_user\",\"arguments\":\"{\\\"question\\\":\\\"Which greeting?\\\",\\\"choices\\\":[\\\"hello\\\"]}\"}}]}}]}\n\ndata: [DONE]\n\n",
+                            1 => "data: {\"choices\":[{\"delta\":{\"content\":\"The greeting is hello.\"}}]}\n\ndata: [DONE]\n\n",
+                            2 => "data: {\"choices\":[{\"delta\":{\"content\":\"The dependent task is complete.\"}}]}\n\ndata: [DONE]\n\n",
+                            _ => "data: {\"choices\":[{\"delta\":{\"content\":\"VERDICT: PASS\"}}]}\n\ndata: [DONE]\n\n",
                         };
                         Response::builder()
                             .status(StatusCode::OK)
                             .header(header::CONTENT_TYPE, "text/event-stream")
-                            .body(Body::from(body))
+                            .body(Body::from(content))
                             .expect("fake provider response")
                     }
                 }
@@ -13672,43 +13673,9 @@ data: [DONE]
             provider_id: "mock".into(),
             model: "test-model".into(),
         }];
-        let mut parent = Thread::new("Parent".into(), Some(project_dir.clone()), route.clone());
+        let mut parent = Thread::new("Parent".into(), Some(project_dir.clone()), route);
         parent.id = "parent".into();
         parent.agent_id = Some("agent".into());
-        let mut child = Thread::new("Node: Question".into(), Some(project_dir.clone()), route);
-        child.id = "child".into();
-        child.agent_id = Some("agent".into());
-        child.parent_thread_id = Some(parent.id.clone());
-        child.mode = Mode::Build;
-        let now = now_seconds();
-        let run = GraphRun {
-            id: "run".into(),
-            agent_id: "agent".into(),
-            thread_id: parent.id.clone(),
-            title: "Graph".into(),
-            goal: "Answer the question".into(),
-            cwd: Some(project_dir),
-            check: None,
-            state: "running".into(),
-            nodes: vec![GraphNode {
-                id: "node".into(),
-                label: "Question".into(),
-                prompt: "Ask the user".into(),
-                role: "build".into(),
-                state: "running".into(),
-                attempts: vec![GraphAttempt {
-                    n: 1,
-                    outcome: "open".into(),
-                    started: Some(now),
-                    ..GraphAttempt::default()
-                }],
-                child_thread_id: Some(child.id.clone()),
-                ..GraphNode::default()
-            }],
-            started: now,
-            updated: now,
-            ended: None,
-        };
         {
             let mut stored = store.state.lock().await;
             stored.providers.push(Provider {
@@ -13724,21 +13691,34 @@ data: [DONE]
                 pool: None,
                 limits: None,
             });
-            stored.threads.extend([parent, child]);
-            stored.runs.push(run);
+            stored.threads.push(parent.clone());
             store.save(&stored).await.expect("persist graph state");
         }
         let state = AppState::test(store.clone());
         let (sender, mut receiver) = mpsc::unbounded_channel();
-        let task = tokio::spawn(run_graph_child(
-            state.clone(),
-            "run".into(),
-            "node".into(),
-            "child".into(),
-            "Ask the user".into(),
-            sender,
-            CancellationToken::new(),
-        ));
+        let parent_id = parent.id.clone();
+        let request = json!({
+            "title":"Greeting",
+            "goal":"Use the user's greeting choice",
+            "nodes":[
+                {"id":"ask","label":"Ask","prompt":"Ask which greeting to use.","deps":[]},
+                {"id":"dependent","label":"Dependent","prompt":"Complete after the greeting is chosen.","deps":["ask"]}
+            ]
+        });
+        let task_state = state.clone();
+        let task_parent = parent.clone();
+        let task_sender = sender.clone();
+        let task = tokio::spawn(async move {
+            let cancellation = CancellationToken::new();
+            run_plan_graph(
+                &task_state,
+                &task_parent,
+                &request,
+                &task_sender,
+                &cancellation,
+            )
+            .await
+        });
         let event = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 let frame = receiver.recv().await.expect("forwarded question");
@@ -13754,33 +13734,50 @@ data: [DONE]
         })
         .await
         .expect("question event");
-        assert_eq!(event["session"], "child");
+        let child_id = event["session"].as_str().expect("child session").to_owned();
         assert_eq!(event["question"], "Which greeting?");
         {
             let stored = store.state.lock().await;
-            let node = &stored.runs[0].nodes[0];
-            assert_eq!(node.state, "blocked");
+            let run = stored
+                .runs
+                .iter()
+                .find(|run| run.thread_id == parent_id)
+                .expect("persisted graph");
+            let node = run.nodes.iter().find(|node| node.id == "ask").expect("ask node");
+            let dependent = run
+                .nodes
+                .iter()
+                .find(|node| node.id == "dependent")
+                .expect("dependent node");
+            assert_eq!(node.state, "parked");
             assert_eq!(node.summary.as_deref(), Some("Needs you: Which greeting?"));
             assert_eq!(node.attempts[0].outcome, "blocked");
+            assert_eq!(dependent.state, "waiting");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
             let turn_id = node.attempts[0]
                 .turn_id
                 .as_deref()
                 .expect("graph child turn id");
             assert!(stored.threads.iter().any(|thread| {
-                thread.id == "child"
+                thread.id == child_id
                     && thread
                         .messages
                         .iter()
                         .any(|message| message.id == turn_id && message.role == "user")
             }));
         }
-        respond_bridge_clarification(&state, "child", "ask-1", "hello".into())
+        respond_bridge_clarification(&state, &child_id, "ask-1", "hello".into())
             .await
             .expect("answer question");
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
                 let stored = store.state.lock().await;
-                let node = &stored.runs[0].nodes[0];
+                let run = stored
+                    .runs
+                    .iter()
+                    .find(|run| run.thread_id == parent_id)
+                    .expect("persisted graph");
+                let node = run.nodes.iter().find(|node| node.id == "ask").expect("ask node");
                 if node.state == "running"
                     && node.summary.is_none()
                     && node.attempts[0].outcome == "open"
@@ -13792,10 +13789,27 @@ data: [DONE]
             }
         })
         .await
-        .expect("node resumed after answer");
-        let result = task.await.expect("graph child task");
-        assert!(result.ok);
-        assert_eq!(result.answer, "The greeting is hello.");
+            .expect("node resumed after answer");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+            .await
+            .expect("graph completion")
+            .expect("graph task")
+            .expect("graph result");
+        let result: Value = serde_json::from_str(&result).expect("graph JSON");
+        assert_eq!(result["state"], "done");
+        assert_eq!(result["verdict"], "PASS");
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        let stored = store.state.lock().await;
+        let run = stored
+            .runs
+            .iter()
+            .find(|run| run.thread_id == parent_id)
+            .expect("completed graph");
+        assert_eq!(run.nodes.iter().find(|node| node.id == "ask").unwrap().state, "done");
+        assert_eq!(
+            run.nodes.iter().find(|node| node.id == "dependent").unwrap().state,
+            "done"
+        );
         server.abort();
     }
 
