@@ -4921,10 +4921,67 @@ struct GraphChildResult {
     model: Option<String>,
 }
 
+async fn graph_node_waiting(
+    state: &AppState,
+    run_id: &str,
+    node_id: &str,
+    question: &str,
+) -> std::result::Result<(), String> {
+    let waiting = graph_summary(&format!("Needs you: {question}"));
+    let mut stored = state.store.state.lock().await;
+    let Some(run) = stored.runs.iter_mut().find(|run| run.id == run_id) else {
+        return Err("Graph run not found.".into());
+    };
+    let Some(node) = run.nodes.iter_mut().find(|node| node.id == node_id) else {
+        return Err("Graph node not found.".into());
+    };
+    node.state = "blocked".into();
+    node.summary = Some(waiting.clone());
+    if let Some(attempt) = node.attempts.last_mut() {
+        attempt.outcome = "blocked".into();
+        attempt.reason = Some(waiting);
+    }
+    run.updated = now_seconds();
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn graph_node_resumed(
+    state: &AppState,
+    run_id: &str,
+    node_id: &str,
+) -> std::result::Result<(), String> {
+    let mut stored = state.store.state.lock().await;
+    let Some(run) = stored.runs.iter_mut().find(|run| run.id == run_id) else {
+        return Err("Graph run not found.".into());
+    };
+    let Some(node) = run.nodes.iter_mut().find(|node| node.id == node_id) else {
+        return Err("Graph node not found.".into());
+    };
+    node.state = "running".into();
+    node.summary = None;
+    if let Some(attempt) = node.attempts.last_mut() {
+        attempt.outcome = "open".into();
+        attempt.reason = None;
+    }
+    run.updated = now_seconds();
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 fn run_graph_child(
     state: AppState,
+    run_id: String,
+    node_id: String,
     thread_id: String,
     prompt: String,
+    sender: UnboundedSender<String>,
     cancellation: CancellationToken,
 ) -> futures_util::future::BoxFuture<'static, GraphChildResult> {
     Box::pin(async move {
@@ -4955,6 +5012,8 @@ fn run_graph_child(
         };
         let mut answer = String::new();
         let mut ok = false;
+        let mut waiting_request = None;
+        let mut state_error = None;
         while let Some(frame) = receiver.recv().await {
             let data = frame
                 .trim()
@@ -4964,6 +5023,49 @@ fn run_graph_child(
                 continue;
             };
             match event.get("type").and_then(Value::as_str) {
+                Some("approval" | "clarify") => {
+                    let request_id = event
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let question = if event.get("type").and_then(Value::as_str) == Some("approval") {
+                        let name = event
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("requested action");
+                        event
+                            .get("args")
+                            .filter(|args| !args.is_null())
+                            .map_or_else(
+                                || format!("Allow {name}?"),
+                                |args| format!("Allow {name}: {args}?"),
+                            )
+                    } else {
+                        event
+                            .get("question")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Question requested.")
+                            .to_owned()
+                    };
+                    if let Err(error) =
+                        graph_node_waiting(&state, &run_id, &node_id, &question).await
+                    {
+                        state_error = Some(error);
+                    }
+                    waiting_request = Some(request_id);
+                    let mut forwarded = event;
+                    forwarded["session"] = json!(thread_id);
+                    emit(&sender, forwarded);
+                }
+                Some("tool_result")
+                    if event.get("id").and_then(Value::as_str) == waiting_request.as_deref() =>
+                {
+                    if let Err(error) = graph_node_resumed(&state, &run_id, &node_id).await {
+                        state_error = Some(error);
+                    }
+                    waiting_request = None;
+                }
                 Some("done" | "message") => {
                     if let Some(content) =
                         event.pointer("/message/content").and_then(Value::as_str)
@@ -4986,6 +5088,10 @@ fn run_graph_child(
         }
         if !ok && answer.is_empty() {
             answer = "Child thread ended without a completed response.".into();
+        }
+        if let Some(error) = state_error {
+            answer = format!("Could not update graph wait state: {error}");
+            ok = false;
         }
         let (provider_id, model) = {
             let stored = state.store.state.lock().await;
@@ -5108,8 +5214,11 @@ async fn run_graph_node(
     };
     let result = run_graph_child(
         state.clone(),
+        run.id.clone(),
+        node_id.to_owned(),
         child_id,
         prompt,
+        execution.sender.clone(),
         execution.cancellation.child_token(),
     )
     .await;
@@ -5307,9 +5416,20 @@ async fn run_plan_graph(
                 .ok_or_else(|| format!("Build node '{ready_id}' did not start."))?;
             let child_state = state.clone();
             let child_cancel = cancellation.child_token();
+            let child_run_id = run.id.clone();
+            let child_node_id = ready_id.clone();
+            let child_sender = sender.clone();
             joined.spawn(async move {
-                let result =
-                    run_graph_child(child_state, child_id, prompt, child_cancel).await;
+                let result = run_graph_child(
+                    child_state,
+                    child_run_id,
+                    child_node_id,
+                    child_id,
+                    prompt,
+                    child_sender,
+                    child_cancel,
+                )
+                .await;
                 (ready_id, result)
             });
         }
@@ -12926,6 +13046,166 @@ data: [DONE]
             Some("cancelled")
         );
         drop(stored);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn graph_child_forwards_questions_and_persists_blocked_then_running() {
+        let data = tempfile::tempdir().expect("graph data");
+        let project = tempfile::tempdir().expect("graph project");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake provider listener");
+        let address = listener.local_addr().expect("fake provider address");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fake = Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let calls = Arc::clone(&calls);
+                move |_body: Json<Value>| {
+                    let call = calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if call > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        }
+                        let body = if call == 0 {
+                            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"ask-1\",\"type\":\"function\",\"function\":{\"name\":\"ask_user\",\"arguments\":\"{\\\"question\\\":\\\"Which greeting?\\\",\\\"choices\\\":[\\\"hello\\\"]}\"}}]}}]}\n\ndata: [DONE]\n\n"
+                        } else {
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"The greeting is hello.\"}}]}\n\ndata: [DONE]\n\n"
+                        };
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(body))
+                            .expect("fake provider response")
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, fake)
+                .await
+                .expect("fake provider server");
+        });
+        let store = Store::open(data.path()).await.expect("store");
+        let project_dir = project.path().to_string_lossy().into_owned();
+        let route = vec![RouteEntry {
+            provider_id: "mock".into(),
+            model: "test-model".into(),
+        }];
+        let mut parent = Thread::new("Parent".into(), Some(project_dir.clone()), route.clone());
+        parent.id = "parent".into();
+        parent.agent_id = Some("agent".into());
+        let mut child = Thread::new("Node: Question".into(), Some(project_dir.clone()), route);
+        child.id = "child".into();
+        child.agent_id = Some("agent".into());
+        child.parent_thread_id = Some(parent.id.clone());
+        child.mode = Mode::Build;
+        let now = now_seconds();
+        let run = GraphRun {
+            id: "run".into(),
+            agent_id: "agent".into(),
+            thread_id: parent.id.clone(),
+            title: "Graph".into(),
+            goal: "Answer the question".into(),
+            cwd: Some(project_dir),
+            check: None,
+            state: "running".into(),
+            nodes: vec![GraphNode {
+                id: "node".into(),
+                label: "Question".into(),
+                prompt: "Ask the user".into(),
+                role: "build".into(),
+                state: "running".into(),
+                attempts: vec![GraphAttempt {
+                    n: 1,
+                    outcome: "open".into(),
+                    started: Some(now),
+                    ..GraphAttempt::default()
+                }],
+                child_thread_id: Some(child.id.clone()),
+                ..GraphNode::default()
+            }],
+            started: now,
+            updated: now,
+            ended: None,
+        };
+        {
+            let mut stored = store.state.lock().await;
+            stored.providers.push(Provider {
+                id: "mock".into(),
+                kind: ProviderKind::Openai,
+                name: "Mock".into(),
+                enabled: true,
+                base_url: Some(format!("http://{address}/v1")),
+                api_key: None,
+                models: vec!["test-model".into()],
+                prices: Default::default(),
+                cli: None,
+                pool: None,
+                limits: None,
+            });
+            stored.threads.extend([parent, child]);
+            stored.runs.push(run);
+            store.save(&stored).await.expect("persist graph state");
+        }
+        let state = AppState::test(store.clone());
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run_graph_child(
+            state.clone(),
+            "run".into(),
+            "node".into(),
+            "child".into(),
+            "Ask the user".into(),
+            sender,
+            CancellationToken::new(),
+        ));
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let frame = receiver.recv().await.expect("forwarded question");
+                let data = frame
+                    .trim()
+                    .strip_prefix("data: ")
+                    .map_or(frame.trim(), |data| data);
+                let event: Value = serde_json::from_str(data).expect("forwarded event JSON");
+                if event["type"] == "clarify" {
+                    break event;
+                }
+            }
+        })
+        .await
+        .expect("question event");
+        assert_eq!(event["session"], "child");
+        assert_eq!(event["question"], "Which greeting?");
+        {
+            let stored = store.state.lock().await;
+            let node = &stored.runs[0].nodes[0];
+            assert_eq!(node.state, "blocked");
+            assert_eq!(node.summary.as_deref(), Some("Needs you: Which greeting?"));
+            assert_eq!(node.attempts[0].outcome, "blocked");
+        }
+        respond_bridge_clarification(&state, "child", "ask-1", "hello".into())
+            .await
+            .expect("answer question");
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let stored = store.state.lock().await;
+                let node = &stored.runs[0].nodes[0];
+                if node.state == "running"
+                    && node.summary.is_none()
+                    && node.attempts[0].outcome == "open"
+                {
+                    break;
+                }
+                drop(stored);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("node resumed after answer");
+        let result = task.await.expect("graph child task");
+        assert!(result.ok);
+        assert_eq!(result.answer, "The greeting is hello.");
         server.abort();
     }
 

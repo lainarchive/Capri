@@ -956,7 +956,7 @@ async fn run_turns(
                     }
                     if event.get("event").and_then(Value::as_str) == Some("thread.run") {
                         event["thread"] = json!(pending.thread_id);
-                    } else if !is_main {
+                    } else if !is_main && event.get("session").is_none() {
                         event["session"] = json!(pending.thread_id);
                     }
                     ended |= event.get("event").and_then(Value::as_str) == Some("turn.end");
@@ -4282,7 +4282,13 @@ fn translate_core_event(
     tool_names: &mut HashMap<String, String>,
 ) -> Vec<Value> {
     let text = |key: &str| source.get(key).and_then(Value::as_str).unwrap_or("");
-    let event = |name: &str| json!({"event":name,"bot":bot});
+    let event = |name: &str| {
+        let mut value = json!({"event":name,"bot":bot});
+        if let Some(session) = source.get("session") {
+            value["session"] = session.clone();
+        }
+        value
+    };
     match text("type") {
         "user" => {
             let message = source.get("message").cloned().unwrap_or(Value::Null);
@@ -6626,6 +6632,25 @@ mod tests {
     #[test]
     fn core_events_translate_to_chat_events() {
         let mut tool_names = HashMap::new();
+        assert_eq!(
+            translate_core_event(
+                "capri",
+                &json!({"type":"clarify","id":"ask","question":"Which?","session":"child"}),
+                &mut tool_names
+            ),
+            vec![json!({
+                "event":"clarify.request","bot":"capri","request_id":"ask",
+                "question":"Which?","session":"child","timeout_s":600
+            })]
+        );
+        assert_eq!(
+            translate_core_event(
+                "capri",
+                &json!({"type":"approval","id":"command","name":"run_command","session":"child"}),
+                &mut tool_names
+            )[0]["session"],
+            "child"
+        );
         assert_eq!(
             translate_core_event(
                 "capri",
