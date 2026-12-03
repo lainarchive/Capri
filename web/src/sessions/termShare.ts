@@ -1,7 +1,7 @@
 // Bots and TERMINALS sessions. While a TERMINALS session is listed, Capri keeps a small status file for it that a bot
 // holding its link can read (`~/.omher/terminals/<link id>.json` on Unix, `%APPDATA%/Capri/terminals/<link id>.json`
 // on Windows, written by the shell, desktop/src/term_share.rs):
-// its title, CLI, folder, state, start time and last printed line. A bot asks to type into the session by putting a
+// its title, CLI, folder, state, start time and bounded recent output. A bot asks to type into the session by putting a
 // request in the session's inbox (the OMH tool `omh_omher_terminal`). The shell checks every inbox file (bounded and
 // plain, never a link or reparse point; Unix also checks owner and mode) and hands the page the request; the page shows it as a card
 // on the session ("<bot> wants to type into <title>"), with Deny and Allow once. Only Allow types it, through the
@@ -37,6 +37,7 @@ export interface ShareStatus {
   /** ms since the epoch */
   started: number;
   lastLine: string;
+  lastLines: string[];
   /** `waiting` on what, when its Claude Code or Codex says (agentState.ts): an approval or an answer. Never the
    *  command or the dialog's text. */
   wait?: WaitKind;
@@ -63,6 +64,7 @@ export interface ShareRequest {
   prompt: string;
   from: string;
   session: string;
+  why?: string;
 }
 
 /** A request waiting on the person: the session it is for and a key of its own. */
@@ -182,6 +184,7 @@ export function statusOf(rec: SessionRec, agents: Parameters<typeof termFallback
     state,
     started: rec.startedAt,
     lastLine: act.lastLine || act.oscTitle || "",
+    lastLines: [...(act.lastLines ?? [])],
     ...(state === "waiting" && needsYou(st) ? { wait: st!.wait } : {}),
   };
 }

@@ -43,6 +43,7 @@ function ShareCard({ r, title, live, first }: { r: PendingRequest; title: string
   return (
     <div ref={ref} className="card tshare-card" role="alertdialog" aria-label={t("tshare.wants", { bot: r.from || "?", title })} data-testid="term-share-card" data-request={r.id}>
       <div className="card-title">{tx("tshare.wants", { bot: r.from || "?", title: <span lang={koText(title)}>{title}</span> })}</div>
+      {r.why && <div className="card-note" data-testid="term-share-why"><strong>Why:</strong> {r.why}</div>}
       <pre ref={pre} className={`card-cmd${all ? " tshare-all" : ""}`} data-testid="term-share-prompt" onScroll={onScroll}>
         {r.prompt}
       </pre>

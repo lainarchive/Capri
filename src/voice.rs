@@ -57,6 +57,7 @@ pub async fn transcribe(
 ) -> Result<Value> {
     let audio = decode_audio(data_base64, mime)?;
     let (provider, model) = configured_provider(store).await?;
+    let api_key = provider::resolved_api_key(&provider);
     let base = provider
         .base_url
         .as_deref()
@@ -75,7 +76,7 @@ pub async fn transcribe(
         .post(url)
         .timeout(Duration::from_secs(90))
         .multipart(form);
-    if let Some(key) = provider.api_key.as_deref() {
+    if let Some(key) = api_key.as_deref() {
         request = request.bearer_auth(key);
     }
     let host = base
@@ -102,7 +103,7 @@ pub async fn transcribe(
         return Err(provider::upstream_error(
             status.as_u16(),
             &body,
-            provider.api_key.as_deref(),
+            api_key.as_deref(),
         ));
     }
     let result: Value = serde_json::from_slice(&body)?;

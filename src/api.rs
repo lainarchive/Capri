@@ -3704,6 +3704,9 @@ enum BuiltinTool {
     PluginManager,
     Delegate,
     PlanGraph,
+    TerminalList,
+    TerminalRead,
+    TerminalSend,
     UpdateTodos,
     Browser,
 }
@@ -3958,6 +3961,36 @@ async fn agent_toolset(
             ToolTarget::Builtin(BuiltinTool::Delegate),
         );
         toolset.definitions.push(delegate);
+        for (tool, name, description, input_schema) in [
+            (
+                BuiltinTool::TerminalList,
+                "terminal_list",
+                "List only terminals currently shared with Capri, including their last published activity.",
+                json!({"type":"object","properties":{},"additionalProperties":false}),
+            ),
+            (
+                BuiltinTool::TerminalRead,
+                "terminal_read",
+                "Read bounded recent output from a shared terminal. Unshared terminals are unavailable.",
+                json!({"type":"object","properties":{"id":{"type":"string"},"lines":{"type":"integer","minimum":1,"maximum":200}},"required":["id"],"additionalProperties":false}),
+            ),
+            (
+                BuiltinTool::TerminalSend,
+                "terminal_send",
+                "Queue a bounded prompt for a shared terminal. This only creates a request card; the user must press Allow before anything is typed, and delivery waits until the CLI is ready.",
+                json!({"type":"object","properties":{"id":{"type":"string"},"text":{"type":"string","minLength":1,"maxLength":4000},"why":{"type":"string","minLength":1,"maxLength":500}},"required":["id","text","why"],"additionalProperties":false}),
+            ),
+        ] {
+            let definition = provider::ProviderTool {
+                name: name.into(),
+                description: description.into(),
+                input_schema,
+            };
+            toolset
+                .targets
+                .insert(name.into(), ToolTarget::Builtin(tool));
+            toolset.definitions.push(definition);
+        }
         let lanes = state.store.state.lock().await.lanes.clone();
         let lane_description = ["quick", "deep", "visual", "review"]
             .iter()
@@ -4280,6 +4313,9 @@ fn needs_approval(
                     | BuiltinTool::AskUser
                     | BuiltinTool::LoadSkill
                     | BuiltinTool::Delegate
+                    | BuiltinTool::TerminalList
+                    | BuiltinTool::TerminalRead
+                    | BuiltinTool::TerminalSend
                     | BuiltinTool::UpdateTodos
             )
         ),
@@ -5389,6 +5425,59 @@ async fn graph_check_output(
     }
 }
 
+fn run_terminal_tool(tool: BuiltinTool, args: &Value, thread: &Thread) -> mcp::ToolResult {
+    let result = (|| -> std::result::Result<String, String> {
+        let data_dir = crate::terminal_share::data_dir()?;
+        match tool {
+            BuiltinTool::TerminalList => {
+                let terminals = crate::terminal_share::list(&data_dir)?;
+                serde_json::to_string(&terminals)
+                    .map_err(|_| "Terminal list could not be encoded.".into())
+            }
+            BuiltinTool::TerminalRead => {
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "A terminal id is required.".to_string())?;
+                let lines = if let Some(value) = args.get("lines") {
+                    value
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| "lines must be an integer between 1 and 200.".to_string())?
+                } else {
+                    crate::terminal_share::READ_LINES_MAX
+                };
+                let output = crate::terminal_share::read(&data_dir, id, lines)?;
+                serde_json::to_string(&output)
+                    .map_err(|_| "Terminal output could not be encoded.".into())
+            }
+            BuiltinTool::TerminalSend => {
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "A terminal id is required.".to_string())?;
+                let text = args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Terminal request text is required.".to_string())?;
+                let why = args
+                    .get("why")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "A reason is required.".to_string())?;
+                let request_id =
+                    crate::terminal_share::send(&data_dir, id, text, why, &thread.id)?;
+                serde_json::to_string(&json!({"queued":true,"request_id":request_id}))
+                    .map_err(|_| "Terminal request could not be encoded.".into())
+            }
+            _ => Err("This is not a terminal tool.".into()),
+        }
+    })();
+    result.map_or_else(
+        |output| mcp::ToolResult { ok: false, output },
+        |output| mcp::ToolResult { ok: true, output },
+    )
+}
+
 async fn run_plan_graph(
     state: &AppState,
     parent: &Thread,
@@ -6116,6 +6205,9 @@ async fn run_builtin(
             BuiltinTool::PluginManager
             | BuiltinTool::Delegate
             | BuiltinTool::PlanGraph
+            | BuiltinTool::TerminalList
+            | BuiltinTool::TerminalRead
+            | BuiltinTool::TerminalSend
             | BuiltinTool::UpdateTodos => Err(
                 Error::Invalid("This tool requires an active chat turn.".into()),
             ),
@@ -6483,7 +6575,8 @@ async fn execute_agent_tool(
         Some(target) => Some(target.clone()),
         None => None,
     };
-    let mut safe_args = redact_tool_args(&call.arguments, provider.api_key.as_deref());
+    let api_key = provider::resolved_api_key(provider);
+    let mut safe_args = redact_tool_args(&call.arguments, api_key.as_deref());
     if matches!(target, Some(ToolTarget::Builtin(BuiltinTool::Browser)))
         && let Some(command) = call
             .arguments
@@ -6604,6 +6697,27 @@ async fn execute_agent_tool(
         execution.tools_ran = true;
         let result = run_delegate(state, thread, &call.arguments, sender, cancellation).await;
         let (ok, output) = result.map_or_else(|output| (false, output), |output| (true, output));
+        emit(
+            sender,
+            json!({"type":"tool_result","id":call.id,"ok":ok,"output":output}),
+        );
+        execution.tools.push(ToolRun {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            args: safe_args,
+            ok,
+            output: output.clone(),
+        });
+        return (ok, output, false);
+    }
+    if let Some(ToolTarget::Builtin(tool)) = target.as_ref()
+        && matches!(
+            *tool,
+            BuiltinTool::TerminalList | BuiltinTool::TerminalRead | BuiltinTool::TerminalSend
+        )
+    {
+        execution.tools_ran = true;
+        let mcp::ToolResult { ok, output } = run_terminal_tool(*tool, &call.arguments, thread);
         emit(
             sender,
             json!({"type":"tool_result","id":call.id,"ok":ok,"output":output}),
@@ -13878,6 +13992,9 @@ data: [DONE]
         );
         assert!(!build.targets.contains_key("plugin_manager"));
         assert!(build.targets.contains_key("load_skill"));
+        assert!(build.targets.contains_key("terminal_list"));
+        assert!(build.targets.contains_key("terminal_read"));
+        assert!(build.targets.contains_key("terminal_send"));
         let prompt = agent_system_prompt(
             &state,
             &Thread::new("Thread".into(), Some(project_dir.clone()), Vec::new()),
@@ -13925,6 +14042,9 @@ data: [DONE]
         assert!(!plan.targets.contains_key("plugin__word-count__count_words"));
         assert!(!plan.targets.contains_key("plugin_manager"));
         assert!(plan.targets.contains_key("load_skill"));
+        assert!(!plan.targets.contains_key("terminal_list"));
+        assert!(!plan.targets.contains_key("terminal_read"));
+        assert!(!plan.targets.contains_key("terminal_send"));
 
         let mut creator_notes = Vec::new();
         let creator = agent_toolset(
@@ -13935,6 +14055,9 @@ data: [DONE]
         )
         .await;
         assert!(creator.targets.contains_key("plugin_manager"));
+        assert!(creator.targets.contains_key("terminal_list"));
+        assert!(creator.targets.contains_key("terminal_read"));
+        assert!(creator.targets.contains_key("terminal_send"));
         assert!(
             creator
                 .targets

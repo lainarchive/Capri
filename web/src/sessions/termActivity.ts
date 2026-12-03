@@ -1,6 +1,6 @@
 // What a terminal's output says about it, per session: when output last flowed (`lastOut`), whether that output
-// means work (its `beats` and the person's last key, `keyAt`: workSignal.ts), the last line its screen shows with text
-// (`lastLine`) and the title it set (`oscTitle`). These change while a program prints, hidden or not,
+// means work (its `beats` and the person's last key, `keyAt`: workSignal.ts), its recent lines and title (`lastLine`,
+// `lastLines`, `oscTitle`). These change while a program prints, hidden or not,
 // so they live here and not in the sessions list: a change notifies the one session's readers (its TERMINALS row,
 // its collapsed folder's spinner) and never re-renders the list or its other rows.
 import { useEffect, useState } from "react";
@@ -19,6 +19,8 @@ export interface TermAct {
   enterAt?: number;
   /** The last line the terminal shows with text on it (read from its own screen, throttled): the card's second line. */
   lastLine?: string;
+  /** Bounded recent terminal output, oldest first. */
+  lastLines?: readonly string[];
   /** The window title the program set (OSC 0/2), when it set one: the second line while nothing is printed yet. */
   oscTitle?: string;
   /** The folder its shell last reported (OSC 7), when it reported one: the row's folder, which the start folder was. */
@@ -66,6 +68,25 @@ export function createTermActivity() {
 }
 
 export type TermActivityStore = ReturnType<typeof createTermActivity>;
+
+export function recentTerminalLines(buffer: {
+  length: number;
+  getLine(index: number): { translateToString(trimRight?: boolean): string } | undefined;
+}): string[] {
+  const encoder = new TextEncoder();
+  const lines: string[] = [];
+  const start = Math.max(0, buffer.length - 200);
+  for (let i = buffer.length - 1; i >= start; i--) {
+    const line = Array.from(buffer.getLine(i)?.translateToString(true) ?? "")
+      .slice(0, 200)
+      .join("");
+    if (!line.trim() && lines.length === 0) continue;
+    const next = [...lines, line];
+    if (encoder.encode(JSON.stringify(next)).length > 8 * 1024) break;
+    lines.push(line);
+  }
+  return lines.reverse();
+}
 
 /** The app's one store (session ids are unique for the page's life). */
 export const termActs: TermActivityStore = createTermActivity();

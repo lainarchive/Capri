@@ -1149,21 +1149,7 @@ async fn term_share_write(link: String, status: term_share::Status) -> Result<()
 }
 
 fn term_share_data_dir() -> Result<std::path::PathBuf, String> {
-    #[cfg(windows)]
-    {
-        let appdata = std::env::var_os("APPDATA")
-            .filter(|path| !path.is_empty())
-            .map(std::path::PathBuf::from)
-            .ok_or_else(|| "no per-user app-data folder".to_string())?;
-        if !appdata.is_absolute() {
-            return Err("the per-user app-data folder is not absolute".into());
-        }
-        Ok(appdata.join("Capri"))
-    }
-    #[cfg(not(windows))]
-    {
-        user_home()
-    }
+    capri::terminal_share::data_dir()
 }
 
 #[tauri::command]

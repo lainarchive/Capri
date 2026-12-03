@@ -456,6 +456,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "httpdate",
+ "libc",
  "reqwest 0.12.28",
  "rmcp",
  "serde",

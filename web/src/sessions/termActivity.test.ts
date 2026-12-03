@@ -1,9 +1,27 @@
 import { describe, expect, it } from "vitest";
 import { ageOf } from "./SessionsSection";
 import { NEWEST_MS, type Beat } from "./workSignal";
-import { ageBucket, ageChangeAt, createTermActivity, faceKey, flowing, nextBusySince, nextFaceAt } from "./termActivity";
+import { ageBucket, ageChangeAt, createTermActivity, faceKey, flowing, nextBusySince, nextFaceAt, recentTerminalLines } from "./termActivity";
 
 describe("termActivity store", () => {
+  it("keeps only a bounded recent terminal-output snapshot", () => {
+    const source = Array.from({ length: 250 }, (_, i) => `line-${i}`);
+    const buffer = {
+      length: source.length,
+      getLine: (index: number) => ({ translateToString: () => source[index]! }),
+    };
+    const lines = recentTerminalLines(buffer);
+    expect(lines).toEqual(source.slice(-200));
+
+    const wide = Array.from({ length: 200 }, () => "😀".repeat(200));
+    const bounded = recentTerminalLines({
+      length: wide.length,
+      getLine: (index: number) => ({ translateToString: () => wide[index]! }),
+    });
+    expect(bounded.every((line) => [...line].length <= 200)).toBe(true);
+    expect(new TextEncoder().encode(JSON.stringify(bounded)).length).toBeLessThanOrEqual(8 * 1024);
+  });
+
   it("notifies only the session that changed", () => {
     const s = createTermActivity();
     const heard: string[] = [];

@@ -4,14 +4,14 @@
 //! `<home>/.omher/terminals/<link id>.json` on Unix and `%APPDATA%\\Capri\\terminals\\<link id>.json` on Windows. Unix
 //! files are owner-only (0600), in an owner-only folder (0700); Windows files inherit their per-user data folder's ACLs.
 //! It holds the session's
-//! title, its CLI, its folder (`~`-relative), its state (working, news, waiting, done, ended; news: it rang or reported done and the person has not looked yet), when it started, the last line
-//! it printed (one line, at most [`LINE_MAX`] characters, the row's second line) and when the file was written. Nothing
-//! else of the terminal is written there. The file goes when the session is closed, the files of sessions no longer
+//! title, its CLI, its folder (`~`-relative), its state (working, news, waiting, done, ended; news: it rang or reported done and the person has not looked yet), when it started, its last line, and a bounded recent output tail
+//! (at most [`READ_LINES_MAX`] lines of at most [`LINE_MAX`] characters) and when the file was written. Nothing else
+//! of the terminal is written there. The file goes when the session is closed, the files of sessions no longer
 //! listed go when omher starts, and every one goes when omher quits.
 //!
 //! Next to it sits the session's inbox, `<link id>.inbox/`, made with the status file (0700 on Unix, inherited ACLs
 //! on Windows). A bot (the OMH tool `omh_omher_terminal`) asks to type a prompt by putting one JSON file there:
-//! `{"prompt", "from", "session"}`. Capri reads an inbox file only when it is a bounded plain file, never a link or
+//! `{"prompt", "from", "session", "why"}`. Capri reads an inbox file only when it is a bounded plain file, never a link or
 //! reparse point; Unix also checks that it is owned by this user and mode 0600. Every file it looks at is removed,
 //! taken or refused. The prompt comes back with control characters and invisible format
 //! characters (bidirectional overrides, zero-width characters: rule 45's rule) taken out (a newline stays). Nothing here
@@ -38,6 +38,10 @@ pub const TITLE_MAX: usize = 120;
 pub const REQUEST_MAX: u64 = 16 * 1024;
 /// Characters kept of the asking bot's name.
 pub const FROM_MAX: usize = 64;
+/// Bytes a status file may have.
+pub const STATUS_MAX: usize = 16 * 1024;
+/// Recent output lines retained for a shared terminal.
+pub const READ_LINES_MAX: usize = 200;
 /// Inbox files looked at per call (the rest wait for the next look).
 pub const TAKE_MAX: usize = 16;
 /// The states a status file may say.
@@ -66,14 +70,7 @@ pub const WAITS: [&str; 2] = ["permission", "question"];
 
 /// The terminal-share directory under the user's home on Unix or app-data directory on Windows.
 pub fn root(data_dir: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        data_dir.join("terminals")
-    }
-    #[cfg(not(windows))]
-    {
-        data_dir.join(".omher").join("terminals")
-    }
+    capri::terminal_share::root(data_dir)
 }
 
 /// A link id: 10 characters of lowercase base32 (term_link.rs takes links the same way).
@@ -93,6 +90,9 @@ pub struct Status {
     pub started: f64,
     #[serde(default)]
     pub last_line: String,
+    /// Recent output lines, oldest first.
+    #[serde(default)]
+    pub last_lines: Vec<String>,
     /// `waiting` only: what for ([`WAITS`]).
     #[serde(default)]
     pub wait: Option<String>,
@@ -143,6 +143,9 @@ pub struct StatusFile {
     /// seconds since the epoch
     pub started: u64,
     pub last_line: String,
+    /// Recent output lines, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_lines: Vec<String>,
     /// seconds since the epoch
     pub updated_at: u64,
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -161,6 +164,8 @@ pub struct Request {
     pub prompt: String,
     pub from: String,
     pub session: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub why: String,
 }
 
 fn now_s() -> u64 {
@@ -179,7 +184,9 @@ pub fn format_char(c: char) -> bool {
 
 /// Control characters out (C0, DEL, C1) and invisible format characters out, a newline kept.
 pub fn clean_prompt(s: &str) -> String {
-    s.chars().filter(|&c| c == '\n' || !(c.is_control() || format_char(c))).collect()
+    s.chars()
+        .filter(|&c| c == '\n' || !(c.is_control() || format_char(c)))
+        .collect()
 }
 
 /// One line: control characters and runs of white space made one space, trimmed, at most `max` characters.
@@ -212,88 +219,7 @@ pub fn tilde(cwd: &str, home: &Path) -> String {
 
 /// Refuse links on Unix and paths outside the per-user data directory or reparse points on Windows.
 fn no_links(data_dir: &Path, more: &[&Path]) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let root = root(data_dir);
-        for path in [data_dir, root.as_path()].into_iter().chain(more.iter().copied()) {
-            windows_path(data_dir, path)?;
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let omher = data_dir.join(".omher");
-        let root = root(data_dir);
-        for path in [omher.as_path(), root.as_path()].into_iter().chain(more.iter().copied()) {
-            if path.is_symlink() {
-                return Err(format!("{} is a link", path.display()));
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn windows_path(data_dir: &Path, path: &Path) -> Result<(), String> {
-    use std::path::Component;
-
-    if !data_dir.is_absolute()
-        || !path.is_absolute()
-        || path.strip_prefix(data_dir).is_err()
-        || data_dir.components().chain(path.components()).any(|c| c == Component::ParentDir)
-    {
-        return Err(format!("{} is outside {}", path.display(), data_dir.display()));
-    }
-
-    let mut current = data_dir.to_path_buf();
-    for component in path.strip_prefix(data_dir).map_err(|e| e.to_string())?.components() {
-        if !matches!(component, Component::Normal(_)) {
-            return Err(format!("{} is outside {}", path.display(), data_dir.display()));
-        }
-        current.push(component);
-        check_windows_component(&current)?;
-    }
-    check_windows_component(data_dir)?;
-
-    let base = canonicalize_missing(data_dir)?;
-    let resolved = canonicalize_missing(path)?;
-    if !resolved.starts_with(&base) {
-        return Err(format!("{} resolves outside {}", path.display(), data_dir.display()));
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn check_windows_component(path: &Path) -> Result<(), String> {
-    use std::os::windows::fs::MetadataExt;
-
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => Err(format!("{} is a reparse point", path.display())),
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.to_string()),
-    }
-}
-
-#[cfg(windows)]
-fn canonicalize_missing(path: &Path) -> Result<PathBuf, String> {
-    let mut current = path;
-    let mut missing = Vec::new();
-    loop {
-        match fs::canonicalize(current) {
-            Ok(mut resolved) => {
-                for component in missing.iter().rev() {
-                    resolved.push(component);
-                }
-                return Ok(resolved);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let name = current.file_name().ok_or_else(|| error.to_string())?;
-                missing.push(name.to_os_string());
-                current = current.parent().ok_or_else(|| error.to_string())?;
-            }
-            Err(error) => return Err(error.to_string()),
-        }
-    }
+    capri::terminal_share::validate_paths(data_dir, more)
 }
 
 #[cfg(unix)]
@@ -336,17 +262,34 @@ pub fn status_file(id: &str, s: &Status, home: &Path, now: u64) -> Result<Status
         folder: one_line(&tilde(&s.cwd, home), 400),
         state: s.state.clone(),
         started,
-        last_line: one_line(&s.last_line, LINE_MAX),
+        last_line: one_line(&clean_prompt(&s.last_line), LINE_MAX),
+        last_lines: bounded_output_lines(&s.last_lines)?,
         updated_at: now,
         last_request: s.request.as_ref().and_then(last_request),
         wait: s.wait.clone(),
     })
 }
 
+fn bounded_output_lines(lines: &[String]) -> Result<Vec<String>, String> {
+    let mut output = Vec::new();
+    for line in lines.iter().rev().take(READ_LINES_MAX) {
+        output.push(one_line(&clean_prompt(line), LINE_MAX));
+        if serde_json::to_vec(&output).map_err(|e| e.to_string())?.len() > STATUS_MAX / 2 {
+            output.pop();
+            break;
+        }
+    }
+    output.reverse();
+    Ok(output)
+}
+
 /// Write session `id`'s status file (replacing the last one) and make its inbox.
 pub fn write(home: &Path, data_dir: &Path, id: &str, s: &Status) -> Result<(), String> {
     let file = file_of(data_dir, id)?;
     let body = serde_json::to_vec_pretty(&status_file(id, s, home, now_s())?).map_err(|e| e.to_string())?;
+    if body.len() > STATUS_MAX {
+        return Err("terminal status exceeds the size limit".into());
+    }
     let inbox = inbox_of(data_dir, id);
     no_links(data_dir, &[&file, &inbox])?;
     fs::create_dir_all(root(data_dir)).map_err(|e| e.to_string())?;
@@ -492,8 +435,9 @@ pub fn read_request(data_dir: &Path, link: &str, p: &Path) -> Result<Request, Re
         return Err(Refused::NoPrompt);
     }
     let from = one_line(&field("from"), FROM_MAX);
+    let why = one_line(&clean_prompt(&field("why")), capri::terminal_share::WHY_MAX);
     let id = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    Ok(Request { id, link: link.to_string(), prompt, from, session: one_line(&field("session"), 120) })
+    Ok(Request { id, link: link.to_string(), prompt, from, session: one_line(&field("session"), 120), why })
 }
 
 /// The inbox folder of `id` when it is the user's own plain folder.
@@ -547,6 +491,43 @@ pub fn take(data_dir: &Path, links: &[String]) -> (Vec<Request>, Vec<(String, Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn core_reader_shares_the_desktop_format_and_limits() {
+        assert_eq!(capri::terminal_share::LINE_MAX, LINE_MAX);
+        assert_eq!(capri::terminal_share::TITLE_MAX, TITLE_MAX);
+        assert_eq!(capri::terminal_share::FROM_MAX, FROM_MAX);
+        assert_eq!(capri::terminal_share::REQUEST_MAX as u64, REQUEST_MAX);
+        assert_eq!(capri::terminal_share::REQUEST_ID_MAX, REQUEST_ID_MAX);
+        assert_eq!(capri::terminal_share::STATUS_MAX, STATUS_MAX);
+        assert_eq!(capri::terminal_share::READ_LINES_MAX, READ_LINES_MAX);
+        let data_dir = home("core-format");
+        let home = home("core-format-home");
+        write(&home, &data_dir, "abcdefgh23", &st(&home)).unwrap();
+        let listed = capri::terminal_share::list(&data_dir).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "abcdefgh23");
+        assert_eq!(
+            capri::terminal_share::read(&data_dir, "abcdefgh23", 2).unwrap().lines,
+            vec!["starting tests".to_owned(), "Running tests".to_owned()]
+        );
+        let request_id = capri::terminal_share::send(
+            &data_dir,
+            "abcdefgh23",
+            "run tests",
+            "verify the patch",
+            "thread-1",
+        )
+        .unwrap();
+        let (requests, refused) = take(&data_dir, &["abcdefgh23".into()]);
+        assert!(refused.is_empty());
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].id, request_id);
+        assert_eq!(requests[0].prompt, "run tests");
+        assert_eq!(requests[0].why, "verify the patch");
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&home);
+    }
 
     /// Windows inherits its per-user app-data ACLs and keeps both status and inbox beneath the supplied data directory.
     #[cfg(windows)]
@@ -632,6 +613,7 @@ mod tests {
             state: "working".into(),
             started: 1_700_000_000_000.0,
             last_line: format!("Running tests\x1b[0m {}", "x".repeat(400)),
+            last_lines: vec!["starting tests".into(), "Running tests".into()],
             request: None,
             wait: None,
         }
@@ -684,12 +666,13 @@ mod tests {
             state: "waiting".into(),
             started: 1e15,
             last_line: wide.clone(),
+            last_lines: vec![wide.clone(); READ_LINES_MAX],
             wait: Some("permission".into()),
             request: Some(note(&"a".repeat(REQUEST_ID_MAX), "refused", "write_failed")),
         };
         let body = serde_json::to_vec_pretty(&status_file("abcdefgh23", &s, h, u64::MAX).unwrap()).unwrap();
         // the OMH tool reads at most 16 KB of it (omher_terminal_tool.py STATUS_MAX)
-        assert!(body.len() < 4 * 1024, "{}", body.len());
+        assert!(body.len() <= STATUS_MAX, "{}", body.len());
         let last = serde_json::to_vec(&status_file("abcdefgh23", &s, h, 1).unwrap().last_request).unwrap();
         assert!(last.len() <= 160, "{}", last.len());
     }
@@ -711,14 +694,15 @@ mod tests {
         let got: serde_json::Value = serde_json::from_slice(&fs::read(&f).unwrap()).unwrap();
         let mut keys: Vec<&str> = got.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort();
-        assert_eq!(keys, ["agent", "folder", "last_line", "link", "started", "state", "title", "updated_at"]);
+        assert_eq!(keys, ["agent", "folder", "last_line", "last_lines", "link", "started", "state", "title", "updated_at"]);
         assert_eq!(got["link"], "omher://terminal/abcdefgh23");
+        assert_eq!(got["last_lines"], serde_json::json!(["starting tests", "Running tests"]));
         assert_eq!(got["title"], "fix the login redirect");
         assert_eq!(got["folder"], "~/code/web-app");
         assert_eq!(got["started"], 1_700_000_000);
         let line = got["last_line"].as_str().unwrap();
         assert_eq!(line.chars().count(), LINE_MAX);
-        assert!(!line.contains('\x1b') && line.starts_with("Running tests [0m x"), "{line}");
+        assert!(!line.contains('\x1b') && line.starts_with("Running tests[0m x"), "{line}");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -811,7 +795,7 @@ mod tests {
         let h = home("take");
         write(&h, &h, "abcdefgh23", &st(&h)).unwrap();
         let inbox = root(&h).join("abcdefgh23.inbox");
-        let ok = r#"{"prompt": "run the tests\u001b[2J\nthen stop", "from": "Kami", "session": "s-1"}"#;
+        let ok = r#"{"prompt": "run the tests\u001b[2J\nthen stop", "from": "Kami", "session": "s-1", "why": "verify the patch"}"#;
         put(&inbox, "1.json", ok, 0o600);
         put(&inbox, "2.json", ok, 0o644);
         put(&inbox, "3.json", ok, 0o640);
@@ -824,7 +808,7 @@ mod tests {
         put(&inbox, ".9.tmp", ok, 0o600);
         put(&inbox, "notes.txt", ok, 0o600);
         let (got, refused) = take(&h, &["abcdefgh23".into(), "../escape0".into()]);
-        assert_eq!(got, vec![Request { id: "1".into(), link: "abcdefgh23".into(), prompt: "run the tests[2J\nthen stop".into(), from: "Kami".into(), session: "s-1".into() }]);
+        assert_eq!(got, vec![Request { id: "1".into(), link: "abcdefgh23".into(), prompt: "run the tests[2J\nthen stop".into(), from: "Kami".into(), session: "s-1".into(), why: "verify the patch".into() }]);
         let why: Vec<(&str, &Refused)> = refused.iter().map(|(n, w)| (n.as_str(), w)).collect();
         assert_eq!(
             why,

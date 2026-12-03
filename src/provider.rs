@@ -56,6 +56,32 @@ impl ProviderView {
     }
 }
 
+pub(crate) fn resolved_api_key(provider: &Provider) -> Option<String> {
+    resolve_api_key_value(provider.api_key.as_deref(), |name| std::env::var(name).ok())
+}
+
+fn resolve_api_key_value(
+    configured: Option<&str>,
+    get_env: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    let configured = configured?;
+    if let Some(name) = configured.strip_prefix("env:") {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .enumerate()
+                .all(|(index, byte)| {
+                    byte == b'_' || byte.is_ascii_uppercase() || (index > 0 && byte.is_ascii_digit())
+                })
+        {
+            return None;
+        }
+        get_env(name).filter(|value| !value.is_empty())
+    } else {
+        Some(configured.to_owned())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderKind {
@@ -237,6 +263,7 @@ pub async fn fetch_models_with_context(
     client: &reqwest::Client,
     provider: &Provider,
 ) -> Result<(Vec<String>, BTreeMap<String, u64>, BTreeMap<String, ModelPrice>)> {
+    let api_key = resolved_api_key(provider);
     let base = provider
         .base_url
         .as_deref()
@@ -248,7 +275,7 @@ pub async fn fetch_models_with_context(
     };
     let url = endpoint(base, path)?;
     let mut request = client.get(url);
-    if let Some(key) = provider.api_key.as_deref() {
+    if let Some(key) = api_key.as_deref() {
         request = match provider.kind {
             ProviderKind::Openai => request.bearer_auth(key),
             ProviderKind::Anthropic => request.header("x-api-key", key),
@@ -273,7 +300,7 @@ pub async fn fetch_models_with_context(
         return Err(upstream_error(
             status.as_u16(),
             &body,
-            provider.api_key.as_deref(),
+            api_key.as_deref(),
         ));
     }
 
@@ -373,6 +400,7 @@ pub async fn stream_agent_step(
         effort,
         include_options,
     } = options;
+    let api_key = resolved_api_key(provider);
     let base = provider
         .base_url
         .as_deref()
@@ -464,7 +492,7 @@ pub async fn stream_agent_step(
         }
     }
     let mut request = client.post(url).json(&body);
-    if let Some(key) = provider.api_key.as_deref() {
+    if let Some(key) = api_key.as_deref() {
         request = match provider.kind {
             ProviderKind::Openai => request.bearer_auth(key),
             ProviderKind::Anthropic => request.header("x-api-key", key),
@@ -492,14 +520,14 @@ pub async fn stream_agent_step(
         return Err(provider_status_error(
             status.as_u16(),
             &body,
-            provider.api_key.as_deref(),
+            api_key.as_deref(),
             retry_after,
         ));
     }
 
     let mut stream = response.bytes_stream();
     let mut parser = SseParser::default();
-    let mut redactor = SecretRedactor::new(provider.api_key.as_deref());
+    let mut redactor = SecretRedactor::new(api_key.as_deref());
     let mut assembler = ToolCallAssembler::default();
     let mut anthropic_assembler = AnthropicContentAssembler::default();
     let mut usage = UsageAccumulator::default();
@@ -519,7 +547,7 @@ pub async fn stream_agent_step(
                 assembler.push(provider.kind, &data)?;
             }
             usage.push(provider.kind, &data);
-            if let Some(text) = parse_delta(provider.kind, &data, provider.api_key.as_deref())? {
+            if let Some(text) = parse_delta(provider.kind, &data, api_key.as_deref())? {
                 let text = redactor.push(&text);
                 if !text.is_empty() {
                     output.push_str(&text);
@@ -540,7 +568,7 @@ pub async fn stream_agent_step(
             assembler.push(provider.kind, &data)?;
         }
         usage.push(provider.kind, &data);
-        if let Some(text) = parse_delta(provider.kind, &data, provider.api_key.as_deref())? {
+        if let Some(text) = parse_delta(provider.kind, &data, api_key.as_deref())? {
             let text = redactor.push(&text);
             if !text.is_empty() {
                 output.push_str(&text);
@@ -862,6 +890,7 @@ async fn stream_http_chat(
     messages: &[ChatMessage],
     mut on_delta: impl FnMut(String),
 ) -> Result<String> {
+    let api_key = resolved_api_key(provider);
     let base = provider
         .base_url
         .as_deref()
@@ -915,7 +944,7 @@ async fn stream_http_chat(
     };
 
     let mut request = client.post(url).json(&body);
-    if let Some(key) = provider.api_key.as_deref() {
+    if let Some(key) = api_key.as_deref() {
         request = match provider.kind {
             ProviderKind::Openai => request.bearer_auth(key),
             ProviderKind::Anthropic => request.header("x-api-key", key),
@@ -938,18 +967,18 @@ async fn stream_http_chat(
         return Err(upstream_error(
             status.as_u16(),
             &body,
-            provider.api_key.as_deref(),
+            api_key.as_deref(),
         ));
     }
 
     let mut stream = response.bytes_stream();
     let mut parser = SseParser::default();
-    let mut redactor = SecretRedactor::new(provider.api_key.as_deref());
+    let mut redactor = SecretRedactor::new(api_key.as_deref());
     let mut output = String::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| request_error(&error, &host))?;
         for data in parser.push(&chunk) {
-            if let Some(text) = parse_delta(provider.kind, &data, provider.api_key.as_deref())? {
+            if let Some(text) = parse_delta(provider.kind, &data, api_key.as_deref())? {
                 let text = redactor.push(&text);
                 if !text.is_empty() {
                     output.push_str(&text);
@@ -959,7 +988,7 @@ async fn stream_http_chat(
         }
     }
     for data in parser.finish() {
-        if let Some(text) = parse_delta(provider.kind, &data, provider.api_key.as_deref())? {
+        if let Some(text) = parse_delta(provider.kind, &data, api_key.as_deref())? {
             let text = redactor.push(&text);
             if !text.is_empty() {
                 output.push_str(&text);
@@ -1751,6 +1780,25 @@ fn parse_anthropic_sse_chunks(chunks: &[&[u8]]) -> Result<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn provider_api_keys_can_reference_environment_variables() {
+        assert_eq!(
+            resolve_api_key_value(Some("env:BIGGIE_API_KEY"), |name| {
+                assert_eq!(name, "BIGGIE_API_KEY");
+                Some("test-key".into())
+            }),
+            Some("test-key".into())
+        );
+        assert_eq!(
+            resolve_api_key_value(Some("env:BAD-NAME"), |_| Some("test-key".into())),
+            None
+        );
+        assert_eq!(
+            resolve_api_key_value(Some("plain-key"), |_| None),
+            Some("plain-key".into())
+        );
+    }
 
     #[test]
     fn openrouter_prices_parse_strings_missing_values_and_free_models() {

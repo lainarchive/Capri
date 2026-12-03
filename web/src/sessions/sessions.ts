@@ -41,7 +41,7 @@ import { getShellHost, learnThisHost } from "../terminal/host";
 import { onSessionFg } from "./fg";
 import { fgHasId, fgLine, isFgCli, isUuid, restoreLine } from "./fgResume";
 import { GIVES_ID, learns, TERM_CONTINUES, TERM_REOPENS, termComesBack, termStart, type Learner } from "./termConv";
-import { flowing, nextBusySince, termActs, type TermAct } from "./termActivity";
+import { flowing, nextBusySince, recentTerminalLines, termActs, type TermAct } from "./termActivity";
 import { addBeat, BEAT_GAP_MS, drawsText, printsLines } from "./workSignal";
 import { isLinkId, LINK_COPIED_EVENT, newLinkId, termLinkUrl } from "./termLink";
 import { acpRow, agentDef, agentLabel, continues, draftAgent, draftFolder, draftOpen, hermesOnly, idInUse, installLine, isBuiltin, isGone, isShell, isTerminalRec, LAST_LINE_MAX, refusedResume, dropRecent, SHELL, termEnd, termMarkAgent, lastPrintedLine, OPEN_KEY, setsUpScreen, UI_BYTES, opensAs, parseOpens, parseRecent, pushRecent, RECENT_KEY, registerAcp, sessionMode, termGroups, type AgentId, type AgentInfo, type OpenAs, type Unseen, type Opens, type Recent, type SessionRec } from "./agents";
@@ -1623,7 +1623,7 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
       for (let y = 0; y < t.term.rows; y++) lines.push(b.getLine(b.baseY + y)?.translateToString(true) ?? "");
       const line = lastPrintedLine(lines) || undefined;
       // its own small store: a line change re-renders that one row, never the sessions list
-      if (rec(id)) termActs.patch(id, { lastLine: line });
+      if (rec(id)) termActs.patch(id, { lastLine: line, lastLines: recentTerminalLines(b) });
     };
     // parked before that read came (only an e2e's short thresholds allow it: a real park waits for a minute of
     // quiet): the line is read now, from the xterm being parked, so the read does not make it again

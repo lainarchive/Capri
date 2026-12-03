@@ -3,6 +3,7 @@ import { cleanPrompt, createTermShare, MockShare, PENDING_MAX, statusOf, WAIT_NO
 import { LOOK_MS, type Look } from "./termDeliver";
 import type { SessionRec } from "./agents";
 import { clearAgentStates, setAgentState } from "./agentState";
+import { termActs } from "./termActivity";
 import type { getSessions } from "./sessions";
 
 const rec = (over: Partial<SessionRec> = {}): SessionRec => ({ id: "s1", linkId: "abcdefgh23", agent: "shell", cwd: "/home/you/code/web-app", startedAt: 1_700_000_000_000, status: "running", view: "terminal", shared: true, ...over });
@@ -86,7 +87,7 @@ function world(list: SessionRec[], o: { canType?: boolean } = {}) {
   } as unknown as ReturnType<typeof getSessions>;
   const share = createTermShare(host, () => sessions, c);
   let n = 0;
-  const ask = (prompt: string, link = "abcdefgh23", from = "Kami") => g.__omherMockInbox.push({ id: `r${++n}`, link, prompt, from, session: "x" });
+  const ask = (prompt: string, link = "abcdefgh23", from = "Kami", why?: string) => g.__omherMockInbox.push({ id: `r${++n}`, link, prompt, from, session: "x", why });
   const enters = () => typeAllowed.mock.calls.filter((x) => x[1] === "enter").length;
   return { share, typed, g, st, ask, io, c, enters };
 }
@@ -127,6 +128,18 @@ describe("a bot's request to type into a terminal", () => {
     await w.share.answer(w.share.pending()[0]!.key, "deny");
     expect(w.share.pending()).toEqual([]);
     expect(w.typed).toEqual([]);
+  });
+
+  it("keeps the bot's reason on the pending card and still waits for Allow", async () => {
+    const w = world([rec()]);
+    await w.share.publish();
+    w.ask("run tests", "abcdefgh23", "Capri bot", "verify the change");
+    await w.share.poll();
+    expect(w.share.pending()[0]!.why).toBe("verify the change");
+    expect(w.typed).toEqual([]);
+    await w.share.answer(w.share.pending()[0]!.key, "once");
+    await w.c.run();
+    expect(w.typed).toEqual([{ id: "s1", text: "run tests" }]);
   });
 
   it("Allow once pastes that one prompt, then Enter; the next request asks again", async () => {
@@ -339,6 +352,15 @@ describe("the status file tells the bot what came of its request", () => {
 });
 
 describe("the status file", () => {
+  it("publishes bounded recent output for a shared terminal", () => {
+    termActs.patch("s1", { lastLines: ["starting tests", "Running tests"] });
+    try {
+      expect(statusOf(rec(), null, undefined, 0)?.lastLines).toEqual(["starting tests", "Running tests"]);
+    } finally {
+      termActs.patch("s1", { lastLines: undefined });
+    }
+  });
+
   it("is written for each TERMINALS session, rewritten only on change, removed when it is gone", async () => {
     const w = world([rec(), rec({ id: "s9", linkId: "eeeeeeeeee", status: "draft" })]);
     await w.share.publish(1_700_000_005_000);
