@@ -1137,6 +1137,15 @@ async fn dispatch(
             "hermes":{"home":"","version":"Capri"}
         })),
         "bots.list" => bots_list(&state.store, runtime).await,
+        "bots.restart_scope" => {
+            let bot = bot_param(request)?;
+            let agent = find_agent(&state.store, bot.clone()).await?;
+            Ok(json!({
+                "gateway":"capri",
+                "bots":[{"name":bot,"display_name":agent.name}]
+            }))
+        }
+        "bots.restart" => bots_restart(state, outgoing, request).await,
         "bots.info" => {
             let agent = find_agent(&state.store, bot_param(request)?).await?;
             Ok(json!({
@@ -1286,18 +1295,7 @@ async fn dispatch(
         "git.revert" => git_revert(state, request).await,
         "git.commit" => git_commit(state, request).await,
         "git.push" => git_push(state, request).await,
-        "chat.interrupt" => {
-            let bot = bot_param(request)?;
-            let thread_id = chat_thread_id(
-                state,
-                &bot,
-                request.get("session").and_then(Value::as_str),
-                false,
-            )
-            .await?;
-            crate::api::interrupt_bridge_thread(state, &thread_id).await;
-            Ok(json!({}))
-        }
+        "chat.interrupt" => chat_interrupt(state, request).await,
         "chat.set_model" => set_model(state, request).await,
         "chat.attach" => attach(state, runtime, request).await,
         "chat.discard" => Ok(json!({"discarded":0})),
@@ -2659,6 +2657,70 @@ async fn bots_list(
         })
         .collect();
     Ok(json!({"bots":bots}))
+}
+
+async fn bots_restart(
+    state: &AppState,
+    outgoing: &mpsc::UnboundedSender<Message>,
+    request: &Value,
+) -> Result<Value, BridgeError> {
+    let bot = bot_param(request)?;
+    let agent = find_agent(&state.store, bot.clone()).await?;
+    let bot_threads = {
+        let stored = state.store.state.lock().await;
+        stored
+            .threads
+            .iter()
+            .filter(|thread| thread.agent_id.as_deref() == Some(agent.id.as_str()))
+            .map(|thread| (thread.id.clone(), thread.title.clone()))
+            .collect::<Vec<_>>()
+    };
+    let active_threads = bot_threads
+        .into_iter()
+        .filter(|(thread_id, _)| crate::api::thread_running(state, thread_id))
+        .collect::<Vec<_>>();
+    if !active_threads.is_empty()
+        && request.get("interrupt").and_then(Value::as_bool) != Some(true)
+    {
+        return Ok(json!({
+            "outcome":"refused",
+            "work":active_threads.iter().map(|(_, title)| json!({
+                "kind":"chat","name":title,"secs":null,"bot":bot
+            })).collect::<Vec<_>>()
+        }));
+    }
+    if !active_threads.is_empty() {
+        for (thread_id, _) in &active_threads {
+            chat_interrupt(state, &json!({"bot":bot,"session":thread_id})).await?;
+        }
+    }
+    match plugin::reload(&state.store).await {
+        Ok(_) => {
+            send_event(
+                outgoing,
+                json!({"event":"bot.status","bot":bot,"status":"online","running":false}),
+            );
+            send_event(
+                outgoing,
+                json!({"event":"bot.restarted","bot":bot,"ok":true}),
+            );
+            Ok(json!({"outcome":"ok","bots":[bot]}))
+        }
+        Err(error) => Ok(json!({"outcome":"failed","line":error.to_string()})),
+    }
+}
+
+async fn chat_interrupt(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let bot = bot_param(request)?;
+    let thread_id = chat_thread_id(
+        state,
+        &bot,
+        request.get("session").and_then(Value::as_str),
+        false,
+    )
+    .await?;
+    crate::api::interrupt_bridge_thread(state, &thread_id).await;
+    Ok(json!({}))
 }
 
 async fn find_agent(store: &Store, bot: String) -> Result<Agent, (&'static str, String)> {
@@ -4176,6 +4238,102 @@ mod tests {
         (AppState::test(store), server)
     }
 
+    async fn mock_blocking_chat_state(
+        directory: &Path,
+        project: &Path,
+    ) -> (AppState, tokio::task::JoinHandle<()>, Arc<Notify>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let requested = Arc::new(Notify::new());
+        let fake = Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let requested = Arc::clone(&requested);
+                move |Json(_body): Json<Value>| {
+                    let requested = Arc::clone(&requested);
+                    async move {
+                        requested.notify_one();
+                        std::future::pending::<Response>().await
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, fake).await.expect("fake server");
+        });
+        let store = Store::open(directory).await.expect("store");
+        let provider_id = "mock".to_owned();
+        let mut thread = Thread::new(
+            "Bot Chat".into(),
+            Some(project.to_string_lossy().into_owned()),
+            vec![RouteEntry {
+                provider_id: provider_id.clone(),
+                model: "m".into(),
+            }],
+        );
+        thread.id = "thread".into();
+        thread.agent_id = Some("bot".into());
+        {
+            let mut stored = store.state.lock().await;
+            stored.agents.push(Agent {
+                id: "bot".into(),
+                name: "Capri".into(),
+                system_prompt: String::new(),
+            });
+            stored.providers.push(Provider {
+                id: provider_id,
+                kind: ProviderKind::Openai,
+                name: "Mock".into(),
+                enabled: true,
+                base_url: Some(format!("http://{address}/v1")),
+                api_key: None,
+                models: vec!["m".into()],
+                prices: Default::default(),
+                cli: None,
+                pool: None,
+                limits: None,
+            });
+            stored.threads.push(thread);
+        }
+        (AppState::test(store), server, requested)
+    }
+
+    async fn start_active_chat(
+        directory: &Path,
+        project: &Path,
+    ) -> (
+        AppState,
+        BridgeRuntime,
+        mpsc::UnboundedSender<Message>,
+        mpsc::UnboundedReceiver<Message>,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (state, server, requested) = mock_blocking_chat_state(directory, project).await;
+        let runtime = BridgeRuntime::default();
+        let (outgoing, output) = mpsc::unbounded_channel();
+        let (_, pending) = prepare_send(
+            &state,
+            &runtime,
+            &outgoing,
+            &json!({"bot":"bot","text":"hold"}),
+        )
+        .await
+        .expect("start chat");
+        let running = tokio::spawn(run_turns(
+            state.clone(),
+            runtime.clone(),
+            outgoing.clone(),
+            pending.expect("pending turn"),
+        ));
+        timeout(Duration::from_secs(5), requested.notified())
+            .await
+            .expect("provider request starts");
+        (state, runtime, outgoing, output, running, server)
+    }
+
     #[tokio::test]
     async fn empty_main_chat_route_is_repaired_on_open_and_send() {
         let data = tempfile::tempdir().expect("data directory");
@@ -4431,6 +4589,227 @@ mod tests {
         let stored = store.state.lock().await;
         assert_eq!(stored.agents.len(), 1);
         assert_eq!(stored.agents[0].name, "Capri");
+    }
+
+    #[tokio::test]
+    async fn restart_scope_names_the_selected_agent() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let (state, server) = mock_chat_state(data.path(), project.path(), Vec::new()).await;
+        let (outgoing, _) = mpsc::unbounded_channel();
+
+        let result = dispatch(
+            &state,
+            &BridgeRuntime::default(),
+            &outgoing,
+            "bots.restart_scope",
+            &json!({"bot":"bot"}),
+        )
+        .await
+        .expect("restart scope");
+
+        assert_eq!(
+            result,
+            json!({
+                "gateway":"capri",
+                "bots":[{"name":"bot","display_name":"Capri"}]
+            })
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn restart_refuses_active_threads_without_cancelling() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let (state, runtime, outgoing, _output, running, server) =
+            start_active_chat(data.path(), project.path()).await;
+
+        let result = dispatch(
+            &state,
+            &runtime,
+            &outgoing,
+            "bots.restart",
+            &json!({"bot":"bot"}),
+        )
+        .await
+        .expect("restart refusal");
+
+        assert_eq!(
+            result,
+            json!({
+                "outcome":"refused",
+                "work":[{"kind":"chat","name":"Bot Chat","secs":null,"bot":"bot"}]
+            })
+        );
+        assert!(runtime.inner.lock().await.active.contains("thread"));
+        assert!(!running.is_finished());
+
+        dispatch(
+            &state,
+            &runtime,
+            &outgoing,
+            "chat.interrupt",
+            &json!({"bot":"bot","session":"thread"}),
+        )
+        .await
+        .expect("cleanup interrupt");
+        timeout(Duration::from_secs(5), running)
+            .await
+            .expect("interrupted turn finishes")
+            .expect("turn task");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn restart_with_interrupt_stops_active_thread_and_returns_ok() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let (state, runtime, outgoing, mut output, running, server) =
+            start_active_chat(data.path(), project.path()).await;
+
+        let result = dispatch(
+            &state,
+            &runtime,
+            &outgoing,
+            "bots.restart",
+            &json!({"bot":"bot","interrupt":true}),
+        )
+        .await
+        .expect("restart");
+        assert_eq!(result, json!({"outcome":"ok","bots":["bot"]}));
+        timeout(Duration::from_secs(5), running)
+            .await
+            .expect("interrupted turn finishes")
+            .expect("turn task");
+        {
+            let inner = runtime.inner.lock().await;
+            assert!(!inner.active.contains("thread"));
+        }
+        let events = std::iter::from_fn(|| output.try_recv().ok())
+            .filter_map(|message| match message {
+                Message::Text(text) => serde_json::from_str::<Value>(&text).ok(),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            events.iter().any(|event| {
+                event["event"] == "bot.status"
+                    && event["bot"] == "bot"
+                    && event["status"] == "online"
+                    && event["running"].as_bool() == Some(false)
+            })
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event == &json!({"event":"bot.restarted","bot":"bot","ok":true}))
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn restart_sees_turns_started_from_another_socket() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let (state, runtime, outgoing, _output, running, server) =
+            start_active_chat(data.path(), project.path()).await;
+        let other_runtime = BridgeRuntime::default();
+        assert!(runtime.inner.lock().await.active.contains("thread"));
+
+        let refused = dispatch(
+            &state,
+            &other_runtime,
+            &outgoing,
+            "bots.restart",
+            &json!({"bot":"bot"}),
+        )
+        .await
+        .expect("restart refusal");
+        assert_eq!(
+            refused,
+            json!({
+                "outcome":"refused",
+                "work":[{"kind":"chat","name":"Bot Chat","secs":null,"bot":"bot"}]
+            })
+        );
+        assert!(!running.is_finished());
+
+        let restarted = dispatch(
+            &state,
+            &other_runtime,
+            &outgoing,
+            "bots.restart",
+            &json!({"bot":"bot","interrupt":true}),
+        )
+        .await
+        .expect("restart with interruption");
+        assert_eq!(restarted, json!({"outcome":"ok","bots":["bot"]}));
+        timeout(Duration::from_secs(5), running)
+            .await
+            .expect("interrupted turn finishes")
+            .expect("turn task");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_restart_returns_ok_and_emits_restarted_event() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let (state, server) = mock_chat_state(data.path(), project.path(), Vec::new()).await;
+        let (outgoing, mut output) = mpsc::unbounded_channel();
+
+        let result = dispatch(
+            &state,
+            &BridgeRuntime::default(),
+            &outgoing,
+            "bots.restart",
+            &json!({"bot":"bot"}),
+        )
+        .await
+        .expect("idle restart");
+
+        assert_eq!(result, json!({"outcome":"ok","bots":["bot"]}));
+        let events = std::iter::from_fn(|| output.try_recv().ok())
+            .filter_map(|message| match message {
+                Message::Text(text) => serde_json::from_str::<Value>(&text).ok(),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(events.iter().any(|event| {
+            event["event"] == "bot.status"
+                && event["bot"] == "bot"
+                && event["status"] == "online"
+                && event["running"].as_bool() == Some(false)
+        }));
+        assert!(
+            events
+                .iter()
+                .any(|event| event == &json!({"event":"bot.restarted","bot":"bot","ok":true}))
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn restart_operations_reject_unknown_bots() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let (state, server) = mock_chat_state(data.path(), project.path(), Vec::new()).await;
+        let (outgoing, _) = mpsc::unbounded_channel();
+
+        for op in ["bots.restart_scope", "bots.restart"] {
+            let error = dispatch(
+                &state,
+                &BridgeRuntime::default(),
+                &outgoing,
+                op,
+                &json!({"bot":"missing"}),
+            )
+            .await
+            .expect_err("unknown bot");
+            assert_eq!(error.0, "not_found");
+        }
+        server.abort();
     }
 
     #[test]

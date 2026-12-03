@@ -279,6 +279,10 @@ fn lock_running(
     }
 }
 
+pub(crate) fn thread_running(state: &AppState, id: &str) -> bool {
+    lock_running(&state.running).contains_key(id)
+}
+
 pub fn router(store: Store, allowed_hosts: Vec<String>) -> Result<Router> {
     router_with_state(AppState::new(store)?, allowed_hosts)
 }
