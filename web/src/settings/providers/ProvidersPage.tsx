@@ -30,6 +30,15 @@ type PoolMember = {
   runs_out_in_ms?: number | null;
 };
 type Pool = { name: string; members: PoolMember[] };
+type Lane = "quick" | "deep" | "visual" | "review";
+type LaneRoute = { provider_id: string; model: string };
+type Lanes = Partial<Record<Lane, LaneRoute[]>>;
+const LANE_LABELS: { id: Lane; label: string }[] = [
+  { id: "quick", label: "Quick" },
+  { id: "deep", label: "Deep" },
+  { id: "visual", label: "Visual" },
+  { id: "review", label: "Review" },
+];
 
 type Draft = {
   kind: "openai" | "anthropic";
@@ -69,18 +78,36 @@ export function ProvidersPage() {
   const [pools, setPools] = useState<Pool[]>([]);
   const [now, setNow] = useState(Date.now());
   const [localBusy, setLocalBusy] = useState<string | null>(null);
+  const [lanes, setLanes] = useState<Lanes>({});
+  const [laneError, setLaneError] = useState("");
+  const [laneBusy, setLaneBusy] = useState(false);
   const load = async () => setProviders((await capriApi<Provider[]>("GET", "/api/providers")).filter((provider) => provider.kind !== "cli"));
   const loadOllama = async () => setOllama(await capriApi<OllamaStatus>("GET", "/api/ollama"));
   const loadLocalProviders = async () => setLocalProviders(await capriApi<LocalProvider[]>("GET", "/api/local-providers"));
   const loadPools = async () => setPools((await capriApi<{ pools: Pool[] }>("GET", "/api/pools")).pools);
+  const loadLanes = async () => setLanes(await capriApi<Lanes>("GET", "/api/lanes"));
   useEffect(() => {
     void load().catch((reason: unknown) => setError(String(reason)));
     void loadOllama().catch((reason: unknown) => setOllamaError(String(reason)));
     void loadLocalProviders().catch((reason: unknown) => setError(String(reason)));
     void loadPools().catch((reason: unknown) => setError(String(reason)));
+    void loadLanes().catch((reason: unknown) => setLaneError(String(reason)));
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
+  const saveLane = async (lane: Lane, route: LaneRoute | null) => {
+    const next = { ...lanes, [lane]: route ? [route] : [] };
+    setLaneBusy(true);
+    setLaneError("");
+    try {
+      await capriApi("PUT", "/api/lanes", next);
+      setLanes(next);
+    } catch (reason) {
+      setLaneError(String(reason));
+    } finally {
+      setLaneBusy(false);
+    }
+  };
   const set = <K extends keyof Draft>(key: K, value: Draft[K]) => setDraft((current) => ({ ...current, [key]: value }));
   const save = async () => {
     setBusy(true);
@@ -256,6 +283,7 @@ export function ProvidersPage() {
           </div>;
         })}
       </div>
+      <ModelLanesCard providers={providers} lanes={lanes} error={laneError} busy={laneBusy} onChange={saveLane} />
       <div className="st-gh">{t("provider.title")}</div>
       {error && <p role="alert" className="st-upd-note err">{error}</p>}
       <div className="st-grp">
@@ -337,6 +365,63 @@ export function ProvidersPage() {
         {!providers.length && <div className="st-row"><div className="st-k"><span>{t("provider.empty")}</span></div></div>}
       </div>
     </div>
+  );
+}
+
+export function ModelLanesCard({
+  providers,
+  lanes,
+  error,
+  busy,
+  onChange,
+}: {
+  providers: Provider[];
+  lanes: Lanes;
+  error: string;
+  busy: boolean;
+  onChange: (lane: Lane, route: LaneRoute | null) => void;
+}) {
+  const options = providers.filter((provider) => provider.enabled);
+  return (
+    <>
+      <div className="st-gh">Model lanes</div>
+      {error && <p role="alert" className="st-upd-note err">{error}</p>}
+      <div className="st-grp" data-testid="model-lanes">
+        {LANE_LABELS.map(({ id, label }) => {
+          const selected = lanes[id]?.[0] ?? null;
+          const value = selected ? JSON.stringify([selected.provider_id, selected.model]) : "";
+          return (
+            <div className="st-row" key={id}>
+              <div className="st-k"><b>{label}</b></div>
+              <div className="st-v">
+                <select
+                  className="bots-q"
+                  aria-label={`${label} model lane`}
+                  value={value}
+                  disabled={busy}
+                  onChange={(event) => {
+                    if (!event.target.value) return onChange(id, null);
+                    try {
+                      const [provider_id, model] = JSON.parse(event.target.value) as [string, string];
+                      onChange(id, { provider_id, model });
+                    } catch {
+                      onChange(id, null);
+                    }
+                  }}
+                >
+                  <option value="">Thread's model</option>
+                  {options.flatMap((provider) => provider.models.map((model) => (
+                    <option key={`${provider.id}:${model}`} value={JSON.stringify([provider.id, model])}>
+                      {provider.name} · {model}
+                    </option>
+                  )))}
+                </select>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </>
   );
 }
 

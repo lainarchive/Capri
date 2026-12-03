@@ -24,7 +24,7 @@ use uuid::Uuid;
 use crate::{
     api::{AppState, PostMessage},
     plugin, plugin_store,
-    store::{Agent, Image, Mode, RouteEntry, Store, Thread},
+    store::{Agent, GraphComment, GraphNode, GraphRun, Image, Mode, RouteEntry, Store, Thread},
 };
 
 type BridgeError = (&'static str, String);
@@ -47,13 +47,7 @@ pub const UNSUPPORTED_OPS: &[&str] = &[
     "plugins.update",
     "runs.cli",
     "cli.title",
-    "runs.list",
-    "runs.get",
     "runs.prs",
-    "runs.node_session",
-    "kanban.list",
-    "kanban.show",
-    "kanban.comment",
     "kanban.unblock",
     "bots.kanban_board",
 ];
@@ -962,7 +956,7 @@ async fn run_turns(
                     }
                     if event.get("event").and_then(Value::as_str) == Some("thread.run") {
                         event["thread"] = json!(pending.thread_id);
-                    } else if !is_main {
+                    } else if !is_main && event.get("session").is_none() {
                         event["session"] = json!(pending.thread_id);
                     }
                     ended |= event.get("event").and_then(Value::as_str) == Some("turn.end");
@@ -1592,6 +1586,12 @@ async fn dispatch(
             }).map(|server| server.name.clone()).unwrap_or_default();
             Ok(json!({"configured":!server.is_empty(),"server":server}))
         }
+        "runs.list" => graph_runs_list(state, request).await,
+        "runs.get" => graph_run_get(state, request).await,
+        "runs.node_session" => graph_node_session(state, request).await,
+        "kanban.list" => graph_kanban_list(state, request).await,
+        "kanban.show" => graph_kanban_show(state, request).await,
+        "kanban.comment" => graph_kanban_comment(state, request).await,
         "accounts.pool" => accounts_pool(state, request).await,
         "routines.list" => {
             let agent = find_agent(&state.store, bot_param(request)?).await?;
@@ -1646,6 +1646,411 @@ async fn dispatch(
         }
         _ => not_available(op),
     }
+}
+
+fn to_agent_run(run: &GraphRun, summary_only: bool) -> Value {
+    let layers = crate::api::graph_layers(&run.nodes).unwrap_or_default();
+    let mut value = json!({
+        "id":run.id,
+        "kind":"dag",
+        "owner":{"type":"bot","id":run.agent_id},
+        "title":run.title,
+        "state":match run.state.as_str() {
+            "running" | "done" | "failed" | "cancelled" => run.state.as_str(),
+            _ => "failed"
+        },
+        "started":run.started,
+        "updated":run.updated
+    });
+    if let Some(cwd) = run.cwd.as_deref() {
+        value["cwd"] = json!(cwd);
+    }
+    if !run.goal.is_empty() {
+        value["goal"] = json!(run.goal);
+    }
+    if let Some(ended) = run.ended {
+        value["ended"] = json!(ended);
+    }
+    if summary_only {
+        let mut counts = json!({
+            "nodes":run.nodes.len(),
+            "done":run.nodes.iter().filter(|node| node.state == "done").count(),
+            "running":run.nodes.iter().filter(|node| node.state == "running").count(),
+            "failed":0
+        });
+        let mut failed = 0;
+        let mut repaired = 0;
+        for node in &run.nodes {
+            if !matches!(node.state.as_str(), "failed" | "blocked") {
+                continue;
+            }
+            let fixes = run
+                .nodes
+                .iter()
+                .filter(|candidate| candidate.repair_of.as_deref() == Some(node.id.as_str()))
+                .collect::<Vec<_>>();
+            if !fixes.is_empty() && fixes.iter().all(|fix| fix.state == "done") {
+                repaired += 1;
+            } else {
+                failed += 1;
+            }
+        }
+        counts["failed"] = json!(failed);
+        if repaired > 0 {
+            counts["repaired"] = json!(repaired);
+        }
+        value["counts"] = counts;
+        return value;
+    }
+    value["nodes"] = json!(run.nodes.iter().map(|node| {
+        let mut item = json!({
+            "id":node.id,
+            "label":node.label,
+            "deps":node.deps,
+            "layer":layers.get(&node.id).copied().unwrap_or(0),
+            "state":match node.state.as_str() {
+            "running" | "done" | "failed" | "blocked" | "parked" | "cancelled" => {
+                node.state.as_str()
+            }
+                _ => "waiting"
+            },
+            "attempts":node.attempts.iter().map(|attempt| {
+                let mut value = json!({"n":attempt.n,"outcome":attempt.outcome});
+                if let Some(reason) = attempt.reason.as_deref() {
+                    value["reason"] = json!(reason.chars().take(600).collect::<String>());
+                }
+                if let Some(started) = attempt.started {
+                    value["started"] = json!(started);
+                }
+                if let Some(ended) = attempt.ended {
+                    value["ended"] = json!(ended);
+                }
+                if let Some(lane) = attempt.lane.as_deref() {
+                    value["lane"] = json!(lane);
+                }
+                if let Some(model) = attempt.model.as_deref() {
+                    value["model"] = json!(model);
+                }
+                value
+            }).collect::<Vec<_>>()
+        });
+        if let Some(repair_of) = node.repair_of.as_deref() {
+            item["repairOf"] = json!(repair_of);
+        }
+        if let Some(summary) = node.summary.as_deref() {
+            item["summary"] = json!(summary.chars().take(600).collect::<String>());
+        }
+        if !node.role.is_empty() {
+            item["role"] = json!(node.role);
+        }
+        if let Some(lane) = node.lane.as_deref() {
+            item["lane"] = json!(lane);
+        }
+        if let Some(model) = node.model.as_deref() {
+            item["model"] = json!(model);
+        }
+        if let Some(provider) = node.provider_id.as_deref() {
+            item["provider"] = json!(provider);
+        }
+        if let Some(started) = node.attempts.iter().find_map(|attempt| attempt.started) {
+            item["started"] = json!(started);
+        }
+        if let Some(ended) = node.attempts.iter().rev().find_map(|attempt| attempt.ended) {
+            item["ended"] = json!(ended);
+        }
+        item
+    }).collect::<Vec<_>>());
+    value
+}
+
+async fn graph_runs_list(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let agent = find_agent(&state.store, bot_param(request)?).await?;
+    let stored = state.store.state.lock().await;
+    let mut runs = stored
+        .runs
+        .iter()
+        .filter(|run| run.agent_id == agent.id)
+        .collect::<Vec<_>>();
+    runs.sort_by(|left, right| {
+        right
+            .started
+            .cmp(&left.started)
+            .then_with(|| right.updated.cmp(&left.updated))
+    });
+    Ok(json!({"runs":runs.iter().map(|run| to_agent_run(run, true)).collect::<Vec<_>>()}))
+}
+
+async fn graph_run_get(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let agent = find_agent(&state.store, bot_param(request)?).await?;
+    let run_id = request
+        .get("run")
+        .and_then(Value::as_str)
+        .filter(|run| !run.trim().is_empty())
+        .ok_or(("bad_request", "A run id is required.".into()))?;
+    let stored = state.store.state.lock().await;
+    let run = stored
+        .runs
+        .iter()
+        .find(|run| run.id == run_id && run.agent_id == agent.id)
+        .ok_or(("not_found", "Run not found.".into()))?;
+    let handoffs = run
+        .nodes
+        .iter()
+        .map(|node| {
+            (
+                node.id.clone(),
+                node.prompt.chars().take(8_000).collect::<String>(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    Ok(json!({"run":to_agent_run(run, false),"handoffs":handoffs}))
+}
+
+async fn graph_node_session(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let agent = find_agent(&state.store, bot_param(request)?).await?;
+    if request.get("ref").is_some() || request.get("goal").is_some() {
+        return Ok(json!({"session":null,"why":"no_cli_session"}));
+    }
+    let run_id = request
+        .get("run")
+        .and_then(Value::as_str)
+        .filter(|run| !run.trim().is_empty())
+        .ok_or(("bad_request", "A run id is required.".into()))?;
+    let node_id = request
+        .get("node")
+        .and_then(Value::as_str)
+        .filter(|node| !node.trim().is_empty())
+        .ok_or(("bad_request", "A node id is required.".into()))?;
+    let stored = state.store.state.lock().await;
+    let run = stored
+        .runs
+        .iter()
+        .find(|run| run.id == run_id && run.agent_id == agent.id)
+        .ok_or(("not_found", "Run not found.".into()))?;
+    let node = run
+        .nodes
+        .iter()
+        .find(|node| node.id == node_id)
+        .ok_or(("not_found", "Node not found.".into()))?;
+    let Some(child_id) = node.child_thread_id.as_deref() else {
+        return Ok(json!({"session":null,"why":"no_cli_session"}));
+    };
+    let Some(thread) = stored
+        .threads
+        .iter()
+        .find(|thread| thread.id == child_id && thread.agent_id.as_deref() == Some(agent.id.as_str()))
+    else {
+        return Ok(json!({"session":null,"why":"no_cli_session"}));
+    };
+    let prompt = thread
+        .messages
+        .iter()
+        .find(|message| message.role == "user")
+        .map(|message| message.content.clone())
+        .unwrap_or_default();
+    let last_assistant = thread.messages.iter().rev().find(|message| message.role == "assistant");
+    let answer = last_assistant.map_or("", |message| message.content.as_str());
+    let mut steps = Vec::new();
+    let mut items = Vec::new();
+    for message in &thread.messages {
+        let ts = message.created_at as f64 / 1_000.0;
+        if message.role == "user" {
+            items.push(json!({"type":"user","text":message.content,"ts":ts}));
+        } else if message.role == "assistant" {
+            for tool in &message.tools {
+                let input = match serde_json::to_string(&tool.args) {
+                    Ok(input) => input,
+                    Err(_) => "{}".into(),
+                };
+                let mut step = json!({
+                    "tool":tool.name,
+                    "input":input,
+                    "result":tool.output,
+                    "ok":tool.ok
+                });
+                steps.push(step.clone());
+                step["type"] = json!("step");
+                step["ts"] = json!(ts);
+                items.push(step);
+            }
+            if !message.content.is_empty() {
+                items.push(json!({"type":"assistant","text":message.content,"ts":ts}));
+            }
+        }
+    }
+    let mut session = json!({
+        "kind":"capri",
+        "prompt":prompt,
+        "steps":steps,
+        "answer":answer,
+        "children":[],
+        "items":items,
+        "title":thread.title,
+        "cwd":thread.project_dir,
+        "started":thread.created_at as f64 / 1000.0,
+        "state":node.state
+    });
+    if node.state != "running" && node.state != "waiting" {
+        session["ended"] = json!(thread.updated_at as f64 / 1000.0);
+    }
+    if let Some(model) = last_assistant.and_then(|message| message.model.as_deref()) {
+        session["model"] = json!(model);
+    }
+    if let Some(provider) = last_assistant.and_then(|message| {
+        message.provider_name.as_deref().or(message.provider_id.as_deref())
+    }) {
+        session["provider"] = json!(provider);
+    }
+    Ok(json!({"session":session}))
+}
+
+fn graph_kanban_task(run: &GraphRun, node: &GraphNode) -> Value {
+    let state = match node.state.as_str() {
+        "waiting" => "todo",
+        "running" if node.role == "verify" => "review",
+        "running" => "running",
+        "done" => "done",
+        "failed" | "blocked" | "parked" => "blocked",
+        "cancelled" => "archived",
+        _ => "todo",
+    };
+    let error = if matches!(node.state.as_str(), "failed" | "blocked" | "parked") {
+        node.attempts
+            .iter()
+            .rev()
+            .find_map(|attempt| attempt.reason.as_deref())
+            .or(node.summary.as_deref())
+    } else {
+        None
+    };
+    let started = node.attempts.iter().find_map(|attempt| attempt.started);
+    let completed = node.attempts.iter().rev().find_map(|attempt| attempt.ended);
+    json!({
+        "id":format!("{}/{}",run.id,node.id),
+        "title":node.label,
+        "status":state,
+        "assignee":node.lane.as_deref().or(node.model.as_deref()).map_or("", |value| value),
+        "body":node.prompt,
+        "result":node.summary.as_deref().map_or("", |value| value),
+        "created_at":run.started,
+        "started_at":started,
+        "completed_at":completed,
+        "session_id":node.child_thread_id,
+        "error":error,
+        "pr":null,
+        "waiting":error
+    })
+}
+
+async fn graph_kanban_list(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let agent = find_agent(&state.store, bot_param(request)?).await?;
+    let stored = state.store.state.lock().await;
+    let mut runs = stored
+        .runs
+        .iter()
+        .filter(|run| run.agent_id == agent.id)
+        .collect::<Vec<_>>();
+    runs.sort_by(|left, right| {
+        right
+            .started
+            .cmp(&left.started)
+            .then_with(|| right.updated.cmp(&left.updated))
+    });
+    let tasks = runs
+        .into_iter()
+        .take(20)
+        .flat_map(|run| {
+            run.nodes
+                .iter()
+                .map(move |node| graph_kanban_task(run, node))
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({"tasks":tasks}))
+}
+
+fn graph_task_ref(value: &str) -> Option<(&str, &str)> {
+    value.split_once('/')
+}
+
+async fn graph_kanban_show(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let agent = find_agent(&state.store, bot_param(request)?).await?;
+    let task = request
+        .get("task")
+        .and_then(Value::as_str)
+        .ok_or(("bad_request", "A task id is required.".into()))?;
+    let (run_id, node_id) = graph_task_ref(task)
+        .ok_or(("bad_request", "A task id must include a run and node.".into()))?;
+    let stored = state.store.state.lock().await;
+    let run = stored
+        .runs
+        .iter()
+        .find(|run| run.id == run_id && run.agent_id == agent.id)
+        .ok_or(("not_found", "Task not found.".into()))?;
+    let node = run
+        .nodes
+        .iter()
+        .find(|node| node.id == node_id)
+        .ok_or(("not_found", "Task not found.".into()))?;
+    let mut detail = graph_kanban_task(run, node);
+    detail["summary"] = json!(node.summary);
+    detail["parents"] = json!(node.deps.iter().map(|dep| format!("{run_id}/{dep}")).collect::<Vec<_>>());
+    detail["children"] = json!(run.nodes.iter().filter(|candidate| candidate.deps.contains(&node.id)).map(|child| format!("{run_id}/{}", child.id)).collect::<Vec<_>>());
+    detail["comments"] = json!(node.comments.iter().map(|comment| json!({
+        "author":comment.author,
+        "body":comment.text,
+        "at":comment.at
+    })).collect::<Vec<_>>());
+    detail["events"] = json!(node.attempts.iter().map(|attempt| json!({
+        "kind":attempt.outcome,
+        "line":attempt.reason.as_deref().map_or_else(
+            || format!("Attempt {}: {}", attempt.n, attempt.outcome),
+            |reason| format!("Attempt {}: {} — {}", attempt.n, attempt.outcome, reason)
+        ),
+        "at":attempt.ended.or(attempt.started)
+    })).collect::<Vec<_>>());
+    Ok(json!({"task":detail}))
+}
+
+async fn graph_kanban_comment(
+    state: &AppState,
+    request: &Value,
+) -> Result<Value, BridgeError> {
+    let agent = find_agent(&state.store, bot_param(request)?).await?;
+    let task = request
+        .get("task")
+        .and_then(Value::as_str)
+        .ok_or(("bad_request", "A task id is required.".into()))?;
+    let (run_id, node_id) = graph_task_ref(task)
+        .ok_or(("bad_request", "A task id must include a run and node.".into()))?;
+    let text = request
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && text.chars().count() <= 4_000)
+        .ok_or(("bad_request", "A comment of at most 4,000 characters is required.".into()))?;
+    let mut stored = state.store.state.lock().await;
+    let run = stored
+        .runs
+        .iter_mut()
+        .find(|run| run.id == run_id && run.agent_id == agent.id)
+        .ok_or(("not_found", "Task not found.".into()))?;
+    let node = run
+        .nodes
+        .iter_mut()
+        .find(|node| node.id == node_id)
+        .ok_or(("not_found", "Task not found.".into()))?;
+    node.comments.push(GraphComment {
+        author: "You".into(),
+        text: text.to_owned(),
+        at: crate::store::now_seconds(),
+    });
+    run.updated = crate::store::now_seconds();
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| ("internal", error.to_string()))?;
+    Ok(json!({}))
 }
 
 async fn add_automation(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
@@ -1937,6 +2342,12 @@ async fn thread_list(
                 "thread":thread.id,
                 "title":thread.title,
                 "parent_thread_id":thread.parent_thread_id,
+                "graph_node":stored.runs.iter().any(|run| {
+                    run.agent_id == agent.id
+                        && run.nodes.iter().any(|node| {
+                            node.child_thread_id.as_deref() == Some(thread.id.as_str())
+                        })
+                }),
                 "cwd":thread.project_dir.as_deref().unwrap_or(""),
                 "started_at":thread.created_at as f64 / 1000.0,
                 "running":active.contains(&thread.id),
@@ -3892,7 +4303,13 @@ fn translate_core_event(
     tool_names: &mut HashMap<String, String>,
 ) -> Vec<Value> {
     let text = |key: &str| source.get(key).and_then(Value::as_str).unwrap_or("");
-    let event = |name: &str| json!({"event":name,"bot":bot});
+    let event = |name: &str| {
+        let mut value = json!({"event":name,"bot":bot});
+        if let Some(session) = source.get("session") {
+            value["session"] = session.clone();
+        }
+        value
+    };
     match text("type") {
         "user" => {
             let message = source.get("message").cloned().unwrap_or(Value::Null);
@@ -4238,6 +4655,17 @@ async fn undo_chat_turn(
         {
             return Err(("not_found", "Turn not found.".into()));
         }
+        if stored.runs.iter().any(|run| {
+            run.nodes.iter().any(|node| {
+                node.child_thread_id.as_deref() == Some(thread_id.as_str())
+                    && node
+                        .attempts
+                        .iter()
+                        .any(|attempt| attempt.turn_id.as_deref() == Some(turn_id.as_str()))
+            })
+        }) {
+            return Err(("bad_request", "Undo the parent turn instead".into()));
+        }
         (thread, turn_id)
     };
     let project_dir = thread
@@ -4478,6 +4906,149 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn graph_runs_and_kanban_use_the_web_contracts() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        {
+            let mut stored = store.state.lock().await;
+            stored.agents.push(Agent {
+                id: "bot-id".into(),
+                name: "Bot".into(),
+                avatar_rev: None,
+                system_prompt: String::new(),
+            });
+            stored.runs.push(GraphRun {
+                id: "run-id".into(),
+                agent_id: "bot-id".into(),
+                thread_id: "parent".into(),
+                title: "Graph".into(),
+                goal: "Finish the task".into(),
+                cwd: Some("/project".into()),
+                state: "done".into(),
+                started: 100,
+                updated: 110,
+                ended: Some(110),
+                nodes: vec![
+                    GraphNode {
+                        id: "base".into(),
+                        label: "Base".into(),
+                        prompt: "Build the base".into(),
+                        state: "failed".into(),
+                        summary: Some("Base failed".into()),
+                        attempts: vec![crate::store::GraphAttempt {
+                            n: 1,
+                            outcome: "failed".into(),
+                            reason: Some("Build error".into()),
+                            started: Some(101),
+                            ended: Some(102),
+                            ..crate::store::GraphAttempt::default()
+                        }],
+                        ..GraphNode::default()
+                    },
+                    GraphNode {
+                        id: "repair".into(),
+                        label: "Repair".into(),
+                        prompt: "Repair the base".into(),
+                        deps: vec!["base".into()],
+                        role: "repair".into(),
+                        repair_of: Some("base".into()),
+                        state: "done".into(),
+                        summary: Some("Fixed".into()),
+                        ..GraphNode::default()
+                    },
+                    GraphNode {
+                        id: "waiting".into(),
+                        label: "Waiting".into(),
+                        state: "parked".into(),
+                        summary: Some("Needs you: Which greeting?".into()),
+                        attempts: vec![crate::store::GraphAttempt {
+                            n: 1,
+                            outcome: "blocked".into(),
+                            reason: Some("Needs you: Which greeting?".into()),
+                            ..crate::store::GraphAttempt::default()
+                        }],
+                        ..GraphNode::default()
+                    },
+                ],
+                ..GraphRun::default()
+            });
+            store.save(&stored).await.expect("save graph");
+        }
+        let state = AppState::test(store.clone());
+        let runtime = BridgeRuntime::default();
+        let (sender, _events) = mpsc::unbounded_channel();
+        let list = dispatch(&state, &runtime, &sender, "runs.list", &json!({"bot":"Bot"}))
+            .await
+            .expect("runs list");
+        assert_eq!(list["runs"][0]["kind"], "dag");
+        assert_eq!(list["runs"][0]["owner"]["type"], "bot");
+        assert_eq!(list["runs"][0]["counts"]["repaired"], 1);
+        let detail = dispatch(
+            &state,
+            &runtime,
+            &sender,
+            "runs.get",
+            &json!({"bot":"Bot","run":"run-id"}),
+        )
+        .await
+        .expect("runs get");
+        assert_eq!(detail["run"]["nodes"][1]["repairOf"], "base");
+        assert_eq!(detail["run"]["nodes"][1]["layer"], 1);
+        assert_eq!(detail["run"]["nodes"][2]["state"], "parked");
+        assert_eq!(detail["handoffs"]["base"], "Build the base");
+        let tasks = dispatch(&state, &runtime, &sender, "kanban.list", &json!({"bot":"Bot"}))
+            .await
+            .expect("kanban list");
+        assert_eq!(tasks["tasks"][0]["status"], "blocked");
+        assert_eq!(tasks["tasks"][0]["id"], "run-id/base");
+        assert_eq!(tasks["tasks"][2]["status"], "blocked");
+        assert_eq!(
+            tasks["tasks"][2]["waiting"],
+            "Needs you: Which greeting?"
+        );
+        let task = dispatch(
+            &state,
+            &runtime,
+            &sender,
+            "kanban.show",
+            &json!({"bot":"Bot","task":"run-id/base"}),
+        )
+        .await
+        .expect("kanban show");
+        assert_eq!(task["task"]["events"][0]["line"], "Attempt 1: failed — Build error");
+        dispatch(
+            &state,
+            &runtime,
+            &sender,
+            "kanban.comment",
+            &json!({"bot":"Bot","task":"run-id/base","text":"Please check this."}),
+        )
+        .await
+        .expect("kanban comment");
+        let task = dispatch(
+            &state,
+            &runtime,
+            &sender,
+            "kanban.show",
+            &json!({"bot":"Bot","task":"run-id/base"}),
+        )
+        .await
+        .expect("updated kanban show");
+        assert_eq!(task["task"]["comments"][0]["body"], "Please check this.");
+        let session = dispatch(
+            &state,
+            &runtime,
+            &sender,
+            "runs.node_session",
+            &json!({"bot":"Bot","run":"run-id","node":"base"}),
+        )
+        .await
+        .expect("node session");
+        assert_eq!(session["session"], Value::Null);
+        assert_eq!(session["why"], "no_cli_session");
+    }
+
+    #[tokio::test]
     async fn bots_create_stores_the_selected_system_prompt() {
         let directory = tempfile::tempdir().expect("data directory");
         let store = Store::open(directory.path()).await.expect("store");
@@ -4504,6 +5075,339 @@ mod tests {
             agent.system_prompt,
             "Research using reliable sources.\n\nResearch a topic"
         );
+    }
+
+    #[tokio::test]
+    async fn graph_node_undo_is_refused_and_thread_is_marked() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let (state, server) = mock_chat_state(directory.path(), project.path(), Vec::new()).await;
+        {
+            let mut stored = state.store.state.lock().await;
+            let cwd = stored
+                .threads
+                .first()
+                .expect("child thread")
+                .project_dir
+                .clone();
+            let thread = stored.threads.first_mut().expect("child thread");
+            thread.title = "Node: Build".into();
+            thread.parent_thread_id = Some("parent".into());
+            thread.messages = vec![
+                crate::store::ChatMessage {
+                    id: "graph-turn".into(),
+                    role: "user".into(),
+                    content: "Graph task".into(),
+                    provider_id: None,
+                    provider_name: None,
+                    model: None,
+                    duration_ms: None,
+                    notes: Vec::new(),
+                    auto: false,
+                    tools: Vec::new(),
+                    usage: None,
+                    attachments: Vec::new(),
+                    images: Vec::new(),
+                    changes: Vec::new(),
+                    kind: None,
+                    created_at: 1,
+                },
+                crate::store::ChatMessage {
+                    id: "follow-up".into(),
+                    role: "user".into(),
+                    content: "Follow-up task".into(),
+                    provider_id: None,
+                    provider_name: None,
+                    model: None,
+                    duration_ms: None,
+                    notes: Vec::new(),
+                    auto: false,
+                    tools: Vec::new(),
+                    usage: None,
+                    attachments: Vec::new(),
+                    images: Vec::new(),
+                    changes: Vec::new(),
+                    kind: None,
+                    created_at: 2,
+                },
+            ];
+            stored.runs.push(GraphRun {
+                id: "run".into(),
+                agent_id: "bot".into(),
+                thread_id: "parent".into(),
+                title: "Graph".into(),
+                goal: "Build".into(),
+                cwd,
+                check: None,
+                state: "running".into(),
+                nodes: vec![GraphNode {
+                    id: "build".into(),
+                    child_thread_id: Some("thread".into()),
+                    attempts: vec![crate::store::GraphAttempt {
+                        n: 1,
+                        turn_id: Some("graph-turn".into()),
+                        ..crate::store::GraphAttempt::default()
+                    }],
+                    ..GraphNode::default()
+                }],
+                started: 1,
+                updated: 1,
+                ended: None,
+            });
+            state.store.save(&stored).await.expect("save graph");
+        }
+        let runtime = BridgeRuntime::default();
+        let threads = thread_list(&state, &runtime, &json!({"bot":"Capri"}))
+            .await
+            .expect("thread list");
+        assert_eq!(threads["threads"][0]["graph_node"], true);
+        let error = undo_chat_turn(
+            &state,
+            &runtime,
+            &json!({"bot":"Capri","session":"thread","turn_id":"graph-turn"}),
+        )
+        .await
+        .expect_err("graph child undo refused");
+        assert_eq!(error.1, "Undo the parent turn instead");
+        let project_dir = project.path().to_str().expect("project path");
+        let snapshot = crate::checkpoint::begin(
+            &state.store,
+            "thread",
+            "follow-up",
+            Some(project_dir),
+        )
+        .await
+        .expect("follow-up checkpoint")
+        .expect("project checkpoint");
+        let follow_up_file = project.path().join("follow-up.txt");
+        tokio::fs::write(&follow_up_file, b"follow-up")
+            .await
+            .expect("write follow-up");
+        crate::checkpoint::finish(snapshot)
+            .await
+            .expect("finish follow-up checkpoint");
+        undo_chat_turn(&state, &runtime, &json!({"bot":"Capri","session":"thread"}))
+            .await
+            .expect("follow-up turn undo succeeds");
+        assert!(!follow_up_file.exists());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn verifier_unavailable_preserves_build_turn_ids_for_undo_guard() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let (state, server) = mock_chat_state(directory.path(), project.path(), Vec::new()).await;
+        let project_dir = project.path().to_string_lossy().into_owned();
+        let mut parent = Thread::new("Parent".into(), Some(project_dir.clone()), Vec::new());
+        parent.id = "parent".into();
+        parent.agent_id = Some("bot".into());
+        let stored_run = GraphRun {
+            id: "run".into(),
+            agent_id: "bot".into(),
+            thread_id: parent.id.clone(),
+            title: "Graph".into(),
+            goal: "Build".into(),
+            cwd: Some(project_dir),
+            state: "running".into(),
+            started: 1,
+            updated: 1,
+            nodes: vec![
+                GraphNode {
+                    id: "build".into(),
+                    label: "Build".into(),
+                    state: "done".into(),
+                    child_thread_id: Some("thread".into()),
+                    attempts: vec![crate::store::GraphAttempt {
+                        n: 1,
+                        outcome: "accepted".into(),
+                        turn_id: Some("graph-turn".into()),
+                        ..crate::store::GraphAttempt::default()
+                    }],
+                    ..GraphNode::default()
+                },
+                GraphNode {
+                    id: "verify".into(),
+                    label: "Verify".into(),
+                    role: "verify".into(),
+                    state: "waiting".into(),
+                    ..GraphNode::default()
+                },
+            ],
+            ..GraphRun::default()
+        };
+        let mut local_run = stored_run.clone();
+        local_run.nodes[0].attempts[0].turn_id = None;
+        {
+            let mut stored = state.store.state.lock().await;
+            let child = stored.threads.first_mut().expect("build child");
+            child.title = "Node: Build".into();
+            child.parent_thread_id = Some(parent.id.clone());
+            child.messages.push(crate::store::ChatMessage {
+                id: "graph-turn".into(),
+                role: "user".into(),
+                content: "Build the requested task".into(),
+                provider_id: None,
+                provider_name: None,
+                model: None,
+                duration_ms: None,
+                notes: Vec::new(),
+                auto: false,
+                tools: Vec::new(),
+                usage: None,
+                attachments: Vec::new(),
+                images: Vec::new(),
+                changes: Vec::new(),
+                kind: None,
+                created_at: 1,
+            });
+            stored.threads.push(parent.clone());
+            stored.runs.push(stored_run);
+            state.store.save(&stored).await.expect("save graph");
+        }
+        let (sender, _events) = mpsc::unbounded_channel();
+        assert!(
+            crate::api::start_graph_node(
+                &state,
+                &parent,
+                &mut local_run,
+                "verify",
+                Mode::Plan,
+                &sender,
+            )
+            .await
+            .expect("unavailable verifier")
+            .is_none()
+        );
+        {
+            let stored = state.store.state.lock().await;
+            assert_eq!(
+                stored.runs[0].nodes[0].attempts[0].turn_id.as_deref(),
+                Some("graph-turn")
+            );
+            assert_eq!(stored.runs[0].nodes[1].state, "failed");
+        }
+        let error = undo_chat_turn(
+            &state,
+            &BridgeRuntime::default(),
+            &json!({"bot":"Capri","session":"thread","turn_id":"graph-turn"}),
+        )
+        .await
+        .expect_err("graph build turn remains protected");
+        assert_eq!(error.1, "Undo the parent turn instead");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn graph_node_session_returns_chat_items_for_the_child_thread() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let (state, server) = mock_chat_state(directory.path(), project.path(), Vec::new()).await;
+        let mut child = Thread::new(
+            "Node: Build".into(),
+            Some(project.path().to_string_lossy().into_owned()),
+            Vec::new(),
+        );
+        child.id = "child".into();
+        child.agent_id = Some("bot".into());
+        child.parent_thread_id = Some("thread".into());
+        child.messages = vec![
+            crate::store::ChatMessage {
+                id: "user".into(),
+                role: "user".into(),
+                content: "Create hello.py".into(),
+                provider_id: None,
+                provider_name: None,
+                model: None,
+                duration_ms: None,
+                notes: Vec::new(),
+                auto: false,
+                tools: Vec::new(),
+                usage: None,
+                attachments: Vec::new(),
+                images: Vec::new(),
+                changes: Vec::new(),
+                kind: None,
+                created_at: 1_000,
+            },
+            crate::store::ChatMessage {
+                id: "assistant".into(),
+                role: "assistant".into(),
+                content: "The file is ready.".into(),
+                provider_id: Some("mock".into()),
+                provider_name: Some("Mock".into()),
+                model: Some("m".into()),
+                duration_ms: None,
+                notes: Vec::new(),
+                auto: false,
+                tools: vec![crate::store::ToolRun {
+                    id: "write".into(),
+                    name: "write_file".into(),
+                    args: json!({"path":"hello.py"}),
+                    ok: true,
+                    output: "Wrote hello.py".into(),
+                }],
+                usage: None,
+                attachments: Vec::new(),
+                images: Vec::new(),
+                changes: Vec::new(),
+                kind: None,
+                created_at: 2_000,
+            },
+        ];
+        {
+            let mut stored = state.store.state.lock().await;
+            stored.threads.push(child);
+            stored.runs.push(GraphRun {
+                id: "run".into(),
+                agent_id: "bot".into(),
+                thread_id: "thread".into(),
+                title: "Graph".into(),
+                goal: "Create a file".into(),
+                cwd: Some(project.path().to_string_lossy().into_owned()),
+                check: None,
+                state: "done".into(),
+                nodes: vec![GraphNode {
+                    id: "build".into(),
+                    label: "Build".into(),
+                    prompt: "Create hello.py".into(),
+                    role: "build".into(),
+                    state: "done".into(),
+                    child_thread_id: Some("child".into()),
+                    ..GraphNode::default()
+                }],
+                started: 1,
+                updated: 2,
+                ended: Some(2),
+            });
+            state.store.save(&stored).await.expect("save graph");
+        }
+        let runtime = BridgeRuntime::default();
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let result = dispatch(
+            &state,
+            &runtime,
+            &sender,
+            "runs.node_session",
+            &json!({"bot":"Capri","run":"run","node":"build"}),
+        )
+        .await
+        .expect("node session");
+        let session = &result["session"];
+        assert_eq!(session["kind"], "capri");
+        assert_eq!(session["prompt"], "Create hello.py");
+        assert_eq!(session["answer"], "The file is ready.");
+        assert_eq!(session["items"][0]["type"], "user");
+        assert_eq!(session["items"][0]["ts"], 1.0);
+        assert_eq!(session["items"][1]["type"], "step");
+        assert_eq!(session["items"][1]["tool"], "write_file");
+        assert_eq!(session["items"][1]["input"], "{\"path\":\"hello.py\"}");
+        assert_eq!(session["items"][1]["result"], "Wrote hello.py");
+        assert_eq!(session["items"][1]["ok"], true);
+        assert_eq!(session["items"][2]["type"], "assistant");
+        assert_eq!(session["items"][2]["text"], "The file is ready.");
+        assert_eq!(session["steps"].as_array().map(Vec::len), Some(1));
+        server.abort();
     }
 
     #[tokio::test]
@@ -6112,6 +7016,25 @@ mod tests {
     #[test]
     fn core_events_translate_to_chat_events() {
         let mut tool_names = HashMap::new();
+        assert_eq!(
+            translate_core_event(
+                "capri",
+                &json!({"type":"clarify","id":"ask","question":"Which?","session":"child"}),
+                &mut tool_names
+            ),
+            vec![json!({
+                "event":"clarify.request","bot":"capri","request_id":"ask",
+                "question":"Which?","session":"child","timeout_s":600
+            })]
+        );
+        assert_eq!(
+            translate_core_event(
+                "capri",
+                &json!({"type":"approval","id":"command","name":"run_command","session":"child"}),
+                &mut tool_names
+            )[0]["session"],
+            "child"
+        );
         assert_eq!(
             translate_core_event(
                 "capri",

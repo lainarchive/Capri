@@ -1059,13 +1059,13 @@ export function SessionView() {
               </button>
             )}
             {showChat && <SessionModel rec={rec} options={ss.models[rec.id]} note={ss.notes[rec.id]} />}
-            {showChat && s.supports("runs.list") && s.supports("runs.get") && s.supports("runs.cli") && <PanelToggle working={workingSubagents(c)} />}
+            {showChat && s.supports("runs.list") && s.supports("runs.get") && <PanelToggle working={workingSubagents(c)} />}
           </div>
         )}
         {termHead && (
           <div className="head-right ss-head-right">
             {/* the right panel follows the focused pane: what runs in it (its harness, model, subagents) */}
-            {s.supports("runs.list") && s.supports("runs.get") && s.supports("runs.cli") && <PanelToggle working={0} />}
+            {s.supports("runs.list") && s.supports("runs.get") && <PanelToggle working={0} />}
             <button
               type="button"
               className="ss-toggle"

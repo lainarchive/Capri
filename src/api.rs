@@ -33,8 +33,9 @@ use crate::{
     Error, Result, command_path::resolve_executable, mcp,
     provider::{self, ChatMessage, ProviderKind, ProviderView},
     store::{
-        Agent, Autonomy, ChatMessage as StoredMessage, Effort, Image, McpServer, McpTransport,
-        Mode, BrowserEngine, BrowserSettings, DevinSettings, Provider, ProviderLimits, RouteEntry, SandboxSettings, Store,
+        Agent, Autonomy, ChatMessage as StoredMessage, Effort, GraphAttempt,
+        GraphNode, GraphRun, Image, McpServer, McpTransport, Mode, BrowserEngine, BrowserSettings,
+        DevinSettings, Provider, ProviderLimits, RouteEntry, SandboxSettings, Store, now_seconds,
         TeamSettings, Thread, ToolRun, Usage, VoiceSettings, now_ms,
     },
 };
@@ -327,6 +328,7 @@ pub(crate) fn router_with_state(state: AppState, allowed_hosts: Vec<String>) -> 
         .route("/api/health", get(health))
         .route("/api/providers", get(list_providers).post(create_provider))
         .route("/api/pools", get(get_pools))
+        .route("/api/lanes", get(get_lanes).put(put_lanes))
         .route("/api/local-providers", get(local_providers))
         .route(
             "/api/local-providers/{id}/connect",
@@ -1088,6 +1090,36 @@ impl TeamSettingsView {
 
 async fn get_sandbox(State(state): State<AppState>) -> Json<SandboxSettings> {
     Json(state.store.state.lock().await.sandbox.clone())
+}
+
+async fn get_lanes(State(state): State<AppState>) -> Json<BTreeMap<String, Vec<RouteEntry>>> {
+    Json(state.store.state.lock().await.lanes.clone())
+}
+
+async fn put_lanes(
+    State(state): State<AppState>,
+    Json(input): Json<BTreeMap<String, Vec<RouteEntry>>>,
+) -> std::result::Result<Json<BTreeMap<String, Vec<RouteEntry>>>, ApiError> {
+    let allowed = ["quick", "deep", "visual", "review"];
+    let mut stored = state.store.state.lock().await;
+    for (lane, routes) in &input {
+        if !allowed.contains(&lane.as_str()) || routes.len() > 4 {
+            return Err(Error::Invalid("Model lanes must use quick, deep, visual, or review, with at most four routes.".into()).into());
+        }
+        if routes.iter().any(|route| {
+            !stored.providers.iter().any(|provider| {
+                provider.id == route.provider_id
+                    && provider.enabled
+                    && provider.models.iter().any(|model| model == &route.model)
+            })
+        }) {
+            return Err(Error::Invalid("Every model lane route must use an enabled provider and configured model.".into()).into());
+        }
+    }
+    stored.lanes = input;
+    let lanes = stored.lanes.clone();
+    state.store.save(&stored).await?;
+    Ok(Json(lanes))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -3671,6 +3703,7 @@ enum BuiltinTool {
     LoadSkill,
     PluginManager,
     Delegate,
+    PlanGraph,
     UpdateTodos,
     Browser,
 }
@@ -3692,7 +3725,9 @@ enum ToolTarget {
 fn tool_mutates_workspace(target: &ToolTarget) -> bool {
     matches!(
         target,
-        ToolTarget::Builtin(BuiltinTool::WriteFile | BuiltinTool::RunCommand)
+        ToolTarget::Builtin(
+            BuiltinTool::WriteFile | BuiltinTool::RunCommand | BuiltinTool::PlanGraph,
+        )
             | ToolTarget::Plugin { .. }
             | ToolTarget::Mcp { .. }
     )
@@ -3923,6 +3958,54 @@ async fn agent_toolset(
             ToolTarget::Builtin(BuiltinTool::Delegate),
         );
         toolset.definitions.push(delegate);
+        let lanes = state.store.state.lock().await.lanes.clone();
+        let lane_description = ["quick", "deep", "visual", "review"]
+            .iter()
+            .map(|lane| {
+                format!(
+                    "{lane}: {}",
+                    if lanes.get(*lane).is_some_and(|routes| !routes.is_empty()) {
+                        "configured"
+                    } else {
+                        "uses the thread's model"
+                    }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let plan_graph = provider::ProviderTool {
+            name: "plan_graph".into(),
+            description: format!(
+                "Plan and execute a validated task graph. Ready nodes run up to three at a time; a verifier checks the goal and optional command, with at most two repair rounds. Model lanes: {lane_description}."
+            ),
+            input_schema: json!({
+                "type":"object",
+                "properties":{
+                    "title":{"type":"string"},
+                    "goal":{"type":"string"},
+                    "check":{"type":"string"},
+                    "nodes":{"type":"array","minItems":1,"maxItems":12,"items":{
+                        "type":"object",
+                        "properties":{
+                            "id":{"type":"string","pattern":"^[a-z0-9-]{1,32}$"},
+                            "label":{"type":"string","maxLength":100},
+                            "prompt":{"type":"string","maxLength":20000},
+                            "deps":{"type":"array","items":{"type":"string"}},
+                            "lane":{"type":"string","enum":["quick","deep","visual","review"]}
+                        },
+                        "required":["id","label","prompt","deps"],
+                        "additionalProperties":false
+                    }}
+                },
+                "required":["title","goal","nodes"],
+                "additionalProperties":false
+            }),
+        };
+        toolset.targets.insert(
+            plan_graph.name.clone(),
+            ToolTarget::Builtin(BuiltinTool::PlanGraph),
+        );
+        toolset.definitions.push(plan_graph);
     }
     let mut skill_notes = Vec::new();
     for skill in crate::plugin::skill_sources(&state.store, &mut skill_notes).await {
@@ -4203,6 +4286,7 @@ fn needs_approval(
         Autonomy::Low => matches!(
             target,
             ToolTarget::Builtin(BuiltinTool::RunCommand)
+                | ToolTarget::Builtin(BuiltinTool::PlanGraph)
                 | ToolTarget::Plugin { .. }
                 | ToolTarget::Mcp { .. }
                 | ToolTarget::Builtin(BuiltinTool::PluginManager)
@@ -4211,6 +4295,7 @@ fn needs_approval(
             ToolTarget::Builtin(BuiltinTool::RunCommand) => {
                 command.is_some_and(risky_command)
             }
+            ToolTarget::Builtin(BuiltinTool::PlanGraph) => true,
             ToolTarget::Plugin { .. }
             | ToolTarget::Mcp { .. }
             | ToolTarget::Builtin(BuiltinTool::PluginManager) => true,
@@ -4551,6 +4636,1134 @@ async fn run_delegate(
     }
     let results: Vec<_> = replies.into_iter().flatten().collect();
     serde_json::to_string(&results).map_err(|error| error.to_string())
+}
+
+fn validate_graph_request(
+    arguments: &Value,
+) -> std::result::Result<(String, String, Option<String>, Vec<GraphNode>), String> {
+    let text = |key: &str, max: usize| {
+        arguments
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && value.chars().count() <= max)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("A non-empty {key} of at most {max} characters is required."))
+    };
+    let title = text("title", 100)?;
+    let goal = text("goal", 20_000)?;
+    let check = arguments
+        .get("check")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let input_nodes = arguments
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Graph nodes are required.".to_owned())?;
+    if input_nodes.is_empty() || input_nodes.len() > 12 {
+        return Err("A task graph must contain between 1 and 12 nodes.".into());
+    }
+    let mut ids = HashSet::new();
+    let mut nodes = Vec::with_capacity(input_nodes.len());
+    for input in input_nodes {
+        let id = input
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 32
+                    && id.bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+            })
+            .ok_or_else(|| "Node ids must match [a-z0-9-]{1,32}.".to_owned())?
+            .to_owned();
+        if !ids.insert(id.clone()) {
+            return Err(format!("Node id '{id}' is duplicated."));
+        }
+        let label = input
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|label| !label.is_empty() && label.chars().count() <= 100)
+            .ok_or_else(|| format!("Node '{id}' needs a label of at most 100 characters."))?
+            .to_owned();
+        let prompt = input
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|prompt| !prompt.is_empty() && prompt.chars().count() <= 20_000)
+            .ok_or_else(|| format!("Node '{id}' needs a prompt of at most 20,000 characters."))?
+            .to_owned();
+        let deps = input
+            .get("deps")
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("Node '{id}' needs a deps array."))?
+            .iter()
+            .map(|dep| {
+                dep.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("Node '{id}' dependencies must be ids."))
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let lane = input
+            .get("lane")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if lane
+            .as_deref()
+            .is_some_and(|lane| !["quick", "deep", "visual", "review"].contains(&lane))
+        {
+            return Err(format!("Node '{id}' uses an unknown model lane."));
+        }
+        nodes.push(GraphNode {
+            id,
+            label,
+            prompt,
+            deps,
+            lane,
+            role: "build".into(),
+            state: "waiting".into(),
+            ..GraphNode::default()
+        });
+    }
+    for node in &nodes {
+        for dep in &node.deps {
+            if !ids.contains(dep) {
+                return Err(format!("Node '{}' depends on missing node '{dep}'.", node.id));
+            }
+        }
+    }
+    graph_layers(&nodes)?;
+    Ok((title, goal, check, nodes))
+}
+
+pub(crate) fn graph_layers(nodes: &[GraphNode]) -> std::result::Result<HashMap<String, usize>, String> {
+    fn visit(
+        id: &str,
+        by_id: &HashMap<String, &GraphNode>,
+        layers: &mut HashMap<String, usize>,
+        visiting: &mut HashSet<String>,
+    ) -> std::result::Result<usize, String> {
+        if let Some(layer) = layers.get(id) {
+            return Ok(*layer);
+        }
+        if !visiting.insert(id.to_owned()) {
+            return Err(format!("The task graph contains a cycle through '{id}'."));
+        }
+        let Some(node) = by_id.get(id) else {
+            return Err(format!("Node '{id}' is missing."));
+        };
+        let mut layer = 0;
+        for dep in &node.deps {
+            layer = layer.max(visit(dep, by_id, layers, visiting)? + 1);
+        }
+        visiting.remove(id);
+        layers.insert(id.to_owned(), layer);
+        Ok(layer)
+    }
+
+    let by_id = nodes
+        .iter()
+        .map(|node| (node.id.clone(), node))
+        .collect::<HashMap<_, _>>();
+    let mut layers = HashMap::new();
+    let mut visiting = HashSet::new();
+    for node in nodes {
+        visit(&node.id, &by_id, &mut layers, &mut visiting)?;
+    }
+    Ok(layers)
+}
+
+fn graph_summary(text: &str) -> String {
+    text.chars().take(600).collect()
+}
+
+fn merge_graph_state(run: &mut GraphRun, stored: &GraphRun) {
+    for node in &mut run.nodes {
+        let Some(stored_node) = stored.nodes.iter().find(|candidate| candidate.id == node.id) else {
+            continue;
+        };
+        for stored_attempt in &stored_node.attempts {
+            if let Some(attempt) = node
+                .attempts
+                .iter_mut()
+                .find(|attempt| attempt.n == stored_attempt.n)
+                && stored_attempt.turn_id.is_some()
+            {
+                attempt.turn_id.clone_from(&stored_attempt.turn_id);
+            }
+        }
+        if node.state == "running"
+            && stored_node.state == "parked"
+            && stored_node
+                .summary
+                .as_deref()
+                .is_some_and(|summary| summary.starts_with("Needs you:"))
+        {
+            node.state.clone_from(&stored_node.state);
+            node.summary.clone_from(&stored_node.summary);
+            for stored_attempt in &stored_node.attempts {
+                if let Some(attempt) = node
+                    .attempts
+                    .iter_mut()
+                    .find(|attempt| attempt.n == stored_attempt.n)
+                {
+                    attempt.outcome.clone_from(&stored_attempt.outcome);
+                    attempt.reason.clone_from(&stored_attempt.reason);
+                }
+            }
+        }
+        for comment in &stored_node.comments {
+            if !node.comments.iter().any(|existing| {
+                existing.author == comment.author
+                    && existing.text == comment.text
+                    && existing.at == comment.at
+            }) {
+                node.comments.push(comment.clone());
+            }
+        }
+        node.comments.sort_by_key(|comment| comment.at);
+    }
+}
+
+async fn save_graph(state: &AppState, run: &GraphRun) -> std::result::Result<(), String> {
+    let mut stored = state.store.state.lock().await;
+    let mut updated = run.clone();
+    if let Some(index) = stored.runs.iter().position(|existing| existing.id == run.id) {
+        merge_graph_state(&mut updated, &stored.runs[index]);
+        stored.runs[index] = updated;
+    } else {
+        stored.runs.push(updated);
+    }
+    stored.runs.sort_by(|left, right| {
+        right
+            .started
+            .cmp(&left.started)
+            .then_with(|| right.updated.cmp(&left.updated))
+    });
+    stored.runs.truncate(100);
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) async fn start_graph_node(
+    state: &AppState,
+    parent: &Thread,
+    run: &mut GraphRun,
+    node_id: &str,
+    mode: Mode,
+    sender: &UnboundedSender<String>,
+) -> std::result::Result<Option<String>, String> {
+    let now = now_seconds();
+    let (title, verifier) = {
+        let node = run
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == node_id)
+            .ok_or_else(|| format!("Graph node '{node_id}' not found."))?;
+        node.state = "running".into();
+        let attempt_number = match u32::try_from(node.attempts.len()) {
+            Ok(number) => number.saturating_add(1),
+            Err(_) => u32::MAX,
+        };
+        node.attempts.push(GraphAttempt {
+            n: attempt_number,
+            outcome: "open".into(),
+            started: Some(now),
+            lane: node.lane.clone(),
+            ..GraphAttempt::default()
+        });
+        (node.label.clone(), node.role == "verify")
+    };
+    run.updated = now;
+    let mut stored = state.store.state.lock().await;
+    if !stored.threads.iter().any(|thread| thread.id == parent.id) {
+        return Err("Parent thread not found.".into());
+    }
+    let mut route = run
+        .nodes
+        .iter()
+        .find(|node| node.id == node_id)
+        .and_then(|node| node.lane.as_deref())
+        .and_then(|lane| stored.lanes.get(lane))
+        .filter(|routes| !routes.is_empty())
+        .cloned()
+        .unwrap_or_else(|| parent.route.clone());
+    if verifier {
+        route.retain(|entry| {
+            stored
+                .providers
+                .iter()
+                .any(|provider| provider.id == entry.provider_id && provider.kind != ProviderKind::Cli)
+        });
+    }
+    if verifier && route.is_empty() {
+        let reason = "The verifier needs an API model: set the Review lane.";
+        if let Some(node) = run.nodes.iter_mut().find(|node| node.id == node_id) {
+            node.state = "failed".into();
+            node.summary = Some(reason.into());
+            if let Some(attempt) = node.attempts.last_mut() {
+                attempt.outcome = "failed".into();
+                attempt.reason = Some(reason.into());
+                attempt.ended = Some(now_seconds());
+            }
+        }
+        run.updated = now_seconds();
+        let Some(run_index) = stored.runs.iter().position(|existing| existing.id == run.id) else {
+            return Err("Graph run not found.".into());
+        };
+        merge_graph_state(run, &stored.runs[run_index]);
+        stored.runs[run_index] = run.clone();
+        state
+            .store
+            .save(&stored)
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok(None);
+    }
+    let mut child = Thread::new(
+        format!("Node: {title}"),
+        parent.project_dir.clone(),
+        route,
+    );
+    child.mode = mode;
+    child.agent_id = parent.agent_id.clone();
+    child.parent_thread_id = Some(parent.id.clone());
+    child.autonomy = parent.autonomy;
+    child.auto_approve = parent.auto_approve;
+    let child_id = child.id.clone();
+    if let Some(node) = run.nodes.iter_mut().find(|node| node.id == node_id) {
+        node.child_thread_id = Some(child_id.clone());
+    }
+    run.updated = now_seconds();
+    let Some(run_index) = stored.runs.iter().position(|existing| existing.id == run.id) else {
+        return Err("Graph run not found.".into());
+    };
+    merge_graph_state(run, &stored.runs[run_index]);
+    stored.runs[run_index] = run.clone();
+    stored.threads.push(child);
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| error.to_string())?;
+    emit(
+        sender,
+        json!({
+            "type":"thread_added",
+            "thread":child_id,
+            "title":format!("Node: {title}"),
+            "parent_thread_id":parent.id,
+            "agent_id":parent.agent_id,
+            "project_dir":parent.project_dir
+        }),
+    );
+    Ok(Some(child_id))
+}
+
+struct GraphChildResult {
+    answer: String,
+    ok: bool,
+    provider_id: Option<String>,
+    model: Option<String>,
+}
+
+async fn graph_node_turn_started(
+    state: &AppState,
+    run_id: &str,
+    node_id: &str,
+    thread_id: &str,
+) -> std::result::Result<(), String> {
+    let mut stored = state.store.state.lock().await;
+    let turn_id = stored
+        .threads
+        .iter()
+        .find(|thread| thread.id == thread_id)
+        .and_then(|thread| {
+            thread
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == "user")
+        })
+        .map(|message| message.id.clone())
+        .ok_or_else(|| "Graph child turn was not recorded.".to_owned())?;
+    let Some(run) = stored.runs.iter_mut().find(|run| run.id == run_id) else {
+        return Err("Graph run not found.".into());
+    };
+    let Some(node) = run.nodes.iter_mut().find(|node| node.id == node_id) else {
+        return Err("Graph node not found.".into());
+    };
+    let Some(attempt) = node.attempts.last_mut() else {
+        return Err("Graph node attempt not found.".into());
+    };
+    attempt.turn_id = Some(turn_id);
+    run.updated = now_seconds();
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn graph_node_waiting(
+    state: &AppState,
+    run_id: &str,
+    node_id: &str,
+    question: &str,
+) -> std::result::Result<(), String> {
+    let waiting = graph_summary(&format!("Needs you: {question}"));
+    let mut stored = state.store.state.lock().await;
+    let Some(run) = stored.runs.iter_mut().find(|run| run.id == run_id) else {
+        return Err("Graph run not found.".into());
+    };
+    let Some(node) = run.nodes.iter_mut().find(|node| node.id == node_id) else {
+        return Err("Graph node not found.".into());
+    };
+    node.state = "parked".into();
+    node.summary = Some(waiting.clone());
+    if let Some(attempt) = node.attempts.last_mut() {
+        attempt.outcome = "blocked".into();
+        attempt.reason = Some(waiting);
+    }
+    run.updated = now_seconds();
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn graph_node_resumed(
+    state: &AppState,
+    run_id: &str,
+    node_id: &str,
+) -> std::result::Result<(), String> {
+    let mut stored = state.store.state.lock().await;
+    let Some(run) = stored.runs.iter_mut().find(|run| run.id == run_id) else {
+        return Err("Graph run not found.".into());
+    };
+    let Some(node) = run.nodes.iter_mut().find(|node| node.id == node_id) else {
+        return Err("Graph node not found.".into());
+    };
+    node.state = "running".into();
+    node.summary = None;
+    if let Some(attempt) = node.attempts.last_mut() {
+        attempt.outcome = "open".into();
+        attempt.reason = None;
+    }
+    run.updated = now_seconds();
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+fn run_graph_child(
+    state: AppState,
+    run_id: String,
+    node_id: String,
+    thread_id: String,
+    prompt: String,
+    sender: UnboundedSender<String>,
+    cancellation: CancellationToken,
+) -> futures_util::future::BoxFuture<'static, GraphChildResult> {
+    Box::pin(async move {
+        let mut receiver = match start_message_cancellable(
+            state.clone(),
+            thread_id.clone(),
+            PostMessage {
+                content: prompt,
+                route: None,
+                replace_from: None,
+                attachments: Vec::new(),
+                images: Vec::new(),
+                auto: false,
+            },
+            cancellation.clone(),
+        )
+        .await
+        {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                return GraphChildResult {
+                    answer: error.0.to_string(),
+                    ok: false,
+                    provider_id: None,
+                    model: None,
+                };
+            }
+        };
+        if let Err(error) = graph_node_turn_started(&state, &run_id, &node_id, &thread_id).await {
+            cancellation.cancel();
+            return GraphChildResult {
+                answer: error,
+                ok: false,
+                provider_id: None,
+                model: None,
+            };
+        }
+        let mut answer = String::new();
+        let mut ok = false;
+        let mut waiting_request = None;
+        let mut state_error = None;
+        while let Some(frame) = receiver.recv().await {
+            let data = frame
+                .trim()
+                .strip_prefix("data: ")
+                .map_or(frame.trim(), |data| data);
+            let Ok(event) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            match event.get("type").and_then(Value::as_str) {
+                Some("approval" | "clarify") => {
+                    let request_id = event
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let question = if event.get("type").and_then(Value::as_str) == Some("approval") {
+                        let name = event
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("requested action");
+                        event
+                            .get("args")
+                            .filter(|args| !args.is_null())
+                            .map_or_else(
+                                || format!("Allow {name}?"),
+                                |args| format!("Allow {name}: {args}?"),
+                            )
+                    } else {
+                        event
+                            .get("question")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Question requested.")
+                            .to_owned()
+                    };
+                    if let Err(error) =
+                        graph_node_waiting(&state, &run_id, &node_id, &question).await
+                    {
+                        state_error = Some(error);
+                    }
+                    waiting_request = Some(request_id);
+                    let mut forwarded = event;
+                    forwarded["session"] = json!(thread_id);
+                    emit(&sender, forwarded);
+                }
+                Some("tool_result")
+                    if event.get("id").and_then(Value::as_str) == waiting_request.as_deref() =>
+                {
+                    if let Err(error) = graph_node_resumed(&state, &run_id, &node_id).await {
+                        state_error = Some(error);
+                    }
+                    waiting_request = None;
+                }
+                Some("done" | "message") => {
+                    if let Some(content) =
+                        event.pointer("/message/content").and_then(Value::as_str)
+                    {
+                        answer = content.to_owned();
+                    }
+                    if event.get("type").and_then(Value::as_str) == Some("done") {
+                        ok = true;
+                    }
+                }
+                Some("error") => {
+                    answer = event
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| "Child thread failed.".to_owned(), str::to_owned);
+                    ok = false;
+                }
+                _ => {}
+            }
+        }
+        if !ok && answer.is_empty() {
+            answer = "Child thread ended without a completed response.".into();
+        }
+        if let Some(error) = state_error {
+            answer = format!("Could not update graph wait state: {error}");
+            ok = false;
+        }
+        let (provider_id, model) = {
+            let stored = state.store.state.lock().await;
+            stored
+                .threads
+                .iter()
+                .find(|thread| thread.id == thread_id)
+                .and_then(|thread| {
+                    thread
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|message| message.role == "assistant")
+                })
+                .map_or((None, None), |message| {
+                    (message.provider_id.clone(), message.model.clone())
+                })
+        };
+        GraphChildResult {
+            answer,
+            ok,
+            provider_id,
+            model,
+        }
+    })
+}
+
+fn settle_graph_node(run: &mut GraphRun, node_id: &str, result: &GraphChildResult) {
+    let now = now_seconds();
+    if let Some(node) = run.nodes.iter_mut().find(|node| node.id == node_id) {
+        node.state = if result.ok { "done" } else { "failed" }.into();
+        node.summary = Some(graph_summary(&result.answer));
+        node.provider_id = result.provider_id.clone();
+        node.model = result.model.clone();
+        if let Some(attempt) = node.attempts.last_mut() {
+            attempt.outcome = if result.ok { "accepted" } else { "failed" }.into();
+            attempt.ended = Some(now);
+            attempt.model = result.model.clone();
+            if !result.ok {
+                attempt.reason = Some(graph_summary(&result.answer));
+            }
+        }
+    }
+    run.updated = now;
+}
+
+fn cancel_graph_nodes(run: &mut GraphRun) {
+    let now = now_seconds();
+    for node in &mut run.nodes {
+        if node.state == "running" || node.state == "waiting" || node.state == "parked" {
+            node.state = "cancelled".into();
+            node.summary = Some("Turn cancelled.".into());
+            if let Some(attempt) = node.attempts.last_mut()
+                && matches!(attempt.outcome.as_str(), "open" | "blocked")
+            {
+                attempt.outcome = "cancelled".into();
+                attempt.ended = Some(now);
+                attempt.reason = Some("Turn cancelled.".into());
+            }
+        }
+    }
+    run.state = "cancelled".into();
+    run.ended = Some(now);
+    run.updated = now;
+}
+
+fn graph_dependency_prompt(run: &GraphRun, node: &GraphNode) -> String {
+    let summaries = node
+        .deps
+        .iter()
+        .filter_map(|dep| run.nodes.iter().find(|candidate| candidate.id == *dep))
+        .map(|dep| format!(
+            "- {} ({}): {}",
+            dep.label,
+            dep.id,
+            dep.summary.as_deref().map_or("No summary.", |summary| summary)
+        ))
+        .collect::<Vec<_>>();
+    if summaries.is_empty() {
+        node.prompt.clone()
+    } else {
+        format!(
+            "Task graph goal: {}\n\nDependency summaries:\n{}\n\nTask:\n{}",
+            run.goal,
+            summaries.join("\n"),
+            node.prompt
+        )
+    }
+}
+
+struct GraphExecution<'a> {
+    sender: &'a UnboundedSender<String>,
+    cancellation: &'a CancellationToken,
+}
+
+async fn run_graph_node(
+    state: &AppState,
+    parent: &Thread,
+    run: &mut GraphRun,
+    node_id: &str,
+    prompt: String,
+    mode: Mode,
+    execution: &GraphExecution<'_>,
+) -> std::result::Result<GraphChildResult, String> {
+    let Some(child_id) =
+        start_graph_node(state, parent, run, node_id, mode, execution.sender).await?
+    else {
+        let reason = run
+            .nodes
+            .iter()
+            .find(|node| node.id == node_id)
+            .and_then(|node| node.summary.as_deref())
+            .unwrap_or("The verifier needs an API model: set the Review lane.");
+        return Ok(GraphChildResult {
+            answer: format!("VERDICT: FAIL: {reason}"),
+            ok: false,
+            provider_id: None,
+            model: None,
+        });
+    };
+    let result = run_graph_child(
+        state.clone(),
+        run.id.clone(),
+        node_id.to_owned(),
+        child_id,
+        prompt,
+        execution.sender.clone(),
+        execution.cancellation.child_token(),
+    )
+    .await;
+    if execution.cancellation.is_cancelled() {
+        cancel_graph_nodes(run);
+    } else {
+        settle_graph_node(run, node_id, &result);
+    }
+    save_graph(state, run).await?;
+    Ok(result)
+}
+
+fn graph_internal_id(run: &GraphRun, prefix: &str, number: usize) -> String {
+    let suffix = if number == 0 {
+        String::new()
+    } else {
+        format!("-{number}")
+    };
+    let id = format!("{prefix}{suffix}");
+    if run.nodes.iter().any(|node| node.id == id) {
+        graph_internal_id(run, prefix, number.saturating_add(1))
+    } else {
+        id
+    }
+}
+
+fn graph_verdict(answer: &str) -> std::result::Result<(), String> {
+    let Some(line) = answer.trim().lines().last().map(str::trim) else {
+        return Err("Verifier returned no verdict.".into());
+    };
+    if line == "VERDICT: PASS" {
+        Ok(())
+    } else if let Some(reason) = line.strip_prefix("VERDICT: FAIL:") {
+        let reason = reason.trim();
+        Err(if reason.is_empty() {
+            "Verifier returned VERDICT: FAIL without a reason.".into()
+        } else {
+            reason.to_owned()
+        })
+    } else {
+        Err("Verifier must end with VERDICT: PASS or VERDICT: FAIL: <reason>.".into())
+    }
+}
+
+async fn graph_check_output(
+    state: &AppState,
+    parent: &Thread,
+    run: &GraphRun,
+    cancellation: &CancellationToken,
+) -> (bool, String) {
+    let Some(check) = run.check.as_deref() else {
+        return (true, "No check command was configured.".into());
+    };
+    let Some(project_dir) = parent.project_dir.as_deref() else {
+        return (false, "Check could not run: project folder is unavailable.".into());
+    };
+    match run_project_command_for_thread_with_timeout(
+        state,
+        parent,
+        project_dir,
+        check,
+        cancellation,
+        Duration::from_secs(10 * 60),
+    )
+    .await
+    {
+        Ok(output) => (true, truncate_output(&output, 32 * 1024)),
+        Err(error) => (false, truncate_output(&error.to_string(), 32 * 1024)),
+    }
+}
+
+async fn run_plan_graph(
+    state: &AppState,
+    parent: &Thread,
+    arguments: &Value,
+    sender: &UnboundedSender<String>,
+    cancellation: &CancellationToken,
+) -> std::result::Result<String, String> {
+    let (title, goal, check, nodes) = validate_graph_request(arguments)?;
+    let agent_id = parent
+        .agent_id
+        .clone()
+        .ok_or_else(|| "Task graphs require a bot thread.".to_owned())?;
+    let now = now_seconds();
+    let mut run = GraphRun {
+        id: Uuid::new_v4().to_string(),
+        agent_id,
+        thread_id: parent.id.clone(),
+        title,
+        goal,
+        cwd: parent.project_dir.clone(),
+        check,
+        state: "running".into(),
+        nodes,
+        started: now,
+        updated: now,
+        ended: None,
+    };
+    {
+        let mut stored = state.store.state.lock().await;
+        if !stored.threads.iter().any(|thread| thread.id == parent.id) {
+            return Err("Parent thread not found.".into());
+        }
+        stored.runs.push(run.clone());
+        stored
+            .runs
+            .sort_by_key(|run| std::cmp::Reverse(run.started));
+        stored.runs.truncate(100);
+        state
+            .store
+            .save(&stored)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+
+    let mut joined = tokio::task::JoinSet::new();
+    loop {
+        if cancellation.is_cancelled() {
+            cancel_graph_nodes(&mut run);
+            save_graph(state, &run).await?;
+            return graph_tool_result(&run, Some("CANCELLED".into()));
+        }
+        let mut changed = false;
+        let waiting_ids = run
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.state == "waiting"
+                    && node.deps.iter().any(|dep| {
+                        run.nodes
+                            .iter()
+                            .find(|candidate| candidate.id == *dep)
+                            .is_some_and(|candidate| {
+                                matches!(candidate.state.as_str(), "failed" | "blocked" | "cancelled")
+                            })
+                    })
+            })
+            .map(|node| node.id.clone())
+            .collect::<Vec<_>>();
+        for id in waiting_ids {
+            let reason = run
+                .nodes
+                .iter()
+                .find(|node| node.id == id)
+                .map(|node| {
+                    node.deps
+                        .iter()
+                        .filter(|dep| {
+                            run.nodes.iter().any(|candidate| {
+                                candidate.id == **dep
+                                    && matches!(candidate.state.as_str(), "failed" | "blocked" | "cancelled")
+                            })
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_else(Vec::new);
+            if let Some(node) = run.nodes.iter_mut().find(|node| node.id == id) {
+                node.state = "blocked".into();
+                node.summary = Some(format!("Blocked by failed dependencies: {}.", reason.join(", ")));
+            }
+            changed = true;
+        }
+        if changed {
+            run.updated = now_seconds();
+            save_graph(state, &run).await?;
+        }
+
+        while joined.len() < 3 {
+            let ready_id = run
+                .nodes
+                .iter()
+                .find(|node| {
+                    node.role == "build"
+                        && node.state == "waiting"
+                        && node.deps.iter().all(|dep| {
+                            run.nodes
+                                .iter()
+                                .find(|candidate| candidate.id == *dep)
+                                .is_some_and(|candidate| candidate.state == "done")
+                        })
+                })
+                .map(|node| node.id.clone());
+            let Some(ready_id) = ready_id else {
+                break;
+            };
+            let prompt = run
+                .nodes
+                .iter()
+                .find(|node| node.id == ready_id)
+                .map(|node| graph_dependency_prompt(&run, node))
+                .ok_or_else(|| format!("Graph node '{ready_id}' not found."))?;
+            let child_id = start_graph_node(state, parent, &mut run, &ready_id, Mode::Build, sender)
+                .await?
+                .ok_or_else(|| format!("Build node '{ready_id}' did not start."))?;
+            let child_state = state.clone();
+            let child_cancel = cancellation.child_token();
+            let child_run_id = run.id.clone();
+            let child_node_id = ready_id.clone();
+            let child_sender = sender.clone();
+            joined.spawn(async move {
+                let result = run_graph_child(
+                    child_state,
+                    child_run_id,
+                    child_node_id,
+                    child_id,
+                    prompt,
+                    child_sender,
+                    child_cancel,
+                )
+                .await;
+                (ready_id, result)
+            });
+        }
+
+        if joined.is_empty() {
+            if run
+                .nodes
+                .iter()
+                .filter(|node| node.role == "build")
+                .all(|node| matches!(node.state.as_str(), "done" | "failed" | "blocked" | "cancelled"))
+            {
+                break;
+            }
+            continue;
+        }
+        tokio::select! {
+            _ = cancellation.cancelled() => {}
+            result = joined.join_next() => {
+                match result {
+                    Some(Ok((node_id, result))) => {
+                        if cancellation.is_cancelled() {
+                            cancel_graph_nodes(&mut run);
+                        } else {
+                            settle_graph_node(&mut run, &node_id, &result);
+                        }
+                        save_graph(state, &run).await?;
+                    }
+                    Some(Err(error)) => {
+                        if cancellation.is_cancelled() {
+                            cancel_graph_nodes(&mut run);
+                        } else {
+                            let error_text = format!("Graph node task failed: {error}");
+                            for node in run.nodes.iter_mut().filter(|node| node.state == "running") {
+                                node.state = "failed".into();
+                                node.summary = Some(graph_summary(&error_text));
+                                if let Some(attempt) = node.attempts.last_mut() {
+                                    attempt.outcome = "failed".into();
+                                    attempt.reason = Some(graph_summary(&error_text));
+                                    attempt.ended = Some(now_seconds());
+                                }
+                            }
+                            run.updated = now_seconds();
+                        }
+                        save_graph(state, &run).await?;
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    let all_build_ids = run
+        .nodes
+        .iter()
+        .filter(|node| node.role == "build")
+        .map(|node| node.id.clone())
+        .collect::<Vec<_>>();
+    let mut verdict = String::new();
+    let mut previous_repair_id: Option<String> = None;
+    for repair_round in 0..=2 {
+        if cancellation.is_cancelled() {
+            cancel_graph_nodes(&mut run);
+            save_graph(state, &run).await?;
+            return graph_tool_result(&run, Some("CANCELLED".into()));
+        }
+        let verify_id = graph_internal_id(&run, "verify", repair_round);
+        let mut verify_deps = all_build_ids.clone();
+        if let Some(repair_id) = previous_repair_id.as_ref() {
+            verify_deps.push(repair_id.clone());
+        }
+        run.nodes.push(GraphNode {
+            id: verify_id.clone(),
+            label: "Verify".into(),
+            prompt: String::new(),
+            deps: verify_deps,
+            lane: Some("review".into()),
+            role: "verify".into(),
+            state: "waiting".into(),
+            ..GraphNode::default()
+        });
+        run.updated = now_seconds();
+        save_graph(state, &run).await?;
+        let (check_ok, check_output) = graph_check_output(state, parent, &run, cancellation).await;
+        if cancellation.is_cancelled() {
+            continue;
+        }
+        let node_summaries = run
+            .nodes
+            .iter()
+            .filter(|node| node.role == "build" || node.role == "repair")
+            .map(|node| {
+                format!(
+                    "- {} ({}; {}): {}",
+                    node.label,
+                    node.id,
+                    node.state,
+                    node.summary.as_deref().map_or("No summary.", |summary| summary)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let prompt = format!(
+            "Verify this task graph.\n\nGoal:\n{}\n\nNode summaries:\n{}\n\nCheck command result: {}\n{}\n\nAssess whether the goal is satisfied. End your response with exactly one final line: VERDICT: PASS, or VERDICT: FAIL: <reason>.",
+            run.goal,
+            node_summaries,
+            if check_ok { "passed" } else { "failed" },
+            check_output
+        );
+        if let Some(node) = run.nodes.iter_mut().find(|node| node.id == verify_id) {
+            node.prompt = prompt.clone();
+            node.state = "waiting".into();
+        }
+        let execution = GraphExecution {
+            sender,
+            cancellation,
+        };
+        let result = run_graph_node(
+            state,
+            parent,
+            &mut run,
+            &verify_id,
+            prompt,
+            Mode::Plan,
+            &execution,
+        )
+        .await?;
+        if cancellation.is_cancelled() {
+            continue;
+        }
+        let verification = if check_ok {
+            graph_verdict(&result.answer)
+        } else {
+            let first_lines = check_output.lines().take(3).collect::<Vec<_>>().join("\n");
+            let detail = graph_summary(&first_lines);
+            Err(format!(
+                "check command failed: {}",
+                if detail.is_empty() { "No output." } else { &detail }
+            ))
+        };
+        match verification {
+            Ok(()) => {
+                verdict = "PASS".into();
+                if let Some(node) = run.nodes.iter_mut().find(|node| node.id == verify_id) {
+                    node.state = "done".into();
+                    node.summary = Some(graph_summary(&result.answer));
+                }
+                break;
+            }
+            Err(reason) => {
+                verdict = format!("FAIL: {reason}");
+                if let Some(node) = run.nodes.iter_mut().find(|node| node.id == verify_id) {
+                    node.state = "failed".into();
+                    node.summary = Some(graph_summary(&reason));
+                    if let Some(attempt) = node.attempts.last_mut() {
+                        attempt.outcome = "failed".into();
+                        attempt.reason = Some(graph_summary(&reason));
+                    }
+                }
+                save_graph(state, &run).await?;
+                if repair_round == 2 {
+                    break;
+                }
+                let repair_id = graph_internal_id(&run, "repair", repair_round + 1);
+                let repair_target = run
+                    .nodes
+                    .iter()
+                    .find(|node| {
+                        node.role == "build"
+                            && matches!(node.state.as_str(), "failed" | "blocked")
+                    })
+                    .map_or_else(|| verify_id.clone(), |node| node.id.clone());
+                let mut repair_deps = all_build_ids.clone();
+                repair_deps.push(verify_id.clone());
+                let repair_prompt = format!(
+                    "Repair the task graph after verification failed.\n\nGoal:\n{}\n\nVerifier failure:\n{}\n\nNode summaries:\n{}\n\nMake the changes needed to satisfy the goal. Do not claim success; the graph will be verified again.",
+                    run.goal, reason, node_summaries
+                );
+                run.nodes.push(GraphNode {
+                    id: repair_id.clone(),
+                    label: format!("Repair {}", repair_round + 1),
+                    prompt: repair_prompt.clone(),
+                    deps: repair_deps,
+                    lane: Some("deep".into()),
+                    role: "repair".into(),
+                    repair_of: Some(repair_target),
+                    state: "waiting".into(),
+                    ..GraphNode::default()
+                });
+                run.updated = now_seconds();
+                save_graph(state, &run).await?;
+                let _ = run_graph_node(
+                    state,
+                    parent,
+                    &mut run,
+                    &repair_id,
+                    repair_prompt,
+                    Mode::Build,
+                    &execution,
+                )
+                .await?;
+                previous_repair_id = Some(repair_id);
+            }
+        }
+    }
+    if cancellation.is_cancelled() {
+        cancel_graph_nodes(&mut run);
+        save_graph(state, &run).await?;
+        return graph_tool_result(&run, Some("CANCELLED".into()));
+    }
+    run.state = if verdict == "PASS" {
+        "done".into()
+    } else {
+        "failed".into()
+    };
+    run.ended = Some(now_seconds());
+    run.updated = now_seconds();
+    save_graph(state, &run).await?;
+    graph_tool_result(&run, Some(verdict))
+}
+
+fn graph_tool_result(
+    run: &GraphRun,
+    verdict: Option<String>,
+) -> std::result::Result<String, String> {
+    serde_json::to_string(&json!({
+        "run":run.id,
+        "state":run.state,
+        "verdict":verdict,
+        "nodes":run.nodes.iter().map(|node| json!({
+            "id":node.id,
+            "state":node.state,
+            "summary":node.summary
+        })).collect::<Vec<_>>()
+    }))
+    .map_err(|error| error.to_string())
 }
 
 fn run_child_task(
@@ -4900,7 +6113,10 @@ async fn run_builtin(
             BuiltinTool::LoadSkill => Err(Error::Invalid(
                 "The load_skill tool requires an active chat turn.".into(),
             )),
-            BuiltinTool::PluginManager | BuiltinTool::Delegate | BuiltinTool::UpdateTodos => Err(
+            BuiltinTool::PluginManager
+            | BuiltinTool::Delegate
+            | BuiltinTool::PlanGraph
+            | BuiltinTool::UpdateTodos => Err(
                 Error::Invalid("This tool requires an active chat turn.".into()),
             ),
             BuiltinTool::Browser => run_browser_tool(state, thread, args, cancellation).await,
@@ -5435,6 +6651,36 @@ async fn execute_agent_tool(
                             },
                             |output| mcp::ToolResult { ok: true, output },
                         )
+                    } else if matches!(tool, BuiltinTool::PlanGraph) {
+                        execution.tools_ran = true;
+                        let graph_state = (*state).clone();
+                        let graph_thread = (*thread).clone();
+                        let graph_args = call.arguments.clone();
+                        let graph_sender = (*sender).clone();
+                        let graph_cancellation = (*cancellation).clone();
+                        tokio::spawn(async move {
+                            run_plan_graph(
+                                &graph_state,
+                                &graph_thread,
+                                &graph_args,
+                                &graph_sender,
+                                &graph_cancellation,
+                            )
+                            .await
+                        })
+                            .await
+                            .map_or_else(
+                                |_| mcp::ToolResult {
+                                    ok: false,
+                                    output: "Graph executor task failed.".into(),
+                                },
+                                |result| {
+                                    result.map_or_else(
+                                        |output| mcp::ToolResult { ok: false, output },
+                                        |output| mcp::ToolResult { ok: true, output },
+                                    )
+                                },
+                            )
                     } else if matches!(tool, BuiltinTool::LoadSkill) {
                         let name = call
                             .arguments
@@ -11469,6 +12715,26 @@ data: [DONE]
     async fn delegation_test_state(
         directory: &std::path::Path,
         delay: std::time::Duration,
+        verify_response: &'static str,
+    ) -> (
+        AppState,
+        Thread,
+        tokio::task::JoinHandle<()>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+    ) {
+        delegation_test_state_with_verification_responses(
+            directory,
+            delay,
+            vec![verify_response],
+        )
+        .await
+    }
+
+    async fn delegation_test_state_with_verification_responses(
+        directory: &std::path::Path,
+        delay: std::time::Duration,
+        verify_responses: Vec<&'static str>,
     ) -> (
         AppState,
         Thread,
@@ -11478,6 +12744,7 @@ data: [DONE]
     ) {
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
+        let verification_requests = Arc::new(AtomicUsize::new(0));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("fake provider listener");
@@ -11487,10 +12754,31 @@ data: [DONE]
             post({
                 let active = Arc::clone(&active);
                 let peak = Arc::clone(&peak);
-                move |Json(_body): Json<Value>| {
+                let verification_requests = Arc::clone(&verification_requests);
+                let verify_responses = verify_responses.clone();
+                move |Json(body): Json<Value>| {
                     let current = active.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(current, Ordering::SeqCst);
                     let active = Arc::clone(&active);
+                    let verification_requests = Arc::clone(&verification_requests);
+                    let verify_responses = verify_responses.clone();
+                    let verifying = body
+                        .pointer("/messages")
+                        .and_then(Value::as_array)
+                        .is_some_and(|messages| messages.iter().any(|message| {
+                            message.get("content").and_then(Value::as_str)
+                                .is_some_and(|content| content.contains("Assess whether the goal is satisfied"))
+                        }));
+                    let content = if verifying {
+                        let index = verification_requests.fetch_add(1, Ordering::SeqCst);
+                        verify_responses
+                            .get(index)
+                            .copied()
+                            .or_else(|| verify_responses.last().copied())
+                            .unwrap_or("VERDICT: PASS")
+                    } else {
+                        "child reply"
+                    };
                     async move {
                         tokio::time::sleep(delay).await;
                         active.fetch_sub(1, Ordering::SeqCst);
@@ -11498,7 +12786,7 @@ data: [DONE]
                             .status(StatusCode::OK)
                             .header(header::CONTENT_TYPE, "text/event-stream")
                             .body(Body::from(
-                                "data: {\"choices\":[{\"delta\":{\"content\":\"child reply\"}}]}\n\ndata: [DONE]\n\n",
+                                format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{content}\"}}}}]}}\n\ndata: [DONE]\n\n"),
                             ))
                             .expect("fake provider response")
                     }
@@ -11520,6 +12808,7 @@ data: [DONE]
             }],
         );
         parent.id = "parent".into();
+        parent.agent_id = Some("agent".into());
         {
             let mut stored = store.state.lock().await;
             stored.providers.push(Provider {
@@ -11544,7 +12833,7 @@ data: [DONE]
     async fn delegate_runs_children_three_at_a_time_and_returns_their_replies() {
         let directory = tempfile::tempdir().expect("delegation data");
         let (state, parent, server, _, peak) =
-            delegation_test_state(directory.path(), std::time::Duration::from_millis(80)).await;
+            delegation_test_state(directory.path(), std::time::Duration::from_millis(80), "VERDICT: PASS").await;
         let (sender, _receiver) = mpsc::unbounded_channel();
         let tasks = json!({"tasks":[
             {"title":"One","prompt":"Task one"},
@@ -11584,7 +12873,7 @@ data: [DONE]
     async fn interrupting_parent_cancels_delegated_children() {
         let directory = tempfile::tempdir().expect("delegation data");
         let (state, parent, server, active, _) =
-            delegation_test_state(directory.path(), std::time::Duration::from_secs(5)).await;
+            delegation_test_state(directory.path(), std::time::Duration::from_secs(5), "VERDICT: PASS").await;
         let (sender, _receiver) = mpsc::unbounded_channel();
         let tasks = json!({"tasks":[
             {"title":"One","prompt":"Task one"},
@@ -11609,6 +12898,948 @@ data: [DONE]
             .expect("delegation task")
             .expect_err("interrupted result");
         assert_eq!(result, "Delegation interrupted.");
+        server.abort();
+    }
+
+    #[test]
+    fn graph_validation_rejects_bad_dependencies_ids_and_size() {
+        let node = |id: &str, deps: Value| json!({"id":id,"label":id,"prompt":"Do it","deps":deps});
+        let request = |nodes: Vec<Value>| json!({"title":"Graph","goal":"Goal","nodes":nodes});
+        assert!(validate_graph_request(&request(vec![
+            node("a", json!(["b"])),
+            node("b", json!(["a"])),
+        ]))
+        .is_err());
+        assert!(validate_graph_request(&request(vec![node("a", json!(["missing"]))])).is_err());
+        assert!(validate_graph_request(&request(vec![node("a", json!([])), node("a", json!([]))])).is_err());
+        assert!(validate_graph_request(&request(vec![node(" a", json!([]))])).is_err());
+        let nodes = (0..13).map(|index| node(&format!("node-{index}"), json!([]))).collect();
+        assert!(validate_graph_request(&request(nodes)).is_err());
+    }
+
+    #[test]
+    fn graph_layers_are_longest_dependency_paths() {
+        let nodes = vec![
+            GraphNode { id: "a".into(), ..GraphNode::default() },
+            GraphNode { id: "b".into(), deps: vec!["a".into()], ..GraphNode::default() },
+            GraphNode { id: "c".into(), deps: vec!["a".into()], ..GraphNode::default() },
+            GraphNode { id: "d".into(), deps: vec!["b".into(), "c".into()], ..GraphNode::default() },
+        ];
+        let layers = graph_layers(&nodes).expect("valid graph layers");
+        assert_eq!(layers.get("a"), Some(&0));
+        assert_eq!(layers.get("b"), Some(&1));
+        assert_eq!(layers.get("d"), Some(&2));
+    }
+
+    #[tokio::test]
+    async fn graph_scheduler_runs_parallel_nodes_and_passes_dependency_summaries() {
+        let directory = tempfile::tempdir().expect("graph data");
+        let (state, parent, server, _, peak) = delegation_test_state(
+            directory.path(),
+            std::time::Duration::from_millis(80),
+            "VERDICT: PASS",
+        )
+        .await;
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let request = json!({"title":"Graph","goal":"Complete graph","nodes":[
+            {"id":"a","label":"A","prompt":"Build A","deps":[]},
+            {"id":"b","label":"B","prompt":"Build B","deps":[]},
+            {"id":"c","label":"C","prompt":"Build C","deps":["a","b"]}
+        ]});
+        let result = run_plan_graph(&state, &parent, &request, &sender, &CancellationToken::new())
+            .await
+            .expect("graph result");
+        let result: Value = serde_json::from_str(&result).expect("graph JSON");
+        assert_eq!(result["state"], "done");
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
+        let stored = state.store.state.lock().await;
+        let run = stored.runs.first().expect("persisted graph");
+        let child = run.nodes.iter().find(|node| node.id == "c").expect("dependent node");
+        let child_thread = stored.threads.iter().find(|thread| {
+            child.child_thread_id.as_deref() == Some(thread.id.as_str())
+        }).expect("dependent child thread");
+        assert!(child_thread.messages.iter().any(|message| {
+            message.role == "user" && message.content.contains("child reply")
+        }));
+        assert!(stored.threads.iter().any(|thread| thread.mode == Mode::Plan));
+        assert!(stored.threads.iter().any(|thread| thread.mode == Mode::Build));
+        drop(stored);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn graph_scheduler_blocks_nodes_after_a_failed_dependency() {
+        let directory = tempfile::tempdir().expect("graph data");
+        let (state, parent, server, _, _) = delegation_test_state(
+            directory.path(),
+            std::time::Duration::from_millis(1),
+            "VERDICT: PASS",
+        )
+        .await;
+        state.store.state.lock().await.lanes.insert(
+            "quick".into(),
+            vec![RouteEntry { provider_id: "missing".into(), model: "missing".into() }],
+        );
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let request = json!({"title":"Graph","goal":"Complete graph","nodes":[
+            {"id":"bad","label":"Bad","prompt":"Fail","deps":[],"lane":"quick"},
+            {"id":"blocked","label":"Blocked","prompt":"Wait","deps":["bad"]}
+        ]});
+        run_plan_graph(&state, &parent, &request, &sender, &CancellationToken::new())
+            .await
+            .expect("graph result");
+        let stored = state.store.state.lock().await;
+        let run = stored.runs.first().expect("persisted graph");
+        assert_eq!(run.nodes.iter().find(|node| node.id == "bad").map(|node| node.state.as_str()), Some("failed"));
+        assert_eq!(run.nodes.iter().find(|node| node.id == "blocked").map(|node| node.state.as_str()), Some("blocked"));
+        drop(stored);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn graph_verification_stops_after_two_repairs() {
+        let directory = tempfile::tempdir().expect("graph data");
+        let (state, parent, server, _, _) = delegation_test_state(
+            directory.path(),
+            std::time::Duration::from_millis(1),
+            "VERDICT: FAIL: still broken",
+        )
+        .await;
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let request = json!({"title":"Graph","goal":"Fix it","nodes":[
+            {"id":"build","label":"Build","prompt":"Build it","deps":[]}
+        ]});
+        let result = run_plan_graph(&state, &parent, &request, &sender, &CancellationToken::new())
+            .await
+            .expect("graph result");
+        let result: Value = serde_json::from_str(&result).expect("graph JSON");
+        assert_eq!(result["state"], "failed");
+        let stored = state.store.state.lock().await;
+        let run = stored.runs.first().expect("persisted graph");
+        assert_eq!(run.nodes.iter().filter(|node| node.role == "repair").count(), 2);
+        let verifiers = run
+            .nodes
+            .iter()
+            .filter(|node| node.role == "verify")
+            .collect::<Vec<_>>();
+        assert_eq!(verifiers.len(), 3);
+        assert!(verifiers.iter().all(|node| node.attempts.len() == 1));
+        assert_eq!(
+            verifiers.iter().filter(|node| node.state == "failed").count(),
+            3
+        );
+        assert_eq!(
+            verifiers
+                .iter()
+                .filter(|node| {
+                    node.state == "failed"
+                        && run.nodes.iter().any(|repair| {
+                            repair.repair_of.as_deref() == Some(node.id.as_str())
+                                && repair.state == "done"
+                        })
+                })
+                .count(),
+            2
+        );
+        drop(stored);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn graph_run_finishes_when_repair_passes_after_a_build_failure() {
+        let directory = tempfile::tempdir().expect("graph data");
+        let (state, parent, server, _, _) =
+            delegation_test_state_with_verification_responses(
+                directory.path(),
+                std::time::Duration::from_millis(1),
+                vec!["VERDICT: FAIL: build needs repair", "VERDICT: PASS"],
+            )
+            .await;
+        state.store.state.lock().await.lanes.insert(
+            "quick".into(),
+            vec![RouteEntry {
+                provider_id: "missing".into(),
+                model: "missing".into(),
+            }],
+        );
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let request = json!({
+            "title":"Graph",
+            "goal":"Repair the failed build",
+            "nodes":[{"id":"build","label":"Build","prompt":"Build it","deps":[],"lane":"quick"}]
+        });
+        let result = run_plan_graph(
+            &state,
+            &parent,
+            &request,
+            &sender,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("graph result");
+        let result: Value = serde_json::from_str(&result).expect("graph JSON");
+        assert_eq!(result["state"], "done");
+        assert_eq!(result["verdict"], "PASS");
+        let stored = state.store.state.lock().await;
+        let run = stored.runs.first().expect("persisted graph");
+        let build = run.nodes.iter().find(|node| node.id == "build").expect("build node");
+        assert_eq!(build.state, "failed");
+        let repair = run.nodes.iter().find(|node| node.role == "repair").expect("repair node");
+        assert_eq!(repair.state, "done");
+        assert_eq!(repair.repair_of.as_deref(), Some("build"));
+        let failed_verify = run
+            .nodes
+            .iter()
+            .find(|node| node.role == "verify" && node.state == "failed")
+            .expect("failed verifier");
+        assert!(repair.deps.contains(&failed_verify.id));
+        drop(stored);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn graph_failed_check_overrides_a_verifier_pass_and_repairs() {
+        let directory = tempfile::tempdir().expect("graph data");
+        let (state, parent, server, _, _) = delegation_test_state(
+            directory.path(),
+            std::time::Duration::from_millis(1),
+            "VERDICT: PASS",
+        )
+        .await;
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let request = json!({
+            "title":"Graph",
+            "goal":"Check the project",
+            "check":"git status --porcelain",
+            "nodes":[{"id":"build","label":"Build","prompt":"Build it","deps":[]}]
+        });
+        let result = run_plan_graph(&state, &parent, &request, &sender, &CancellationToken::new())
+            .await
+            .expect("graph result");
+        let result: Value = serde_json::from_str(&result).expect("graph JSON");
+        assert_eq!(result["state"], "failed");
+        assert!(
+            result["verdict"]
+                .as_str()
+                .is_some_and(|verdict| verdict.starts_with("FAIL: check command failed:"))
+        );
+        let stored = state.store.state.lock().await;
+        let run = stored.runs.first().expect("persisted graph");
+        assert_eq!(run.nodes.iter().filter(|node| node.role == "repair").count(), 2);
+        assert!(
+            run.nodes
+                .iter()
+                .filter(|node| node.role == "verify")
+                .all(|node| {
+                    node.state == "failed"
+                        && node
+                            .attempts
+                            .last()
+                            .and_then(|attempt| attempt.reason.as_deref())
+                            .is_some_and(|reason| reason.starts_with("check command failed:"))
+                })
+        );
+        drop(stored);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn graph_verifier_rejects_a_cli_only_review_route() {
+        let directory = tempfile::tempdir().expect("graph data");
+        let (state, parent, server, _, _) = delegation_test_state(
+            directory.path(),
+            std::time::Duration::from_millis(1),
+            "VERDICT: PASS",
+        )
+        .await;
+        {
+            let mut stored = state.store.state.lock().await;
+            stored.providers.push(Provider {
+                id: "cli-verifier".into(),
+                kind: ProviderKind::Cli,
+                name: "CLI verifier".into(),
+                enabled: true,
+                base_url: None,
+                api_key: None,
+                models: vec!["cli-model".into()],
+                prices: Default::default(),
+                cli: None,
+                pool: None,
+                limits: None,
+            });
+            stored.lanes.insert(
+                "review".into(),
+                vec![RouteEntry {
+                    provider_id: "cli-verifier".into(),
+                    model: "cli-model".into(),
+                }],
+            );
+        }
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let request = json!({
+            "title":"Graph",
+            "goal":"Verify the project",
+            "nodes":[{"id":"build","label":"Build","prompt":"Build it","deps":[]}]
+        });
+        let result = run_plan_graph(&state, &parent, &request, &sender, &CancellationToken::new())
+            .await
+            .expect("graph result");
+        let result: Value = serde_json::from_str(&result).expect("graph JSON");
+        assert_eq!(result["state"], "failed");
+        assert_eq!(
+            result["verdict"],
+            "FAIL: The verifier needs an API model: set the Review lane."
+        );
+        let stored = state.store.state.lock().await;
+        let run = stored.runs.first().expect("persisted graph");
+        assert!(
+            run.nodes
+                .iter()
+                .filter(|node| node.role == "verify")
+                .all(|node| {
+                    node.state == "failed"
+                        && node.child_thread_id.is_none()
+                        && node.summary.as_deref()
+                            == Some("The verifier needs an API model: set the Review lane.")
+                })
+        );
+        drop(stored);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn plan_graph_finalizes_the_parent_turn_checkpoint() {
+        let data = tempfile::tempdir().expect("graph data");
+        let project = tempfile::tempdir().expect("graph project");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake provider listener");
+        let address = listener.local_addr().expect("fake provider address");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fake = Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let calls = Arc::clone(&calls);
+                move |_body: Json<Value>| {
+                    let call = calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        let content = if call == 0 {
+                            "Build complete."
+                        } else {
+                            "VERDICT: PASS"
+                        };
+                        let body = format!(
+                            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{content}\"}}}}]}}\n\ndata: [DONE]\n\n"
+                        );
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(body))
+                            .expect("fake provider response")
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, fake)
+                .await
+                .expect("fake provider server");
+        });
+        let store = Store::open(data.path()).await.expect("store");
+        let route = vec![RouteEntry {
+            provider_id: "mock".into(),
+            model: "test-model".into(),
+        }];
+        let now = now_seconds().saturating_mul(1_000);
+        let mut parent = Thread::new(
+            "Parent".into(),
+            Some(project.path().to_string_lossy().into_owned()),
+            route,
+        );
+        parent.id = "parent".into();
+        parent.agent_id = Some("agent".into());
+        parent.mode = Mode::Build;
+        parent.autonomy = Autonomy::High;
+        parent.auto_approve = true;
+        parent.messages.push(crate::store::ChatMessage {
+            id: "user-turn".into(),
+            role: "user".into(),
+            content: "Run a task graph".into(),
+            provider_id: None,
+            provider_name: None,
+            model: None,
+            duration_ms: None,
+            notes: Vec::new(),
+            auto: false,
+            tools: Vec::new(),
+            usage: None,
+            attachments: Vec::new(),
+            images: Vec::new(),
+            changes: Vec::new(),
+            kind: None,
+            created_at: now,
+        });
+        let provider = Provider {
+            id: "mock".into(),
+            kind: ProviderKind::Openai,
+            name: "Mock".into(),
+            enabled: true,
+            base_url: Some(format!("http://{address}/v1")),
+            api_key: None,
+            models: vec!["test-model".into()],
+            prices: Default::default(),
+            cli: None,
+            pool: None,
+            limits: None,
+        };
+        {
+            let mut stored = store.state.lock().await;
+            stored.providers.push(provider.clone());
+            stored.threads.push(parent.clone());
+            store.save(&stored).await.expect("persist parent thread");
+        }
+        let state = AppState::test(store.clone());
+        let mut notes = Vec::new();
+        let toolset = agent_toolset(
+            &state,
+            parent.project_dir.as_deref(),
+            Mode::Build,
+            &mut notes,
+        )
+        .await;
+        let call = provider::ToolCall {
+            id: "graph-call".into(),
+            name: "plan_graph".into(),
+            arguments: json!({
+                "title":"Checkpoint",
+                "goal":"Create a checked marker",
+                "check":"echo checkpoint > graph.txt",
+                "nodes":[{"id":"build","label":"Build","prompt":"Complete the build task","deps":[]}]
+            }),
+        };
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let cancellation = CancellationToken::new();
+        let context = AgentToolContext {
+            state: &state,
+            thread: &parent,
+            provider: &provider,
+            toolset: &toolset,
+            sender: &sender,
+            cancellation: &cancellation,
+        };
+        let (ok, output, _) =
+            execute_agent_tool(&context, &call, &mut AgentToolRunState::default()).await;
+        assert!(ok, "{output}");
+        let files = crate::checkpoint::turn_diff(data.path(), "parent", "user-turn")
+            .await
+            .expect("finalized turn checkpoint");
+        assert!(files.iter().any(|file| file["path"] == "graph.txt"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn graph_saves_merge_comments_added_after_a_run_was_cloned() {
+        let data = tempfile::tempdir().expect("graph data");
+        let project = tempfile::tempdir().expect("graph project");
+        let store = Store::open(data.path()).await.expect("store");
+        let mut parent = Thread::new(
+            "Parent".into(),
+            Some(project.path().to_string_lossy().into_owned()),
+            Vec::new(),
+        );
+        parent.id = "parent".into();
+        parent.agent_id = Some("agent".into());
+        let now = now_seconds();
+        let node = GraphNode {
+            id: "node".into(),
+            label: "Build".into(),
+            prompt: "Build it".into(),
+            role: "build".into(),
+            state: "waiting".into(),
+            ..GraphNode::default()
+        };
+        let local = GraphRun {
+            id: "run".into(),
+            agent_id: "agent".into(),
+            thread_id: parent.id.clone(),
+            title: "Graph".into(),
+            goal: "Build".into(),
+            cwd: parent.project_dir.clone(),
+            check: None,
+            state: "running".into(),
+            nodes: vec![node],
+            started: now,
+            updated: now,
+            ended: None,
+        };
+        let mut stored_run = local.clone();
+        stored_run.nodes[0].comments.push(crate::store::GraphComment {
+            author: "User".into(),
+            text: "Please keep this.".into(),
+            at: now,
+        });
+        {
+            let mut stored = store.state.lock().await;
+            stored.threads.push(parent.clone());
+            stored.runs.push(stored_run);
+            store.save(&stored).await.expect("persist graph");
+        }
+        let state = AppState::test(store.clone());
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let mut local_run = local;
+        let child = start_graph_node(
+            &state,
+            &parent,
+            &mut local_run,
+            "node",
+            Mode::Build,
+            &sender,
+        )
+        .await
+        .expect("start graph node");
+        assert!(child.is_some());
+        {
+            let mut stored = store.state.lock().await;
+            stored.runs[0].nodes[0].comments.push(crate::store::GraphComment {
+                author: "User".into(),
+                text: "Added while it ran.".into(),
+                at: now.saturating_add(1),
+            });
+            store.save(&stored).await.expect("persist new comment");
+        }
+        local_run.nodes[0].summary = Some("Completed.".into());
+        save_graph(&state, &local_run).await.expect("save graph");
+        let stored = store.state.lock().await;
+        let comments = &stored.runs[0].nodes[0].comments;
+        assert_eq!(comments.len(), 2);
+        assert!(comments.iter().any(|comment| comment.text == "Please keep this."));
+        assert!(comments.iter().any(|comment| comment.text == "Added while it ran."));
+    }
+
+    #[tokio::test]
+    async fn graph_sibling_save_preserves_a_waiting_node() {
+        let directory = tempfile::tempdir().expect("graph data");
+        let store = Store::open(directory.path()).await.expect("store");
+        let now = now_seconds();
+        let waiting_summary = "Needs you: Which greeting?";
+        let mut run = GraphRun {
+            id: "run".into(),
+            agent_id: "agent".into(),
+            thread_id: "parent".into(),
+            title: "Graph".into(),
+            goal: "Answer a question".into(),
+            state: "running".into(),
+            started: now,
+            updated: now,
+            nodes: vec![
+                GraphNode {
+                    id: "waiting".into(),
+                    state: "parked".into(),
+                    summary: Some(waiting_summary.into()),
+                    attempts: vec![GraphAttempt {
+                        n: 1,
+                        outcome: "blocked".into(),
+                        reason: Some(waiting_summary.into()),
+                        turn_id: Some("graph-turn".into()),
+                        ..GraphAttempt::default()
+                    }],
+                    ..GraphNode::default()
+                },
+                GraphNode {
+                    id: "sibling".into(),
+                    state: "running".into(),
+                    attempts: vec![GraphAttempt {
+                        n: 1,
+                        outcome: "open".into(),
+                        ..GraphAttempt::default()
+                    }],
+                    ..GraphNode::default()
+                },
+            ],
+            ..GraphRun::default()
+        };
+        {
+            let mut stored = store.state.lock().await;
+            stored.runs.push(run.clone());
+            store.save(&stored).await.expect("persist graph");
+        }
+        run.nodes[0].state = "running".into();
+        run.nodes[0].summary = None;
+        run.nodes[0].attempts[0].outcome = "open".into();
+        run.nodes[0].attempts[0].reason = None;
+        run.nodes[0].attempts[0].turn_id = None;
+        run.nodes[1].state = "done".into();
+        save_graph(&AppState::test(store.clone()), &run)
+            .await
+            .expect("save sibling");
+        let stored = store.state.lock().await;
+        let waiting = &stored.runs[0].nodes[0];
+        assert_eq!(waiting.state, "parked");
+        assert_eq!(waiting.summary.as_deref(), Some(waiting_summary));
+        assert_eq!(waiting.attempts[0].outcome, "blocked");
+        assert_eq!(waiting.attempts[0].reason.as_deref(), Some(waiting_summary));
+        assert_eq!(waiting.attempts[0].turn_id.as_deref(), Some("graph-turn"));
+        assert_eq!(stored.runs[0].nodes[1].state, "done");
+    }
+
+    #[test]
+    fn cancelling_parked_graph_node_closes_blocked_attempt() {
+        let mut run = GraphRun {
+            state: "running".into(),
+            nodes: vec![GraphNode {
+                id: "waiting".into(),
+                state: "parked".into(),
+                attempts: vec![GraphAttempt {
+                    n: 1,
+                    outcome: "blocked".into(),
+                    reason: Some("Needs you: Which greeting?".into()),
+                    ..GraphAttempt::default()
+                }],
+                ..GraphNode::default()
+            }],
+            ..GraphRun::default()
+        };
+
+        cancel_graph_nodes(&mut run);
+
+        assert_eq!(run.nodes[0].state, "cancelled");
+        assert_eq!(run.nodes[0].attempts[0].outcome, "cancelled");
+        assert_eq!(
+            run.nodes[0].attempts[0].reason.as_deref(),
+            Some("Turn cancelled.")
+        );
+        assert!(run.nodes[0].attempts[0].ended.is_some());
+    }
+
+    #[tokio::test]
+    async fn graph_cancellation_marks_open_nodes_cancelled() {
+        let directory = tempfile::tempdir().expect("graph data");
+        let (state, parent, server, active, _) = delegation_test_state(
+            directory.path(),
+            std::time::Duration::from_secs(5),
+            "VERDICT: PASS",
+        )
+        .await;
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let request = json!({"title":"Graph","goal":"Complete graph","nodes":[
+            {"id":"a","label":"A","prompt":"Build A","deps":[]}
+        ]});
+        let cancellation = CancellationToken::new();
+        let task_cancel = cancellation.clone();
+        let task_state = state.clone();
+        let task = tokio::spawn(async move {
+            run_plan_graph(&task_state, &parent, &request, &sender, &task_cancel).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while active.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("graph child started");
+        cancellation.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("graph cancellation")
+            .expect("graph task")
+            .expect("cancelled graph result");
+        let result: Value = serde_json::from_str(&result).expect("graph JSON");
+        assert_eq!(result["state"], "cancelled");
+        let stored = state.store.state.lock().await;
+        let run = stored.runs.first().expect("persisted cancelled graph");
+                assert_eq!(run.state, "cancelled");
+        assert_eq!(run.nodes[0].state, "cancelled");
+        assert_eq!(
+            run.nodes[0].attempts.last().map(|attempt| attempt.outcome.as_str()),
+            Some("cancelled")
+        );
+        drop(stored);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn graph_executor_persists_cancellation_after_caller_is_dropped() {
+        let directory = tempfile::tempdir().expect("graph data");
+        let (state, mut parent, server, active, _) = delegation_test_state(
+            directory.path(),
+            std::time::Duration::from_secs(5),
+            "VERDICT: PASS",
+        )
+        .await;
+        parent.autonomy = Autonomy::High;
+        parent.auto_approve = true;
+        let thread_id = parent.id.clone();
+        {
+            let mut stored = state.store.state.lock().await;
+            let thread = stored
+                .threads
+                .iter_mut()
+                .find(|thread| thread.id == thread_id)
+                .expect("parent thread");
+            thread.autonomy = Autonomy::High;
+            thread.auto_approve = true;
+        }
+        let provider = {
+            let stored = state.store.state.lock().await;
+            stored
+                .providers
+                .iter()
+                .find(|provider| provider.id == "mock")
+                .expect("mock provider")
+                .clone()
+        };
+        let mut notes = Vec::new();
+        let toolset = agent_toolset(
+            &state,
+            parent.project_dir.as_deref(),
+            Mode::Build,
+            &mut notes,
+        )
+        .await;
+        let call = provider::ToolCall {
+            id: "graph-call".into(),
+            name: "plan_graph".into(),
+            arguments: json!({
+                "title":"Cancelled",
+                "goal":"Cancel an active graph",
+                "nodes":[{"id":"a","label":"A","prompt":"Build A","deps":[]}]
+            }),
+        };
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let cancellation = CancellationToken::new();
+        let task_cancellation = cancellation.clone();
+        let task_state = state.clone();
+        let task = tokio::spawn(async move {
+            let context = AgentToolContext {
+                state: &task_state,
+                thread: &parent,
+                provider: &provider,
+                toolset: &toolset,
+                sender: &sender,
+                cancellation: &task_cancellation,
+            };
+            execute_agent_tool(&context, &call, &mut AgentToolRunState::default()).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while active.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("graph child provider request started");
+        cancellation.cancel();
+        task.abort();
+        assert!(task.await.is_err());
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let stored = state.store.state.lock().await;
+                if stored.runs.iter().any(|run| {
+                    run.thread_id == thread_id
+                        && run.state == "cancelled"
+                        && run.nodes.iter().all(|node| node.state != "running")
+                }) {
+                    break;
+                }
+                drop(stored);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("detached graph saved cancellation");
+        let stored = state.store.state.lock().await;
+        let run = stored
+            .runs
+            .iter()
+            .find(|run| run.thread_id == thread_id)
+            .expect("persisted graph run");
+        assert_eq!(run.state, "cancelled");
+        assert!(run.nodes.iter().all(|node| node.state != "running"));
+        drop(stored);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn graph_parked_dependency_runs_after_resume() {
+        let data = tempfile::tempdir().expect("graph data");
+        let project = tempfile::tempdir().expect("graph project");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake provider listener");
+        let address = listener.local_addr().expect("fake provider address");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fake = Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let calls = Arc::clone(&calls);
+                move |_body: Json<Value>| {
+                    let call = calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if call > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        }
+                        let content = match call {
+                            0 => "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"ask-1\",\"type\":\"function\",\"function\":{\"name\":\"ask_user\",\"arguments\":\"{\\\"question\\\":\\\"Which greeting?\\\",\\\"choices\\\":[\\\"hello\\\"]}\"}}]}}]}\n\ndata: [DONE]\n\n",
+                            1 => "data: {\"choices\":[{\"delta\":{\"content\":\"The greeting is hello.\"}}]}\n\ndata: [DONE]\n\n",
+                            2 => "data: {\"choices\":[{\"delta\":{\"content\":\"The dependent task is complete.\"}}]}\n\ndata: [DONE]\n\n",
+                            _ => "data: {\"choices\":[{\"delta\":{\"content\":\"VERDICT: PASS\"}}]}\n\ndata: [DONE]\n\n",
+                        };
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(content))
+                            .expect("fake provider response")
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, fake)
+                .await
+                .expect("fake provider server");
+        });
+        let store = Store::open(data.path()).await.expect("store");
+        let project_dir = project.path().to_string_lossy().into_owned();
+        let route = vec![RouteEntry {
+            provider_id: "mock".into(),
+            model: "test-model".into(),
+        }];
+        let mut parent = Thread::new("Parent".into(), Some(project_dir.clone()), route);
+        parent.id = "parent".into();
+        parent.agent_id = Some("agent".into());
+        {
+            let mut stored = store.state.lock().await;
+            stored.providers.push(Provider {
+                id: "mock".into(),
+                kind: ProviderKind::Openai,
+                name: "Mock".into(),
+                enabled: true,
+                base_url: Some(format!("http://{address}/v1")),
+                api_key: None,
+                models: vec!["test-model".into()],
+                prices: Default::default(),
+                cli: None,
+                pool: None,
+                limits: None,
+            });
+            stored.threads.push(parent.clone());
+            store.save(&stored).await.expect("persist graph state");
+        }
+        let state = AppState::test(store.clone());
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let parent_id = parent.id.clone();
+        let request = json!({
+            "title":"Greeting",
+            "goal":"Use the user's greeting choice",
+            "nodes":[
+                {"id":"ask","label":"Ask","prompt":"Ask which greeting to use.","deps":[]},
+                {"id":"dependent","label":"Dependent","prompt":"Complete after the greeting is chosen.","deps":["ask"]}
+            ]
+        });
+        let task_state = state.clone();
+        let task_parent = parent.clone();
+        let task_sender = sender.clone();
+        let task = tokio::spawn(async move {
+            let cancellation = CancellationToken::new();
+            run_plan_graph(
+                &task_state,
+                &task_parent,
+                &request,
+                &task_sender,
+                &cancellation,
+            )
+            .await
+        });
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let frame = receiver.recv().await.expect("forwarded question");
+                let data = frame
+                    .trim()
+                    .strip_prefix("data: ")
+                    .map_or(frame.trim(), |data| data);
+                let event: Value = serde_json::from_str(data).expect("forwarded event JSON");
+                if event["type"] == "clarify" {
+                    break event;
+                }
+            }
+        })
+        .await
+        .expect("question event");
+        let child_id = event["session"].as_str().expect("child session").to_owned();
+        assert_eq!(event["question"], "Which greeting?");
+        {
+            let stored = store.state.lock().await;
+            let run = stored
+                .runs
+                .iter()
+                .find(|run| run.thread_id == parent_id)
+                .expect("persisted graph");
+            let node = run.nodes.iter().find(|node| node.id == "ask").expect("ask node");
+            let dependent = run
+                .nodes
+                .iter()
+                .find(|node| node.id == "dependent")
+                .expect("dependent node");
+            assert_eq!(node.state, "parked");
+            assert_eq!(node.summary.as_deref(), Some("Needs you: Which greeting?"));
+            assert_eq!(node.attempts[0].outcome, "blocked");
+            assert_eq!(dependent.state, "waiting");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            let turn_id = node.attempts[0]
+                .turn_id
+                .as_deref()
+                .expect("graph child turn id");
+            assert!(stored.threads.iter().any(|thread| {
+                thread.id == child_id
+                    && thread
+                        .messages
+                        .iter()
+                        .any(|message| message.id == turn_id && message.role == "user")
+            }));
+        }
+        respond_bridge_clarification(&state, &child_id, "ask-1", "hello".into())
+            .await
+            .expect("answer question");
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let stored = store.state.lock().await;
+                let run = stored
+                    .runs
+                    .iter()
+                    .find(|run| run.thread_id == parent_id)
+                    .expect("persisted graph");
+                let node = run.nodes.iter().find(|node| node.id == "ask").expect("ask node");
+                if node.state == "running"
+                    && node.summary.is_none()
+                    && node.attempts[0].outcome == "open"
+                {
+                    break;
+                }
+                drop(stored);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+            .expect("node resumed after answer");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+            .await
+            .expect("graph completion")
+            .expect("graph task")
+            .expect("graph result");
+        let result: Value = serde_json::from_str(&result).expect("graph JSON");
+        assert_eq!(result["state"], "done");
+        assert_eq!(result["verdict"], "PASS");
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        let stored = store.state.lock().await;
+        let run = stored
+            .runs
+            .iter()
+            .find(|run| run.thread_id == parent_id)
+            .expect("completed graph");
+        assert_eq!(run.nodes.iter().find(|node| node.id == "ask").unwrap().state, "done");
+        assert_eq!(
+            run.nodes.iter().find(|node| node.id == "dependent").unwrap().state,
+            "done"
+        );
         server.abort();
     }
 

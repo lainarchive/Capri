@@ -462,7 +462,7 @@ export function attachPlanned(run: AgentRun, table: Record<string, NonNullable<R
  *  open failure. */
 export function isRepaired(n: RunNode, nodes: RunNode[]): boolean {
   if (n.state !== "failed" && n.state !== "blocked") return false;
-  const fixes = nodes.filter((m) => m.repairOf === n.id);
+  const fixes = nodes.filter((m) => m.repairOf === n.id || (m.role === "repair" && m.deps.includes(n.id)));
   return fixes.length > 0 && fixes.every((m) => m.state === "done");
 }
 

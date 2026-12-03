@@ -971,7 +971,7 @@ export interface OpMap {
   "media.read": { params: { bot: string; path: string; info?: boolean }; result: MediaFile };
   /** Stage one file the person picked for the next `chat.send`, in the bot's main chat only. */
   "chat.attach": { params: { bot: string; kind: AttachKind; name: string; data_base64: string }; result: AttachResult };
-  /** Runs tab, read-only: the bot's agent runs (OMH dag runs today) and one run with its handoffs. */
+  /** Runs tab: Capri's graph runs for the bot and one run with its node prompts. */
   "runs.list": { params: { bot: string }; result: { runs: AgentRunSummary[] } };
   "runs.get": { params: { bot: string; run: string }; result: RunDetail };
   /** The GitHub state of each PR the run's nodes name, by node id; asked apart from `runs.get` (it waits on `gh`). */

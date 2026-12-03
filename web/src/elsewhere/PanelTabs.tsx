@@ -557,6 +557,8 @@ export function WorktreesTab({ bot, onOpenDiff }: { bot: Bot; onOpenDiff: (path:
   );
 }
 
+export const canUndoThreadTurn = (thread?: { graph_node?: boolean } | null) => !thread?.graph_node;
+
 export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; onPick: (p: string) => void }) {
   const store = useStore();
   const trees = useLoad(`w:${bot.name}`, () => loadTrees(bot.name));
@@ -567,6 +569,9 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
         store.addDiffComment(bot.name, session, { id: `${Date.now()}-${Math.random()}`, path: file, side, line, lineText, comment })
     : undefined;
   const chat = store.chats[session ? threadKey(bot.name, session) : bot.name];
+  const canUndo = canUndoThreadTurn(
+    store.threads[bot.name]?.find((thread) => thread.thread === chat?.sessionId),
+  );
   const review = store.ui.reviewTurn
     ? [chat?.turn, chat?.lastTurn, ...(chat?.items ?? []).flatMap((item) => item.kind === "activity" ? [item.turn] : [])]
         .find((turn) => turn?.id === store.ui.reviewTurn)
@@ -688,7 +693,7 @@ export function DiffTab({ bot, path, onPick }: { bot: Bot; path: string | null; 
               <div className="pn-sec">
                 {t("pn.turnChanges")}
                 <span>{d.turn_files.length === 1 ? t("pn.file1") : t("pn.files", { n: d.turn_files.length })}</span>
-                {d.turn_id && <button type="button" className="ui-btn" onClick={() => void undo()}>{t("pn.undoTurn")}</button>}
+                {canUndo && d.turn_id && <button type="button" className="ui-btn" onClick={() => void undo()}>{t("pn.undoTurn")}</button>}
               </div>
               {undoError && <div className="pn-empty" role="alert">{undoError}</div>}
               <DiffView files={d.turn_files} onPreview={previewFile} onComment={onComment} />

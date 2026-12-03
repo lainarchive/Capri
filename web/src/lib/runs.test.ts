@@ -87,6 +87,24 @@ describe("fromDag on real (redacted) runs", () => {
     // the failed discovery node's two repairs are done: repaired, not an open failure
     expect(countsOf(run)).toEqual({ nodes: 6, done: 3, running: 1, failed: 0, repaired: 1 });
   });
+  it("counts failed build and verifier nodes as repaired after a passing repair", () => {
+    const nodes = [
+      { id: "build", label: "Build", deps: [], layer: 0, state: "failed" as const, attempts: [], role: "build" },
+      { id: "verify-1", label: "Verify", deps: ["build"], layer: 1, state: "failed" as const, attempts: [], role: "verify" },
+      {
+        id: "repair-1",
+        label: "Repair",
+        deps: ["build", "verify-1"],
+        layer: 2,
+        state: "done" as const,
+        attempts: [],
+        role: "repair",
+        repairOf: "build",
+      },
+      { id: "verify-2", label: "Verify", deps: ["build", "repair-1"], layer: 3, state: "done" as const, attempts: [], role: "verify" },
+    ];
+    expect(countsOf({ nodes })).toEqual({ nodes: 4, done: 2, running: 0, failed: 0, repaired: 2 });
+  });
   it("matches the bridge's dag_to_run field for field", () => {
     const names: Record<string, string> = {
       "omh-dap": "omh-dap.json",

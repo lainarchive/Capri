@@ -19,7 +19,7 @@ import { insertTranscript } from "../voice/voice";
 import { ThreadAccess } from "./ThreadAccess";
 import { compareRouteFor } from "./compareRoute";
 import { compareRouteLabel } from "../../threads/compareLabels";
-import { parseGoalCommand } from "../../threads/goal";
+import { parseDagCommand, parseGoalCommand } from "../../threads/goal";
 import { GoalSheet } from "../../threads/GoalSheet";
 
 const MAX_H = 200;
@@ -435,6 +435,13 @@ export function Composer({
       if (good.length) return setErr("Remove attached files before starting a goal.");
       if (!threadAccess) return setErr("Open the chat before starting a goal.");
       setGoalObjective(goal);
+      return;
+    }
+    const graph = parseDagCommand(text.trimStart());
+    if (graph !== null) {
+      if (good.length) return setErr("Remove attached files before starting a task graph.");
+      onSend(`Plan and run this as a task graph with plan_graph: ${graph}`);
+      edit("");
       return;
     }
     if (onCompare && /^\/compare(?:\s|$)/i.test(text.trimStart())) {

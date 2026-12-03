@@ -1,8 +1,13 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { GitWorkspace, ReviewEmptyState, gitStatusRefreshToken, preferStoredTurnFiles, shouldWaitForWorktrees, usesGitWorkspace } from "./PanelTabs";
+import { GitWorkspace, ReviewEmptyState, canUndoThreadTurn, gitStatusRefreshToken, preferStoredTurnFiles, shouldWaitForWorktrees, usesGitWorkspace } from "./PanelTabs";
 
 describe("DiffTab worktree loading", () => {
+  it("hides Undo Turn for graph node threads", () => {
+    expect(canUndoThreadTurn({ graph_node: true })).toBe(false);
+    expect(canUndoThreadTurn({ graph_node: false })).toBe(true);
+  });
+
   it("lets a thread diff load when Capri has no worktree list", () => {
     expect(shouldWaitForWorktrees(null, "thread-1")).toBe(false);
   });
