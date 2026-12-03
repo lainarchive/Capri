@@ -34,8 +34,8 @@ describe("session agents", () => {
   });
 
   it("is the fixed list of direct session agents, matching the Rust allow-list", () => {
-    expect(AGENTS.map((a) => a.id)).toEqual(["claude", "codex", "omo", "dsh", "pi", "omp", "grok", "opencode"]);
-    expect(AGENTS.map((a) => a.label)).toEqual(["Claude Code", "Codex", "OmO", "DSH", "pi", "oh-my-pi", "Grok", "OpenCode"]);
+    expect(AGENTS.map((a) => a.id)).toEqual(["claude", "codex", "omo", "dsh", "pi", "omp", "grok", "opencode", "devin"]);
+    expect(AGENTS.map((a) => a.label)).toEqual(["Claude Code", "Codex", "OmO", "DSH", "pi", "oh-my-pi", "Grok", "OpenCode", "Devin"]);
     expect(AGENTS.filter((a) => a.main).map((a) => a.id)).toEqual(["claude", "codex", "omo"]);
     for (const a of AGENTS) expect(a.program).toBe(a.id);
   });
@@ -50,10 +50,12 @@ describe("session agents", () => {
       ["omp", "chat"],
       ["grok", "terminal"],
       ["opencode", "chat"],
+      ["devin", "terminal"],
     ]);
     // the Terminal toggle says whether the terminal view continues the conversation or starts fresh
     expect(terminalNote("claude")).toMatch(/continuing this conversation/);
     expect(terminalNote("codex")).toMatch(/starts Codex fresh/);
+    expect(terminalNote("devin")).toMatch(/starts Devin fresh/);
   });
 
   it("accepts ids, never a path or a command line (whether one may run is the shell's)", () => {
@@ -138,7 +140,9 @@ describe("session agents", () => {
     for (const a of AGENTS) expect(missingNote(a.id)).not.toMatch(/mariozechner|see .* docs|npm i -g @oh-my-pi/);
     // OpenCode's own docs (opencode.ai/v1/docs): the npm package is opencode-ai, its program `opencode`
     expect(missingNote("opencode")).toBe("opencode was not found on this computer · install: npm install -g opencode-ai");
+    expect(missingNote("devin")).toBe("devin was not found on this computer");
     expect(Object.keys(INSTALL).sort()).toEqual(AGENTS.map((a) => a.id).sort());
+    expect(INSTALL.devin).toBe("");
   });
 
   it("row model of a chat: live only while a turn runs, needsYou while an approval waits (the line stays the agent)", () => {
@@ -254,10 +258,10 @@ describe("mock session host", () => {
   it("reports the direct agents available on this computer", async () => {
     const list = await new MockHost({}).agents();
     expect(list.filter((a) => a.path).map((a) => a.id)).toEqual(["claude", "codex"]);
-    expect(list.filter((a) => !a.path).map((a) => a.id)).toEqual(["omo", "dsh", "pi", "omp", "grok", "opencode", "gemini", "qwen", "kimi", "copilot", "cline", "agy"]);
+    expect(list.filter((a) => !a.path).map((a) => a.id)).toEqual(["omo", "dsh", "pi", "omp", "grok", "opencode", "devin", "gemini", "qwen", "kimi", "copilot", "cline", "agy"]);
     // the generic ACP agents come as the shell's rows, with nothing of theirs kept in this app
     expect(list.filter((a) => a.acp).map((a) => a.acp!.id)).toEqual(["gemini", "qwen", "kimi", "copilot", "cline", "agy"]);
-    expect(list.map((a) => a.mode)).toEqual(["chat", "chat", "chat", "chat", "chat", "chat", "terminal", "chat", "chat", "chat", "chat", "chat", "chat", "chat"]);
+    expect(list.map((a) => a.mode)).toEqual(["chat", "chat", "chat", "chat", "chat", "chat", "terminal", "chat", "terminal", "chat", "chat", "chat", "chat", "chat", "chat"]);
   });
 });
 

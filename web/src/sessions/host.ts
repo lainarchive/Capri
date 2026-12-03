@@ -77,7 +77,7 @@ export interface SessionHost extends HistoryHost {
   /** Native folder picker; null when the person cancels. */
   pickFolder(defaultPath: string): Promise<string | null>;
   /** Start `agent` in `cwd` in a terminal. Only the agent id goes to the shell: never a command line.
-   *  `resume` is a Claude Code or Codex conversation id to continue (`--resume <id>`, `codex resume <id>`);
+   *  `resume` is a conversation id to continue (Claude Code or Devin `--resume <id>`, Codex `resume <id>`);
    *  `sessionId` the id omher made for a new Claude Code conversation (`--session-id <id>`); the shell checks each is
    *  a UUID. `account` names the Settings › Accounts login it runs as (the one it ran with, after a restart); none =
    *  the one picked for new sessions. `link` (oh-my-hermes only) is the row's link id, which the terminal gets as

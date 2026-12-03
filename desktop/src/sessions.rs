@@ -49,7 +49,7 @@ pub enum Mode {
 /// The built-in agents. With [`crate::acp_agents::ACP_LIST`] this is the whole allow-list ([`agent`]); adding a
 /// program to either is a boundary change (docs/OMHER-BOUNDARY.md rule 11). Claude Code, Codex and OmO are the main
 /// agents (their own adapters); the UI names that tier (`main` in src/sessions/agents.ts).
-pub const AGENTS: [Agent; 8] = [
+pub const AGENTS: [Agent; 9] = [
     Agent { id: "claude", program: "claude", label: "Claude Code", mode: Mode::Chat },
     Agent { id: "codex", program: "codex", label: "Codex", mode: Mode::Chat },
     // OmO (`omo-ai`, oh-my-openagent on the senpi engine) speaks pi's RPC: `omo --mode rpc`, checked against omo
@@ -66,6 +66,7 @@ pub const AGENTS: [Agent; 8] = [
     Agent { id: "grok", program: "grok", label: "Grok", mode: Mode::Terminal },
     // OpenCode (`opencode-ai`) speaks the Agent Client Protocol (`opencode acp`, crate::acp_chat), checked against 1.19.5.
     Agent { id: "opencode", program: "opencode", label: "OpenCode", mode: Mode::Chat },
+    Agent { id: "devin", program: "devin", label: "Devin", mode: Mode::Terminal },
 ];
 
 /// Claude Code's structured mode: one long-lived `-p` process reading and writing stream-json, with tool
@@ -155,7 +156,8 @@ pub const TERM_GIVES_ID: [&str; 6] = ["claude", "gemini", "qwen", "grok", "copil
 /// The argument before the id that continues agent `id`'s conversation in its own terminal UI: `--resume` (Claude
 /// Code; Gemini CLI, Qwen Code and Grok, an id omher gave it), `resume` (Codex, a thread id it wrote), `--conversation`
 /// (Antigravity CLI 1.5.18 `agy --help`: "Resume a previous conversation by ID", the id of the conversation file its
-/// own process held open: [`Sessions::agy_conversation`]) or the chat-era `--session` (OmO). Copilot CLI and pi continue by the same
+/// own process held open: [`Sessions::agy_conversation`]), the chat-era `--session` (OmO), or Devin's `--resume`.
+/// Copilot CLI and pi continue by the same
 /// `--session-id` that started them; every other agent has none.
 fn terminal_resume_flag(id: &str) -> Option<&'static str> {
     Some(match id {
@@ -163,6 +165,7 @@ fn terminal_resume_flag(id: &str) -> Option<&'static str> {
         "codex" => "resume",
         "agy" => "--conversation",
         "omo" => "--session",
+        "devin" => "--resume",
         _ => return None,
     })
 }
@@ -2345,11 +2348,12 @@ mod tests {
     }
 
     #[test]
-    fn allow_list_is_the_eight_built_ins_and_the_acp_list() {
+    fn allow_list_is_the_nine_built_ins_and_the_acp_list() {
         let ids: Vec<&str> = AGENTS.iter().map(|a| a.id).collect();
-        assert_eq!(ids, ["claude", "codex", "omo", "dsh", "pi", "omp", "grok", "opencode"]);
+        assert_eq!(ids, ["claude", "codex", "omo", "dsh", "pi", "omp", "grok", "opencode", "devin"]);
         let generic: Vec<&str> = crate::acp_agents::ACP_LIST.iter().map(|e| e.agent.id).collect();
         assert_eq!(generic, ["gemini", "qwen", "kimi", "copilot", "cline", "agy"]);
+        assert!(chat_args("devin").is_none());
         for a in AGENTS.iter().chain(crate::acp_agents::ACP_LIST.iter().map(|e| &e.agent)) {
             assert_eq!(a.id, a.program, "the id is the program name; nothing else is ever run");
             assert_eq!(agent(a.id), Some(a), "{}", a.id);
@@ -2371,7 +2375,8 @@ mod tests {
                 ("pi", Mode::Chat),
                 ("omp", Mode::Chat),
                 ("grok", Mode::Terminal),
-                ("opencode", Mode::Chat)
+                ("opencode", Mode::Chat),
+                ("devin", Mode::Terminal),
             ]
         );
         assert_eq!(
@@ -2518,11 +2523,13 @@ mod tests {
         let x = "01a1d060-4ab7-72b2-b02b-1dbee1d5f52c";
         let os = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
         assert_eq!(terminal_args("claude", None, None).unwrap(), Vec::<OsString>::new());
+        assert_eq!(terminal_args("devin", None, None).unwrap(), Vec::<OsString>::new());
         assert_eq!(terminal_args("claude", Some(id), None).unwrap(), os(&["--session-id", id]));
         assert_eq!(terminal_args("claude", None, Some(id)).unwrap(), os(&["--resume", id]));
         assert_eq!(terminal_args("codex", None, Some(x)).unwrap(), os(&["resume", x]));
         assert_eq!(terminal_args("agy", None, Some(id)).unwrap(), os(&["--conversation", id]));
         assert_eq!(terminal_args("omo", None, Some(id)).unwrap(), os(&["--session", id]));
+        assert_eq!(terminal_args("devin", None, Some(id)).unwrap(), os(&["--resume", id]));
         // Gemini CLI, Qwen Code and Grok start under an id omher made and continue it with --resume; Copilot CLI and
         // pi open (or create) it by the same --session-id
         for agent in ["gemini", "qwen", "grok"] {
@@ -2537,7 +2544,7 @@ mod tests {
         for agent in TERM_GIVES_ID {
             assert!(terminal_args(agent, Some(id), Some(id)).is_err(), "{agent}");
         }
-        for agent in ["codex", "agy", "omo", "omp", "omh", "opencode", "kimi", "cline", "dsh", "shell", "kilo", ""] {
+        for agent in ["codex", "agy", "omo", "omp", "omh", "opencode", "devin", "kimi", "cline", "dsh", "shell", "kilo", ""] {
             assert!(terminal_args(agent, Some(id), None).is_err(), "{agent}");
         }
         // no conversation to continue by an argument: OpenCode, Kimi Code, Cline and oh-my-pi take an id omher can
@@ -2549,7 +2556,7 @@ mod tests {
             for agent in TERM_GIVES_ID {
                 assert!(terminal_args(agent, Some(bad), None).is_err(), "{agent} {bad:?}");
             }
-            for agent in ["claude", "codex", "agy", "omo", "gemini", "qwen", "grok"] {
+            for agent in ["claude", "codex", "agy", "omo", "gemini", "qwen", "grok", "devin"] {
                 assert!(terminal_args(agent, None, Some(bad)).is_err(), "{agent} {bad:?}");
             }
         }

@@ -17,7 +17,7 @@ import { needsYou, stoppedWrong, type AgentState } from "./agentState";
 // `mode` says how a new session opens: `chat` = the agent's structured mode shown as an omher chat,
 // `hermes` = a Hermes chat in the folder (oh-my-hermes, through the bridge), `terminal` = its own TUI.
 
-export type BuiltinId = "claude" | "codex" | "omo" | "dsh" | "pi" | "omp" | "grok" | "opencode";
+export type BuiltinId = "claude" | "codex" | "omo" | "dsh" | "pi" | "omp" | "grok" | "opencode" | "devin";
 
 /** A built-in id, or a generic ACP agent's id from the shell's list (any other text is refused by [`isAgentId`]). */
 export type AgentId = BuiltinId | (string & {});
@@ -63,6 +63,7 @@ export const AGENTS: readonly AgentDef[] = [
   { id: "omp", program: "omp", label: "oh-my-pi", mode: "chat" },
   { id: "grok", program: "grok", label: "Grok", mode: "terminal" },
   { id: "opencode", program: "opencode", label: "OpenCode", mode: "chat" },
+  { id: "devin", program: "devin", label: "Devin", mode: "terminal" },
 ];
 
 /** The generic ACP agents the shell has described so far (its look-up, or a restored session's saved row). */
@@ -131,6 +132,7 @@ export const INSTALL: Record<BuiltinId, string> = {
   omp: "curl -fsSL https://omp.sh/install | sh",
   grok: "curl -fsSL https://x.ai/cli/install.sh | bash",
   opencode: "npm install -g opencode-ai",
+  devin: "",
 };
 
 /** An agent's install line: a built-in's from [`INSTALL`], a generic ACP agent's from its row ("" when unknown). */
