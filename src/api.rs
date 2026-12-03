@@ -4808,9 +4808,9 @@ async fn start_graph_node(
     node_id: &str,
     mode: Mode,
     sender: &UnboundedSender<String>,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<Option<String>, String> {
     let now = now_seconds();
-    let title = {
+    let (title, verifier) = {
         let node = run
             .nodes
             .iter_mut()
@@ -4828,14 +4828,14 @@ async fn start_graph_node(
             lane: node.lane.clone(),
             ..GraphAttempt::default()
         });
-        node.label.clone()
+        (node.label.clone(), node.role == "verify")
     };
     run.updated = now;
     let mut stored = state.store.state.lock().await;
     if !stored.threads.iter().any(|thread| thread.id == parent.id) {
         return Err("Parent thread not found.".into());
     }
-    let route = run
+    let mut route = run
         .nodes
         .iter()
         .find(|node| node.id == node_id)
@@ -4844,6 +4844,37 @@ async fn start_graph_node(
         .filter(|routes| !routes.is_empty())
         .cloned()
         .unwrap_or_else(|| parent.route.clone());
+    if verifier {
+        route.retain(|entry| {
+            stored
+                .providers
+                .iter()
+                .any(|provider| provider.id == entry.provider_id && provider.kind != ProviderKind::Cli)
+        });
+    }
+    if verifier && route.is_empty() {
+        let reason = "The verifier needs an API model: set the Review lane.";
+        if let Some(node) = run.nodes.iter_mut().find(|node| node.id == node_id) {
+            node.state = "failed".into();
+            node.summary = Some(reason.into());
+            if let Some(attempt) = node.attempts.last_mut() {
+                attempt.outcome = "failed".into();
+                attempt.reason = Some(reason.into());
+                attempt.ended = Some(now_seconds());
+            }
+        }
+        run.updated = now_seconds();
+        let Some(existing) = stored.runs.iter_mut().find(|existing| existing.id == run.id) else {
+            return Err("Graph run not found.".into());
+        };
+        *existing = run.clone();
+        state
+            .store
+            .save(&stored)
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok(None);
+    }
     let mut child = Thread::new(
         format!("Node: {title}"),
         parent.project_dir.clone(),
@@ -4880,7 +4911,7 @@ async fn start_graph_node(
             "project_dir":parent.project_dir
         }),
     );
-    Ok(child_id)
+    Ok(Some(child_id))
 }
 
 struct GraphChildResult {
@@ -5059,7 +5090,22 @@ async fn run_graph_node(
     mode: Mode,
     execution: &GraphExecution<'_>,
 ) -> std::result::Result<GraphChildResult, String> {
-    let child_id = start_graph_node(state, parent, run, node_id, mode, execution.sender).await?;
+    let Some(child_id) =
+        start_graph_node(state, parent, run, node_id, mode, execution.sender).await?
+    else {
+        let reason = run
+            .nodes
+            .iter()
+            .find(|node| node.id == node_id)
+            .and_then(|node| node.summary.as_deref())
+            .unwrap_or("The verifier needs an API model: set the Review lane.");
+        return Ok(GraphChildResult {
+            answer: format!("VERDICT: FAIL: {reason}"),
+            ok: false,
+            provider_id: None,
+            model: None,
+        });
+    };
     let result = run_graph_child(
         state.clone(),
         child_id,
@@ -5256,7 +5302,9 @@ async fn run_plan_graph(
                 .find(|node| node.id == ready_id)
                 .map(|node| graph_dependency_prompt(&run, node))
                 .ok_or_else(|| format!("Graph node '{ready_id}' not found."))?;
-            let child_id = start_graph_node(state, parent, &mut run, &ready_id, Mode::Build, sender).await?;
+            let child_id = start_graph_node(state, parent, &mut run, &ready_id, Mode::Build, sender)
+                .await?
+                .ok_or_else(|| format!("Build node '{ready_id}' did not start."))?;
             let child_state = state.clone();
             let child_cancel = cancellation.child_token();
             joined.spawn(async move {
@@ -12765,6 +12813,70 @@ data: [DONE]
                             .last()
                             .and_then(|attempt| attempt.reason.as_deref())
                             .is_some_and(|reason| reason.starts_with("check command failed:"))
+                })
+        );
+        drop(stored);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn graph_verifier_rejects_a_cli_only_review_route() {
+        let directory = tempfile::tempdir().expect("graph data");
+        let (state, parent, server, _, _) = delegation_test_state(
+            directory.path(),
+            std::time::Duration::from_millis(1),
+            "VERDICT: PASS",
+        )
+        .await;
+        {
+            let mut stored = state.store.state.lock().await;
+            stored.providers.push(Provider {
+                id: "cli-verifier".into(),
+                kind: ProviderKind::Cli,
+                name: "CLI verifier".into(),
+                enabled: true,
+                base_url: None,
+                api_key: None,
+                models: vec!["cli-model".into()],
+                prices: Default::default(),
+                cli: None,
+                pool: None,
+                limits: None,
+            });
+            stored.lanes.insert(
+                "review".into(),
+                vec![RouteEntry {
+                    provider_id: "cli-verifier".into(),
+                    model: "cli-model".into(),
+                }],
+            );
+        }
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let request = json!({
+            "title":"Graph",
+            "goal":"Verify the project",
+            "nodes":[{"id":"build","label":"Build","prompt":"Build it","deps":[]}]
+        });
+        let result = run_plan_graph(&state, &parent, &request, &sender, &CancellationToken::new())
+            .await
+            .expect("graph result");
+        let result: Value = serde_json::from_str(&result).expect("graph JSON");
+        assert_eq!(result["state"], "failed");
+        assert_eq!(
+            result["verdict"],
+            "FAIL: The verifier needs an API model: set the Review lane."
+        );
+        let stored = state.store.state.lock().await;
+        let run = stored.runs.first().expect("persisted graph");
+        assert!(
+            run.nodes
+                .iter()
+                .filter(|node| node.role == "verify")
+                .all(|node| {
+                    node.state == "failed"
+                        && node.child_thread_id.is_none()
+                        && node.summary.as_deref()
+                            == Some("The verifier needs an API model: set the Review lane.")
                 })
         );
         drop(stored);
