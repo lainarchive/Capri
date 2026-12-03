@@ -3654,12 +3654,16 @@ async fn media_read(state: &AppState, request: &Value) -> Result<Value, BridgeEr
                 .as_ref()
                 .is_some_and(|root| candidate.starts_with(root));
         if let Ok(path) = tokio::fs::canonicalize(candidate).await {
-            let in_project = project_roots.iter().any(|root| {
-                path.starts_with(root) && !data_root.as_ref().is_some_and(|data| root == data)
-            });
             let in_data_root = data_root
                 .as_ref()
                 .is_some_and(|root| path.starts_with(root));
+            let in_project = project_roots.iter().any(|root| {
+                path.starts_with(root)
+                    && (!in_data_root
+                        || data_root.as_ref().is_some_and(|data| {
+                            root != data && root.starts_with(data)
+                        }))
+            });
             if ((!data_candidate && !in_data_root)
                 || in_project
                 || data_media_roots.iter().any(|root| path.starts_with(root)))
@@ -4532,6 +4536,53 @@ mod tests {
             .expect("clear avatar");
         assert!(cleared["avatar_rev"].is_null());
         assert!(!directory.path().join("avatars/bot").exists());
+    }
+
+    #[tokio::test]
+    async fn media_read_keeps_data_store_private_from_ancestor_projects() {
+        let project = tempfile::Builder::new()
+            .prefix("capri-media-ancestor-")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .expect("project directory");
+        let data_dir = project.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data directory");
+        let store = Store::open(&data_dir).await.expect("store");
+        {
+            let mut stored = store.state.lock().await;
+            stored.agents.push(Agent {
+                id: "bot".into(),
+                name: "Capri".into(),
+                avatar_rev: None,
+                system_prompt: String::new(),
+            });
+            let mut thread = Thread::new(
+                "Project".into(),
+                Some(project.path().to_string_lossy().into_owned()),
+                Vec::new(),
+            );
+            thread.agent_id = Some("bot".into());
+            stored.threads.push(thread);
+        }
+        let state = AppState::test(store);
+        let state_file = data_dir.join("state.json");
+        std::fs::write(&state_file, "{}").expect("write store state");
+        let refused = media_read(
+            &state,
+            &json!({"bot":"bot","path":state_file.to_string_lossy()}),
+        )
+        .await
+        .expect_err("an ancestor project must not expose the data directory");
+        assert_eq!(refused.0, "forbidden");
+
+        let project_file = project.path().join("notes.txt");
+        std::fs::write(&project_file, "project").expect("write project file");
+        let readable = media_read(
+            &state,
+            &json!({"bot":"bot","path":project_file.to_string_lossy()}),
+        )
+        .await
+        .expect("read a project file outside the data directory");
+        assert_eq!(readable["data_base64"], "cHJvamVjdA==");
     }
 
     #[tokio::test]
