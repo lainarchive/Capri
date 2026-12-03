@@ -130,9 +130,9 @@ mod tests {
     fn config_hosts_skip_patterns_and_duplicates() {
         assert_eq!(
             configured_hosts(
-                "Host dev prod\n  HostName internal.example\nHost *.example !bad\nHost work\n"
+                "Host dev prod\n  HostName internal.example\nHost *.example !bad\nHost work capri-live\n"
             ),
-            ["dev", "prod", "work"]
+            ["dev", "prod", "work", "capri-live"]
         );
     }
 
