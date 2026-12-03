@@ -32,6 +32,7 @@ export interface SavedSession {
   id: string;
   /** Its link id (`omher://terminal/<linkId>`); a session saved before links existed has none and gets one back. */
   linkId?: string;
+  sshHost?: string;
   agent: AgentId;
   cwd: string;
   startedAt: number;
@@ -117,6 +118,7 @@ function parseSession(v: unknown): SavedSession | null {
     running: v.running === true,
   };
   if (isLinkId(v.linkId)) out.linkId = v.linkId;
+  if (typeof v.sshHost === "string" && /^[A-Za-z0-9._@:-]{1,255}$/.test(v.sshHost)) out.sshHost = v.sshHost;
   if (v.open === "chat" || v.open === "terminal") out.open = v.open;
   if (v.failed === true) out.failed = true;
   if (v.resumeFailed === true && v.running !== true) out.resumeFailed = true;

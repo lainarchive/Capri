@@ -41,10 +41,12 @@ mod session_end;
 mod session_files;
 mod sessions;
 mod shell_init;
+mod ssh;
 mod tasks;
 mod term_history;
 mod term_import;
 mod term_link;
+mod term_share;
 mod this_host;
 mod tray;
 mod updates;
@@ -529,6 +531,56 @@ async fn shells_available(shell: State<'_, Shell>) -> Result<Vec<sessions::Shell
     tauri::async_runtime::spawn_blocking(move || sessions.shells())
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn ssh_hosts() -> Result<Vec<String>, String> {
+    let home = user_home()?;
+    tauri::async_runtime::spawn_blocking(move || ssh::hosts(&home)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn ssh_start(
+    app: AppHandle,
+    shell: State<'_, Shell>,
+    host: String,
+    cwd: Option<String>,
+    cols: u16,
+    rows: u16,
+    on_data: Channel<InvokeResponseBody>,
+    on_exit: Channel<Option<u32>>,
+) -> Result<ShellStarted, String> {
+    let target = ssh::parse_target(&host)?;
+    let args = ssh::ssh_args(&target);
+    let sessions = shell.sessions.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let home = user_home()?;
+        let at = cwd
+            .as_deref()
+            .map(std::path::Path::new)
+            .filter(|path| path.is_dir())
+            .unwrap_or(&home)
+            .to_path_buf();
+        let program = ssh::executable()?;
+        let id = sessions.start_ssh(&program, args, &at, cols, rows, move |ev| match ev {
+            Output::Data(b) => {
+                let _ = on_data.send(InvokeResponseBody::Raw(b));
+            }
+            Output::Exit(code) => {
+                let _ = on_exit.send(code);
+            }
+        })?;
+        watch_foreground(&sessions, &app, id);
+        Ok(ShellStarted {
+            id,
+            cwd: at.to_string_lossy().into_owned(),
+            missing: None,
+            resume_line: None,
+            resume_program: None,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// How often the foreground watcher wakes: a terminal session that had output or input since its foreground program
@@ -1087,6 +1139,32 @@ async fn term_history_clear() -> Result<(), String> {
     term_history::clear(&user_home()?)
 }
 
+#[tauri::command]
+async fn term_share_write(link: String, status: term_share::Status) -> Result<(), String> {
+    let home = user_home()?;
+    tauri::async_runtime::spawn_blocking(move || term_share::write(&home, &link, &status))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn term_share_remove(link: String) -> Result<(), String> {
+    term_share::remove(&user_home()?, &link)
+}
+
+#[tauri::command]
+async fn term_share_prune(keep: Vec<String>) -> Result<(), String> {
+    term_share::prune(&user_home()?, &keep)
+}
+
+#[tauri::command]
+async fn term_share_take(links: Vec<String>) -> Result<Vec<term_share::Request>, String> {
+    let home = user_home()?;
+    tauri::async_runtime::spawn_blocking(move || term_share::take(&home, &links).0)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Settings › Terminal › Import from… (macOS): which of iTerm2 / Apple Terminal have a prefs file to read.
 #[tauri::command]
 async fn term_import_list() -> Result<Vec<&'static str>, String> {
@@ -1594,6 +1672,8 @@ pub fn run() {
             session_start,
             shell_start,
             shells_available,
+            ssh_hosts,
+            ssh_start,
             session_write,
             session_ack,
             session_resize,
@@ -1612,6 +1692,10 @@ pub fn run() {
             term_history_remove,
             term_history_prune,
             term_history_clear,
+            term_share_write,
+            term_share_remove,
+            term_share_prune,
+            term_share_take,
             term_import_list,
             term_import_read,
             session_branch,

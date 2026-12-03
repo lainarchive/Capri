@@ -1307,6 +1307,15 @@ impl Sessions {
         self.spawn_cmd(gh_login_command(gh, args, home), home, &[], cols, rows, sink)
     }
 
+    pub fn start_ssh<F>(&self, ssh: &Path, args: Vec<OsString>, cwd: &Path, cols: u16, rows: u16, sink: F) -> Result<u32, String>
+    where
+        F: FnMut(Output) + Send + 'static,
+    {
+        let mut argv = vec![ssh.as_os_str().to_os_string()];
+        argv.extend(args);
+        self.spawn_cmd(command_for(argv, cwd, None, &[]), cwd, &[], cols, rows, sink)
+    }
+
     /// The shells a Shell terminal may run here ([`shells_available`] on this machine).
     pub fn shells(&self) -> Vec<ShellEntry> {
         let etc_shells = std::fs::read_to_string("/etc/shells").unwrap_or_default();

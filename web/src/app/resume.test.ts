@@ -42,6 +42,17 @@ describe("resume snapshot", () => {
     expect(back.sessions[0].messages).toEqual([{ id: "m1", role: "user", text: "fix the 502s", ts: 1 }]);
   });
 
+  it("preserves a checked SSH target when a terminal is restored", () => {
+    const snap = buildResume(input({
+      sessions: [{ id: "s4", agent: "shell", cwd: "/w", startedAt: T, view: "terminal", running: false, sshHost: "alice@build:2222" }],
+    }), T);
+    expect(parseResume(JSON.stringify(snap))!.sessions[0]?.sshHost).toBe("alice@build:2222");
+    expect(parseResume(JSON.stringify({
+      ...snap,
+      sessions: [{ ...snap.sessions[0], sshHost: "-oProxyCommand=touch" }],
+    }))!.sessions[0]?.sshHost).toBeUndefined();
+  });
+
   it("keeps every session, however many; only the newest 20 keep their chat's messages", () => {
     const many = Array.from({ length: 25 }, (_, n) => ({ id: `s${n + 1}`, agent: "claude" as const, cwd: "/w", startedAt: T, view: "terminal" as const, running: true, agentSession: `1111111${n % 10}-2222-4333-8444-555555555555` }));
     const msgs = (id: string) => [{ id: `m-${id}`, role: "user" as const, text: `hi ${id}`, ts: 1 }];

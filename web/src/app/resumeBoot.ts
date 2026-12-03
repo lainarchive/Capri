@@ -59,6 +59,7 @@ function snapshot(): ResumeSnap {
       sessions: list.map((r) => ({
         id: r.id,
         ...(r.linkId ? { linkId: r.linkId } : {}),
+        ...(r.sshHost ? { sshHost: r.sshHost } : {}),
         agent: r.agent,
         cwd: r.cwd,
         startedAt: r.startedAt,

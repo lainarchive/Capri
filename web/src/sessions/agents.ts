@@ -304,6 +304,10 @@ export interface SessionRec {
   id: string;
   /** The session's link id (`omher://terminal/<linkId>`, termLink.ts): drawn when it is made, kept across restarts. */
   linkId?: string;
+  /** Terminal output is published to the local share inbox only when explicitly enabled. */
+  shared?: boolean;
+  /** A direct SSH target for a Shell terminal; the value is parsed again by the native launcher. */
+  sshHost?: string;
   agent: AgentId;
   cwd: string;
   /** ms since epoch */

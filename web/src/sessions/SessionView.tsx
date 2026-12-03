@@ -36,6 +36,7 @@ import { pickTitle } from "./titles";
 import { t as tr, tx, type Key } from "../i18n";
 import { windowWatched } from "../lib/notify";
 import { getSessions, useSessions, type ModelOption } from "./sessions";
+import { TermShareCards } from "./TermShareCard";
 import { FindBar } from "./term/find-bar";
 import { FIND_EVENT, type FindRequest } from "./term/engine-find";
 import { askCloseRow, sessionAccountSuffix } from "./SessionsSection";
@@ -123,6 +124,7 @@ function TerminalPane({ rec, splits }: { rec: SessionRec; splits?: boolean }) {
   return (
     <div className="term-wrap" ref={wrap} data-testid="terminal" data-session={rec.id}>
       <div className="term-box" ref={box} />
+      <TermShareCards sessionId={rec.id} title={rec.title || agentDef(rec.agent).label} />
       {find && <FindBar req={find} onClose={() => setFind(null)} />}
       {copied && (
         <div className="tlink-copied" role="status" data-testid="term-link-copied">
@@ -645,6 +647,7 @@ function TerminalIdle({ rec }: { rec: SessionRec }) {
     <div className="pane ss-chat ss-idle" data-testid="session-idle" data-session={rec.id}>
       {rec.paused ? <PausedHistory rec={rec} /> : <div className="chat-empty">{tr("ss.agentEnded", { agent: label })}</div>}
       {rec.paused ? <Paused rec={rec} /> : <Ended rec={rec} />}
+      <TermShareCards sessionId={rec.id} title={rec.title || label} />
     </div>
   );
 }

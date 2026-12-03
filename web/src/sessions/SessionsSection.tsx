@@ -38,6 +38,8 @@ import { addFolder, addedFolders, allCollapsed, collapseOthers, folderGroups, is
 import { ChevronDown, ChevronRight } from "../ui/icons";
 import { CUE_PX, useEdgeFade } from "../sidebar/edgeFade";
 import { getHost, type PastChat } from "./host";
+import { getShellHost } from "../terminal/host";
+import { isWindows } from "../terminal/terms";
 import { getSessions, useSessions } from "./sessions";
 import { pickTitle } from "./titles";
 import { pastRunning } from "./pastRunning";
@@ -286,6 +288,12 @@ function NewSessionMenu({ onClose, trigger, initialFolder, mode = "terminal" }: 
   // the folder it starts in: the chip at the top (the last folder used, else home)
   const [folder, setFolder] = useState<string | null>(initialFolder ?? null);
   const [folders, setFolders] = useState(false);
+  const [sshOpen, setSshOpen] = useState(false);
+  const [sshHosts, setSshHosts] = useState<string[]>([]);
+  const [sshInput, setSshInput] = useState("");
+  useEffect(() => {
+    if (mode === "terminal") void getShellHost().sshHosts().then(setSshHosts).catch(() => setSshHosts([]));
+  }, [mode]);
   // measured again whenever its rows change (the folded agents, the folder list)
   const fit = useMenuFit(box, ready && !past, `${unfold ? "open" : "folded"}:${folders ? "folders" : ""}`);
   // once placed (a hidden menu cannot take focus)
@@ -324,6 +332,10 @@ function NewSessionMenu({ onClose, trigger, initialFolder, mode = "terminal" }: 
   const pickShell = (shell: string) => {
     close("pick");
     getSessions().startTerminal(SHELL, at || undefined, shell);
+  };
+  const pickSsh = (host: string) => {
+    close("pick");
+    getSessions().startTerminal(SHELL, at || undefined, undefined, undefined, host);
   };
   // Shell ▸: the shells this computer offers, when there is more than one (the plain Shell row keeps the default)
   const shells = useShells();
@@ -523,6 +535,24 @@ function NewSessionMenu({ onClose, trigger, initialFolder, mode = "terminal" }: 
               );
             })}
           </div>
+        )}
+        {ready && mode === "terminal" && (
+          <>
+            <button type="button" role="menuitem" className={`ss-item${sshOpen ? " on" : ""}`} aria-expanded={sshOpen} onClick={() => setSshOpen((v) => !v)} data-testid="session-ssh">
+              <span className="ss-ic"><TermRowMark agent={null} size={16} /></span>
+              <span className="ss-n">{t("term.sshHost")}</span>
+              <ChevronRight size={10} />
+            </button>
+            {sshOpen && (
+              <div className="ss-shells" role="group" aria-label={t("term.sshHost")}>
+                {sshHosts.map((host) => <button key={host} type="button" role="menuitem" className="ss-item" onClick={() => pickSsh(host)} data-testid="session-ssh-host"><span className="ss-ic" /><span className="ss-n">{host}</span></button>)}
+                <form className="ss-ssh-form" onSubmit={(e) => { e.preventDefault(); if (sshInput.trim()) pickSsh(sshInput.trim()); }}>
+                  <input className="ss-name-in" value={sshInput} onChange={(e) => setSshInput(e.target.value)} onKeyDown={(e) => e.stopPropagation()} maxLength={255} aria-label={t("term.sshPrompt")} placeholder={t("term.sshPrompt")} data-testid="session-ssh-input" />
+                  <button type="submit" role="menuitem" className="ss-item" disabled={!sshInput.trim()} data-testid="session-ssh-other">{t("term.sshConnect")}</button>
+                </form>
+              </div>
+            )}
+          </>
         )}
         {(parts?.shown ?? []).map(row)}
         {parts && parts.more.length > 0 && (
@@ -1371,10 +1401,10 @@ export function rowMenuItems(rec: Pick<SessionRec, "cwd" | "agentSession">): Row
   return ["rename", ...(rec.cwd ? (["reveal", "terminal"] as const) : []), ...(rec.agentSession ? (["copy"] as const) : []), "here", "close"];
 }
 /** A TERMINALS row's menu: Rename, Reveal, Open in the system terminal, Copy link, Hand to an agent, New session here, Close. */
-export function termMenuItems(rec: Pick<SessionRec, "cwd" | "linkId">, canHand = false): RowAction[] {
-  return ["rename", ...(rec.cwd ? (["reveal", "terminal"] as const) : []), ...(rec.linkId ? (["link"] as const) : []), ...(rec.cwd && canHand ? (["hand"] as const) : []), "here", "close"];
+export function termMenuItems(rec: Pick<SessionRec, "cwd" | "linkId" | "shared" | "sshHost">, canHand = false, canShare = !isWindows()): RowAction[] {
+  return ["rename", ...(rec.cwd ? (["reveal", "terminal"] as const) : []), ...(rec.linkId ? (["link"] as const) : []), ...(rec.linkId && !rec.sshHost && canShare ? ([rec.shared ? "unshare" : "share"] as const) : []), ...(rec.cwd && canHand ? (["hand"] as const) : []), "here", "close"];
 }
-export type RowAction = "rename" | "reveal" | "terminal" | "copy" | "link" | "hand" | "here" | "close";
+export type RowAction = "rename" | "reveal" | "terminal" | "copy" | "link" | "share" | "unshare" | "hand" | "here" | "close";
 
 /** \"Show in Finder\" on macOS, \"Show in Explorer\" on Windows, \"Show in file manager\" elsewhere. */
 const revealWord = () => {
@@ -1388,6 +1418,8 @@ const ROW_ACTION_LABEL: Record<RowAction, () => string> = {
   terminal: () => t("ss.menu.terminal"),
   copy: () => t("ss.menu.copyId"),
   link: () => t("tlink.copy"),
+  share: () => t("tshare.enable"),
+  unshare: () => t("tshare.revoke"),
   hand: handLabel,
   here: () => t("term.here"),
   close: () => t("ss.close"),
@@ -1398,6 +1430,8 @@ const ROW_ACTION_ID: Record<RowAction, string> = {
   terminal: "session-system-terminal",
   copy: "session-copy-id",
   link: "session-copy-link",
+  share: "session-share",
+  unshare: "session-share-revoke",
   hand: "session-hand",
   here: "session-new-here",
   close: "session-menu-close",
@@ -1479,6 +1513,8 @@ function termRowAct(rec: SessionRec, a: RowAction, rename: () => void, close: (r
   else if (a === "reveal") void sx.revealFolder(rec.id);
   else if (a === "terminal") void sx.openTerminal(rec.id);
   else if (a === "link") void sx.copyLink(rec.id);
+  else if (a === "share") sx.setShared(rec.id, true);
+  else if (a === "unshare") sx.setShared(rec.id, false);
   else if (a === "here") sx.startTerminal(rec.agent, rec.cwd, rec.shell);
   else if (a === "close") close(rec);
 }
@@ -1527,7 +1563,7 @@ function NameInput({ initial, auto, onDone }: { initial: string; auto: boolean; 
 /** A TERMINALS session's menu items, a row's and a split card cell's alike: Hand to <bot> while a bot of this computer
  *  is online. Read, not subscribed: the row or cell re-renders when its menu opens, which is when the bots are looked
  *  at. */
-export const termItems = (rec: SessionRec) => termMenuItems(rec, handBots(getStore().getSnapshot().bots).length > 0);
+export const termItems = (rec: SessionRec) => termMenuItems(rec, handBots(getStore().getSnapshot().bots).length > 0, !isWindows());
 
 /** Hand to <bot> of TERMINALS session `rec`, from a row or a split card cell: the folder the session started in
  *  (never one its shell reported later through OSC 7, which stays in the page). */

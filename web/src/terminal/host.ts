@@ -61,6 +61,8 @@ export interface ShellHost {
    *  "Programs may ask to restart" on): its shell gets an `OSC7577_TOKEN` the page never sees; `true` also brings back
    *  the program that row or pane kept, once. A panel key gives the shell no variable. */
   start(cwd: string | null, cols: number, rows: number, onData: (d: Uint8Array | string) => void, onExit: (code: number | null) => void, shell?: string, link?: string, resume?: boolean, panel?: string, port?: number | null): Promise<ShellStarted>;
+  sshHosts(): Promise<string[]>;
+  startSsh(host: string, cwd: string | null, cols: number, rows: number, onData: (d: Uint8Array | string) => void, onExit: (code: number | null) => void): Promise<ShellStarted>;
   /** Program Resume after omher started: the rows (link ids) that came back paused and the panel panes put back
    *  (`panel-<n>`) keep their records, every other record goes; [key, program name] for each kept one. */
   resumeRecords(keep: string[]): Promise<[string, string][]>;
@@ -97,6 +99,18 @@ class TauriShellHost implements ShellHost {
     // shell integration (rule 67): read as the shell starts, so a change applies to shells started after it
     const integrate = readTermSettings().shellIntegration;
     return invoke<ShellStarted>("shell_start", { cwd, shellId: shell || null, link: link || null, panel: (!link && panel) || null, resume: key && resume !== undefined ? resume : null, integrate, port: port ?? null, cols, rows, onData: data, onExit: exit });
+  }
+  async sshHosts() {
+    const { invoke } = await this.core();
+    return invoke<string[]>("ssh_hosts");
+  }
+  async startSsh(host: string, cwd: string | null, cols: number, rows: number, onData: (d: Uint8Array) => void, onExit: (c: number | null) => void) {
+    const { invoke, Channel } = await this.core();
+    const data = new Channel<ArrayBuffer>();
+    data.onmessage = (b) => onData(new Uint8Array(b));
+    const exit = new Channel<number | null>();
+    exit.onmessage = (c) => onExit(c);
+    return invoke<ShellStarted>("ssh_start", { host, cwd, cols, rows, onData: data, onExit: exit });
   }
   async resumeRecords(keep: string[]) {
     const { invoke } = await this.core();
@@ -154,6 +168,7 @@ class TauriShellHost implements ShellHost {
 
 export type MockShellCall =
   | { op: "start"; id: number; cwd: string | null; at: string; cols: number; rows: number; shell?: string; link?: string; panel?: string; resume?: boolean }
+  | { op: "ssh-start"; id: number; host: string; cwd: string | null; cols: number; rows: number }
   | { op: "resume-records"; keep: string[] }
   | { op: "gh-login"; id: number; host: string | null }
   | { op: "write"; id: number; data: string }
@@ -173,6 +188,7 @@ type MockGlobals = {
   __omherMockShellBusy?: boolean;
   /** e2e: the shells this mock computer has (default: zsh, bash, fish) */
   __omherMockShells?: ShellInfo[];
+  __omherMockSshHosts?: string[];
 };
 
 /** e2e: the Program Resume records the mock computer keeps (Shell row link id or `panel-<n>` → program name), in this page's storage
@@ -225,6 +241,14 @@ export class MockShellHost implements ShellHost {
   }
   async shells() {
     return (this.g.__omherMockShells ?? MOCK_SHELLS).map((s) => ({ ...s }));
+  }
+  async sshHosts() {
+    return [...(this.g.__omherMockSshHosts ?? [])];
+  }
+  async startSsh(host: string, cwd: string | null, cols: number, rows: number, onData: (d: string) => void, onExit: (c: number | null) => void) {
+    const id = nextMockPty();
+    this.log({ op: "ssh-start", id, host, cwd, cols, rows });
+    return this.start(cwd, cols, rows, onData, onExit);
   }
   /** As gh's sign-in: one question; Enter answers it and the program ends (exit 0). */
   async startGhLogin(host: string | null, _cols: number, _rows: number, onData: (d: string) => void, onExit: (c: number | null) => void) {

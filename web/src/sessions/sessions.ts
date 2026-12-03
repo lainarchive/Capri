@@ -52,6 +52,7 @@ import { folderKey, getStore, notifyEnabled, notifySessionEvent, notifySessionNo
 import { ASK_AGENTS, createAskDebounce, menuKeys, onceOnly, screenAsk, screenMenu, screenPicks, type ScreenAskKind, type ScreenMenu } from "./term/screenAsk";
 import { BOX_AGENTS, boxScreen, inputBox } from "./term/inputBox";
 import { leavesDraft, passiveReport } from "./termInput";
+import { createKeyHold, HOLD_MAX_MS, type FreshFront, type Look } from "./termDeliver";
 import { keyOrPaste, writePty, type TraceMeta, type Writer } from "./inputTrace";
 import { clearTermAsk, markTermAskUnsent, notifyTermAsk, screenAskOf, setTermAsk, termAsks, type TermAskMenu } from "./termAsks";
 import { agentStateOf, needsYou, startAgentStatePoll, STATE_AGENTS } from "./agentState";
@@ -148,6 +149,7 @@ interface Term {
   el: HTMLDivElement;
   hostId: number | null;
   closed: boolean;
+  keyHold?: ReturnType<typeof createKeyHold>;
   /** Undoes what the engine attached after the terminal opened (its renderer, add-ons). */
   undo: () => void;
   /** The size the program was last told (when it started, then each resize sent). */
@@ -1172,7 +1174,7 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
    * A Shell runs `shell` (an id from the shell's list; none: Settings › Terminal › Default shell, else the login shell).
    * `conv`: the conversation it continues (continuePast), as a row that had it continues it after a restart.
    */
-  const startTerminal = (agent: AgentId, cwd?: string, shell?: string, conv?: Pick<SessionRec, "agentSession" | "used" | "agentTitle" | "promptTitle">): string | null => {
+  const startTerminal = (agent: AgentId, cwd?: string, shell?: string, conv?: Pick<SessionRec, "agentSession" | "used" | "agentTitle" | "promptTitle">, sshHost?: string): string | null => {
     const at = cwd || draftFolder(state.recent, state.home);
     if (!at) {
       void (async () => {
@@ -1183,12 +1185,12 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
           /* the folder picker is still available */
         }
         if (home.trim()) {
-          startTerminal(agent, home, shell, conv);
+          startTerminal(agent, home, shell, conv, sshHost);
           return;
         }
         try {
           const folder = await host.pickFolder("");
-          if (folder) startTerminal(agent, folder, shell, conv);
+          if (folder) startTerminal(agent, folder, shell, conv, sshHost);
         } catch {
           /* the picker did not provide a folder */
         }
@@ -1203,6 +1205,7 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
     const r: SessionRec = {
       id,
       linkId: freshLinkId(),
+      ...(sshHost ? { sshHost } : {}),
       agent,
       cwd: at,
       startedAt,
@@ -1816,6 +1819,9 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
         // this run is the kept program's, begun before the restart: a Claude Code hook record counts from its start
         // (rule 66), so one of an earlier run of the row is still not believed; unknown, it counts from now
         if (typeof got.started === "number" && got.started > 0 && got.started <= Date.now() && t.run === run) termActs.patch(id, { runAt: got.started }, true);
+      } else if (r.sshHost) {
+        const got = await getShellHost().startSsh(r.sshHost, r.cwd || null, cols, rows, onData, onExit);
+        hostId = got.id;
       } else if (shell) {
         // Program Resume (Settings › Terminal, on by default): a Shell row's shell may let its program ask to be started
         // again; a paused row whose program asked brings it back on Resume, once (the shell takes the record out first)
@@ -1954,6 +1960,10 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
     fgOff.get(id)?.();
     fgOff.delete(id);
     clearTermAsk(id);
+    if (t.keyHold) {
+      void t.keyHold.end("drop");
+      t.keyHold = undefined;
+    }
     if (t.hostId !== null && !t.closed) void t.io.close(t.hostId).catch(() => undefined);
     t.closed = true;
     t.size.cancel();
@@ -2057,6 +2067,7 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
           if (tt.hostId === null || tt.closed || tt.held) return;
           // the terminal's own reports go at once; the person's input updates the line state
           if (!passiveReport(d)) {
+            if (tt.keyHold?.take(d)) return;
             tt.rev++;
             tt.draftKey = leavesDraft(d);
           }
@@ -2213,8 +2224,103 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
     pressed(id, t);
     t.rev++;
     t.draftKey = true;
+    if (t.keyHold?.take(text)) return;
     await appTypes(id, t.io, t.hostId, text, "drop");
     t.term.focus();
+  };
+
+  const canType = (id: string) => {
+    const t = terms.get(id);
+    return !!t && t.hostId !== null && !t.closed && !t.held && !sessionEnding();
+  };
+
+  const typeAllowed = async (id: string, part: "paste" | "enter" | "text" | "drop", text = "") => {
+    const t = terms.get(id);
+    const r = rec(id);
+    if (!t) return { rev: null, dropped: true };
+    if (part === "drop") {
+      const dropped = t.keyHold ? (await t.keyHold.end("drop")).dropped : false;
+      t.keyHold = undefined;
+      return { rev: t.rev, dropped };
+    }
+    if (!canType(id)) return { rev: null, dropped: true };
+    const hostId = t.hostId;
+    if (hostId === null) return { rev: null, dropped: true };
+    if (part === "text" && (!r?.shared || r.sshHost)) {
+      if (t.keyHold) await t.keyHold.end("drop");
+      t.keyHold = undefined;
+      return { rev: t.rev, dropped: true };
+    }
+    if (!r?.shared || r.sshHost) return { rev: null, dropped: true };
+    if (part === "text") {
+      const result = t.keyHold ? await t.keyHold.end("text") : { dropped: false };
+      t.keyHold = undefined;
+      return { rev: t.rev, dropped: result.dropped };
+    }
+    if (part === "enter") {
+      if (!r.shared || !t.keyHold) return { rev: null, dropped: true };
+      const result = await t.keyHold.end("enter");
+      t.keyHold = undefined;
+      return { rev: t.rev, dropped: result.dropped };
+    }
+    if (!text.trim() || t.keyHold?.holding()) return { rev: null, dropped: true };
+    const bracketed = bracketedPaste(t.raw);
+    if (!bracketed && text.includes("\n")) return { rev: null, dropped: true };
+    t.keyHold = createKeyHold(
+      (data, kind) => appTypes(id, t.io, hostId, data, kind === "enter" ? "prompt" : "held"),
+      (fn, ms) => setTimeout(fn, ms),
+      (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
+      HOLD_MAX_MS,
+      () => canType(id) && !!rec(id)?.shared,
+    );
+    t.rev++;
+    const data = bracketed ? `\x1b[200~${text}\x1b[201~` : text;
+    try {
+      await appTypes(id, t.io, hostId, data, "prompt");
+      return { rev: t.rev, dropped: false };
+    } catch {
+      await t.keyHold.end("drop");
+      t.keyHold = undefined;
+      return { rev: null, dropped: true };
+    }
+  };
+
+  const deliverLook = (id: string): Look | null => {
+    const r = rec(id);
+    const t = terms.get(id);
+    if (!r?.shared || r.sshHost || !t) return null;
+    const agent = termMarkAgent(r) ?? SHELL;
+    const act = termActs.get(id);
+    return {
+      running: canType(id),
+      front: { agent, conv: (r.fgAgent ? r.fgSession : r.agentSession) || undefined, run: t.run, ...(agent === SHELL && act.fgOther ? { other: true, ...(act.fgUnsure ? { unsure: true } : {}) } : {}) },
+      bracketed: bracketedPaste(t.raw),
+      composing: !!t.el.querySelector(".composition-view.active"),
+      working: flowing(act, Date.now()),
+      agent: agentStateOf(id) ?? null,
+      keyAt: act.keyAt ?? 0,
+      draftKey: !!t.draftKey,
+      rev: t.rev,
+      holding: !!t.keyHold?.holding(),
+      screen: () => {
+        const term = t.term;
+        const b = term.buffer.active;
+        const lines = Array.from({ length: term.rows }, (_, y) => b.getLine(b.baseY + y)?.translateToString(true) ?? "");
+        const box = BOX_AGENTS.includes(agent) ? inputBox(boxScreen(term), agent) : null;
+        return { dialog: screenPicks(lines, agent), box, shown: box ? (box.found ? box.text : null) : lines.slice(Math.max(0, b.cursorY - 5), b.cursorY + 1).join("\n") };
+      },
+    };
+  };
+
+  const deliverFront = async (id: string): Promise<FreshFront | null> => {
+    const r = rec(id);
+    const t = terms.get(id);
+    if (!r?.shared || r.sshHost || !t || t.hostId === null) return null;
+    const agent = termMarkAgent(r) ?? SHELL;
+    return {
+      ...(agent === SHELL ? { other: !(await getShellHost().shellInFront(t.hostId).catch(() => false)) } : {}),
+      ...((r.fgAgent ? r.fgSession : r.agentSession) ? { conv: r.fgAgent ? r.fgSession : r.agentSession } : {}),
+    };
   };
 
   /** When each row's dialog was last answered from its card (ANSWER_GAP_MS). */
@@ -2234,7 +2340,7 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
   const answerTermAsk = async (id: string, menuKey: string, pick: number | "dismiss"): Promise<boolean> => {
     const t = terms.get(id);
     const r = rec(id);
-    if (!t || !r || t.hostId === null || t.closed || t.held) return false;
+    if (!t || !r || t.hostId === null || t.closed || t.held || t.keyHold?.holding()) return false;
     const agent = termMarkAgent(r);
     const look = () => {
       const term = t.term;
@@ -2610,6 +2716,7 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
       if (folderAuto) folderTaken.add(`${s.bot}\0${s.agentSession}`);
       const r: SessionRec = {
         id: s.id,
+        ...(s.sshHost ? { sshHost: s.sshHost } : {}),
         agent: s.agent,
         cwd: s.cwd,
         startedAt: s.startedAt,
@@ -3092,6 +3199,11 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
     sendFiles,
     dropOnTerminal,
     answerTermAsk,
+    setShared: (id: string, shared: boolean) => patchRec(id, { shared: shared || undefined }),
+    canType,
+    typeAllowed,
+    deliverLook,
+    deliverFront,
     /** The ↵ ↓ × buttons of a waiting message (steer queue sessions): Send now or Steer, Edit, Delete. */
     queuePick,
     /** Esc / Stop: the agent's own interrupt. */
