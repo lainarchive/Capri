@@ -149,7 +149,15 @@ const between = (text: string, from: string, to?: string) => {
 const PAGE_SOURCE: Record<keyof typeof SETTING_ROWS, string[]> = {
   accounts: [read("settings/accounts/AccountsPage.tsx"), read("settings/accounts/GithubAccounts.tsx")],
   bot: [read("settings/BotSections.tsx"), between(slot, "function BotPage(", "function BotsPage(")],
-  general: [between(slot, "function GeneralPage("), read("settings/Appearance.tsx")],
+  general: [
+    between(slot, "function GeneralPage(", "function AutoResumeToggle("),
+    between(slot, "function AutoResumeToggle(", "function SandboxPage("),
+    read("settings/Appearance.tsx"),
+    between(slot, "function UpdatesRow(", "function ReportRow("),
+    between(slot, "function ReportRow(", "const two"),
+    between(slot, "function TraceRow("),
+  ],
+  sandbox: [between(slot, "function SandboxPage(", "function UpdatesRow(")],
   terminal: [read("settings/terminal/TerminalPage.tsx")],
   agents: [read("settings/agents/AgentsPage.tsx")],
   computer: [read("settings/computer/ComputerPage.tsx")],
@@ -165,6 +173,7 @@ const PAGE_SOURCE: Record<keyof typeof SETTING_ROWS, string[]> = {
 const NOT_OFFERED: Partial<Record<keyof typeof SETTING_ROWS, Record<string, string>>> = {
   accounts: { "nav.accounts": "the page's own title: the page is the entry" },
   agents: { "ag.addTitle": "the add form's heading, shown only while the form is open" },
+  sandbox: { "set.sandbox": "the page's own title: the page is the entry" },
   voice: { "voice.title": "the page's own title: the page is the entry" },
   phone: { "phone.title": "the page's own title: the page is the entry" },
   devin: { "devin.title": "the page's own title: the page is the entry" },
@@ -191,8 +200,10 @@ function labels(text: string): Found[] {
   // <Row title={t("key")} …>, the tag's own title
   for (const m of text.matchAll(/<Row\b/g)) {
     const tag = text.slice(m.index, text.indexOf(">", text.indexOf("title=", m.index)));
-    const title = /title=\{t\("([\w.-]+)"/.exec(tag);
-    if (title && !tag.slice(4).includes("<")) out.push({ key: title[1], at: m.index ?? 0, text });
+    const title = /title=\{t\(([\s\S]*?)\)\}/.exec(tag);
+    if (title && !tag.slice(4).includes("<")) {
+      for (const key of title[1].matchAll(/"([\w.-]+)"/g)) out.push({ key: key[1], at: m.index ?? 0, text });
+    }
   }
   // a row written out: <div className="st-k"><b>{t("key")}</b>
   add(/className="st-k[^"]*">\s*<b[^>]*>\{t\("([\w.-]+)"\)\}/g);

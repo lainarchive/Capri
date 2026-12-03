@@ -55,6 +55,7 @@ const APP_PAGES: { id: string; label: Key }[] = [
   { id: "agents", label: "set.agents" },
   { id: "providers", label: "set.providers" },
   { id: "sandbox", label: "set.sandbox" },
+  { id: "computer", label: "set.computer" },
   { id: "voice", label: "set.voice" },
   { id: "mcp", label: "set.mcp" },
   { id: "browser", label: "set.browser" },
@@ -79,7 +80,8 @@ export default function Settings({ page }: SlotProps["settings"]) {
   // the conditions the pages show their rows under (search.ts `when`)
   const shells = useShells();
   const entries = settingsEntries({ mac: isMacPlatform(), shells: !!shells?.length, bots: [] }).filter((entry) =>
-    APP_PAGES.some((candidate) => candidate.id === entry.page),
+    APP_PAGES.some((candidate) => candidate.id === entry.page) &&
+    (entry.page !== "computer" || s.supports("computer.status")),
   );
   const results = q.trim()
     ? searchSettings(entries, q)
@@ -258,7 +260,7 @@ export default function Settings({ page }: SlotProps["settings"]) {
           <DevinPage />
         ) : current === "team" ? (
           <TeamSettingsPage />
-        ) : current === "computer" ? (
+        ) : current === "computer" && s.supports("computer.status") ? (
           <ComputerPage />
         ) : (
           <GeneralPage />
@@ -427,11 +429,11 @@ function BotPage({ bot }: { bot: Bot }) {
         <Row title={t("set.askBefore")} hint={t("set.askBeforeHint")}>
           <Value>{t("set.inHermes")}</Value>
         </Row>
-        <Row title={t("set.useComputer")} hint={t("set.useComputerHint")}>
+        {s.supports("computer.bot") && <Row title={t("set.useComputer")} hint={t("set.useComputerHint")}>
           <button type="button" className="st-btn" onClick={() => s.openSettings("computer")} data-testid="bot-computer">
             {t("set.computerOpen")}
           </button>
-        </Row>
+        </Row>}
       </div>
     </div>
   );

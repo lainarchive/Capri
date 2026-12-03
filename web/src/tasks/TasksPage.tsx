@@ -179,6 +179,9 @@ export function openShellAt(folder: string | null) {
 export function TasksPage() {
   const s = useStore();
   const tk = useTasks();
+  useEffect(() => {
+    if (!s.supports("kanban.list") && tk.scope === "items") setScope("repo");
+  }, [s, tk.scope]);
   const host = taskHost();
   const ctx = useContextFolder();
   const cli: CliSource = tk.source === "linear" ? "github" : tk.source;
@@ -244,7 +247,7 @@ export function TasksPage() {
       <header className="head pg-head tk-head" data-testid="header">
         <span className="head-title">{t("tasks.title")}</span>
         <div className="tk-seg tk-scope" role="group" aria-label={t("tasks.scope")}>
-          {(["repo", "me", "gh", "items"] as const).map((sc) => (
+          {(["repo", "me", "gh", "items"] as const).filter((sc) => sc !== "items" || s.supports("kanban.list")).map((sc) => (
             <button key={sc} type="button" className={tk.scope === sc ? "on" : undefined} aria-pressed={tk.scope === sc} onClick={() => setScope(sc)} data-testid={`tasks-scope-${sc}`}>
               {sc === "repo" ? t("tasks.scope.repo") : sc === "me" ? t("tasks.scope.me") : sc === "gh" ? t("tasks.scope.gh") : t("tasks.scope.items")}
             </button>
@@ -271,7 +274,7 @@ export function TasksPage() {
           </IconButton>
         </div>
       </header>
-      {tk.scope === "items" ? (
+      {tk.scope === "items" && s.supports("kanban.list") ? (
         <ItemsView />
       ) : tk.scope === "me" ? (
         <MeView />

@@ -442,7 +442,7 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
    *  name), read by the bridge. Quietly nothing when the bridge is older or the file is not there. */
   const readAgentTitle = async (id: string) => {
     const r = rec(id);
-    if (!r?.agentSession || !TITLED.includes(r.agent)) return;
+    if (!r?.agentSession || !TITLED.includes(r.agent) || !store().actions.supports("cli.title")) return;
     try {
       const res = await store().actions.cliTitle(r.agent as "claude" | "codex", r.agentSession, r.cwd);
       const t = typeof res?.title === "string" ? res.title.trim() : "";
@@ -764,6 +764,10 @@ export function createSessions(host: SessionHost, store: () => Store = getStore,
     procs.set(id, proc);
     try {
       const res = await store().actions.folderResume(bot, r.cwd, stored);
+      if (res.outcome === "refused") {
+        if (procs.get(id) === proc) procs.delete(id);
+        return res.reason;
+      }
       proc.fid = res.session;
       if (procs.get(id) !== proc) {
         void store().actions.folderClose(bot, res.session).catch(() => undefined);

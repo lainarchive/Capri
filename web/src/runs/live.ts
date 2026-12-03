@@ -87,8 +87,10 @@ function autoOpen(bot: string, dagRun: string | undefined) {
 /** Keeps the bot's runs fresh while its chat is on screen (mounted by the chat header). */
 export function useRunsPoll(bot: string): void {
   const { runs } = useBotRuns(bot);
+  const supported = getStore().actions.supports("runs.list");
   const live = (runs ?? []).some(isLive);
   useEffect(() => {
+    if (!supported) return;
     void refreshRuns(bot);
     const off = onBridgeEvent((ev) => {
       if (ev.bot !== bot || ev.session) return;
@@ -105,12 +107,12 @@ export function useRunsPoll(bot: string): void {
       off();
       document.removeEventListener("visibilitychange", back);
     };
-  }, [bot]);
+  }, [bot, supported]);
   useEffect(() => {
-    if (!live) return;
+    if (!supported || !live) return;
     const h = setInterval(() => {
       if (!hidden()) void refreshRuns(bot);
     }, LIVE_POLL_MS);
     return () => clearInterval(h);
-  }, [bot, live]);
+  }, [bot, live, supported]);
 }

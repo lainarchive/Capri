@@ -46,9 +46,9 @@ export function BotSections({ bot }: { bot: Bot }) {
         setPage(null);
       },
     );
-    void s.loadElsewhere(bot.name);
+    if (s.supports("elsewhere.list")) void s.loadElsewhere(bot.name);
     // a bot on another computer is read there (rule 45): Read again re-asks this bridge, which never forwards `fresh`
-    void s.loadPlatforms(!remote && seq > 0);
+    if (s.supports("bots.platforms")) void s.loadPlatforms(!remote && seq > 0);
     void s.loadThreads(bot.name);
     return () => {
       live = false;
@@ -69,8 +69,8 @@ export function BotSections({ bot }: { bot: Bot }) {
 
       <PendingSteps bot={bot} />
 
-      <PlatformsSection bot={bot} />
-      <WhereToReply bot={bot} />
+      {s.supports("bots.platforms") && <PlatformsSection bot={bot} />}
+      {s.supports("bots.routes") && <WhereToReply bot={bot} />}
       <BotTraits bot={bot} role={info?.description} />
 
       <div className="st-gh">{t("bp.persona")}</div>

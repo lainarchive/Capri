@@ -82,7 +82,8 @@ export function App() {
   // a bot's chat shows its Details and Plans; a SESSIONS chat shows Plans for that session alone
   // on a server (rule 47) a session of this computer has no Plans panel: its agent's records are here, not there
   const onSession = s.ui.view === "session" && !!s.ui.session;
-  const panelOpen = s.ui.view !== "devin" && s.ui.view !== "team-thread" && s.ui.panelOpen && (onSession || !!bot);
+  const sessionPlans = s.supports("runs.list") && s.supports("runs.get") && s.supports("runs.cli");
+  const panelOpen = s.ui.view !== "devin" && s.ui.view !== "team-thread" && s.ui.panelOpen && (onSession ? sessionPlans : !!bot);
   // maximised in place: the panel takes the chat column's room; the chat stays mounted (draft, scroll, stream)
   const panelMax = panelOpen && !onSession && s.ui.panelMax;
   const close = () => s.togglePanel(false);

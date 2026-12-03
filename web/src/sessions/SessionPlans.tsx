@@ -252,6 +252,7 @@ function SplitMap({ rec }: { rec: SessionRec }) {
 export function SessionPanel({ onClose }: { onClose: () => void }) {
   const s = useStore();
   const ss = useSessions();
+  if (!s.supports("runs.list") || !s.supports("runs.get") || !s.supports("runs.cli")) return null;
   const rec = ss.list.find((r) => r.id === s.ui.session) ?? null;
   if (!rec) return null;
   const key = getSessions().chatKey(rec.id);

@@ -3107,6 +3107,7 @@ export interface Actions {
   restartBot(bot: string, interrupt?: boolean): Promise<OpMap["bots.restart"]["result"]>;
   /** The gateway that serves `bot` and every bot that goes down with its restart. */
   restartScope(bot: string): Promise<OpMap["bots.restart_scope"]["result"]>;
+  supports(op: string): boolean;
   /** Hermes' own `reload-plugins` on the bot's gateway (restarts nothing). */
   reloadPlugins(bot: string, name?: string): Promise<OpMap["plugins.reload"]["result"]>;
   /** Re-read a bot's threads (`thread.list`). */
@@ -4476,6 +4477,7 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
     },
     restartBot: (bot, interrupt) => bridge.request("bots.restart", interrupt ? { bot, interrupt: true } : { bot }),
     restartScope: (bot) => bridge.request("bots.restart_scope", { bot }),
+    supports: (op) => !state.hello?.unsupported?.includes(op),
     reloadPlugins: (bot, name) => bridge.request("plugins.reload", name ? { bot, name } : { bot }),
     loadThreads,
     async setThreadAutoApprove(bot, thread, auto_approve) {

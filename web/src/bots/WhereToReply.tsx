@@ -81,6 +81,7 @@ export function WhereToReply({ bot }: { bot: Bot }) {
   useEffect(() => {
     let live = true;
     setRead(undefined);
+    if (!s.supports("bots.routes")) return () => { live = false; };
     withBridge((b) => b.request("bots.routes", { bot: bot.name })).then(
       (r) => live && setRead(r),
       () => live && setRead(null),
@@ -102,7 +103,7 @@ export function WhereToReply({ bot }: { bot: Bot }) {
     }
     return out;
   }, [places]);
-  if (bot.host) return null;
+  if (bot.host || !s.supports("bots.routes")) return null;
   const owners = connectedApps(s.platforms, s.bots);
   const name = (n: string) => s.bots.find((b) => b.name === n)?.display_name ?? n;
   const pasted = choice === "link" ? parseChannelLink(link) : null;

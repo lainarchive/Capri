@@ -35,6 +35,10 @@ function currentBot(): string | null {
 
 function ask(bot: string) {
   if (asked.has(bot)) return;
+  if (!getStore().actions.supports("links.places")) {
+    asked.add(bot);
+    return;
+  }
   asked.add(bot);
   void getStore()
     .actions.linkPlaces(bot)

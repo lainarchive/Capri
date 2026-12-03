@@ -28,8 +28,10 @@ export const markTabPicked = (layout: Layout = "omher") => {
 };
 
 export function PanelButton({ bot }: { bot: Bot }) {
+  const s = useStore();
+  const supportsRuns = s.supports("runs.list");
   useRunsPoll(bot.name);
-  return <PanelToggle working={workingCount(useBotRuns(bot.name).runs)} />;
+  return <PanelToggle working={supportsRuns ? workingCount(useBotRuns(bot.name).runs) : 0} />;
 }
 
 /** The button itself: a bot's chat counts the subagents of its runs, a SESSIONS chat those of its own run. */
@@ -49,7 +51,7 @@ export function PanelToggle({ working: n }: { working: number }) {
       onClick={() => {
         if (open) s.togglePanel(false);
         else if (layout === "codex" && !tabPicked(layout)) s.setPanelTab("diff");
-        else if (n > 0 || !tabPicked(layout)) s.setPanelTab("runs");
+        else if (s.supports("runs.list") && (n > 0 || !tabPicked(layout))) s.setPanelTab("runs");
         else s.togglePanel(true);
       }}
     >

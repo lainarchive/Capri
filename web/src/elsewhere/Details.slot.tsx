@@ -40,8 +40,12 @@ const SHOW = 6;
 export default function DetailsPanel({ bot, open, onClose }: SlotProps["detailsPanel"]) {
   const s = useStore();
   const tab = s.ui.panelTab;
+  const visibleTab = !s.supports("runs.list") && tab === "runs" ? "details" : tab;
   const [diffPath, setDiffPath] = useState<string | null>(null);
   useEffect(() => setDiffPath(null), [bot.name]);
+  useEffect(() => {
+    if (visibleTab !== tab) s.setPanelTab("details");
+  }, [s, tab, visibleTab]);
   const row = useRef<HTMLDivElement>(null);
   usePanelRowSweep(() => row.current, s.ui.panelMax);
   // Needs you is a tab only while a question waits (or while it is the one open)
@@ -56,14 +60,14 @@ export default function DetailsPanel({ bot, open, onClose }: SlotProps["detailsP
       onDoubleClick={onPanelRowDoubleClick}
       data-testid="panel-tabs"
     >
-      {TABS.filter((t) => t.id !== "needs" || needs > 0 || tab === "needs").map((t) => (
+      {TABS.filter((t) => (t.id !== "runs" || s.supports("runs.list")) && (t.id !== "needs" || needs > 0 || visibleTab === "needs")).map((t) => (
         <button
           key={t.id}
           type="button"
           role="tab"
-          aria-selected={tab === t.id}
+          aria-selected={visibleTab === t.id}
           title={t.id === "diff" && s.ui.look.layout !== "omher" ? tr("pn.review") : t.label}
-          className={`pn-tab${tab === t.id ? " on" : ""}`}
+          className={`pn-tab${visibleTab === t.id ? " on" : ""}`}
           onClick={() => {
             markTabPicked(s.ui.look.layout);
             s.setPanelTab(t.id);
@@ -71,7 +75,7 @@ export default function DetailsPanel({ bot, open, onClose }: SlotProps["detailsP
           data-testid={`panel-tab-${t.id}`}
         >
           {TAB_ICON[t.id]}
-          {tab === t.id && <span>{t.id === "diff" && s.ui.look.layout !== "omher" ? tr("pn.review") : t.label}</span>}
+          {visibleTab === t.id && <span>{t.id === "diff" && s.ui.look.layout !== "omher" ? tr("pn.review") : t.label}</span>}
         </button>
       ))}
       <PanelMaxButton />
@@ -80,22 +84,22 @@ export default function DetailsPanel({ bot, open, onClose }: SlotProps["detailsP
       </IconButton>
     </div>
   );
-  if (tab !== "details") {
+  if (visibleTab !== "details") {
     const openDiff = (p: string) => {
       setDiffPath(p);
       s.setPanelTab("diff");
     };
     return (
-      <div className="details-in ew-panel pn-wide" data-testid="details-panel" data-tab={tab}>
+      <div className="details-in ew-panel pn-wide" data-testid="details-panel" data-tab={visibleTab}>
         {head}
         <div className="pn-scroll">
-          {open && tab === "terminal" && <TerminalTab bot={bot} />}
-          {open && tab === "schedule" && <ScheduleTab bot={bot} />}
-          {open && tab === "worktrees" && <WorktreesTab bot={bot} onOpenDiff={openDiff} />}
-          {open && tab === "diff" && <DiffTab bot={bot} path={diffPath} onPick={setDiffPath} />}
-          {open && tab === "preview" && <PreviewTab bot={bot} />}
-          {open && tab === "runs" && <RunsTab bot={bot} />}
-          {open && tab === "needs" && <NeedsTab bot={bot} />}
+          {open && visibleTab === "terminal" && <TerminalTab bot={bot} />}
+          {open && visibleTab === "schedule" && <ScheduleTab bot={bot} />}
+          {open && visibleTab === "worktrees" && <WorktreesTab bot={bot} onOpenDiff={openDiff} />}
+          {open && visibleTab === "diff" && <DiffTab bot={bot} path={diffPath} onPick={setDiffPath} />}
+          {open && visibleTab === "preview" && <PreviewTab bot={bot} />}
+          {open && visibleTab === "runs" && <RunsTab bot={bot} />}
+          {open && visibleTab === "needs" && <NeedsTab bot={bot} />}
         </div>
       </div>
     );
@@ -118,7 +122,7 @@ function DetailsTab({ bot, open, head }: { bot: Bot; open: boolean; head: JSXChi
   // `elsewhere.update` and the routines on `routine.ran`, and this panel re-renders from that state.
   useEffect(() => {
     if (!open) return;
-    void s.loadElsewhere(bot.name);
+    if (s.supports("elsewhere.list")) void s.loadElsewhere(bot.name);
     void s.loadRoutines(bot.name);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, bot.name]);
@@ -165,6 +169,7 @@ function DetailsTab({ bot, open, head }: { bot: Bot; open: boolean; head: JSXChi
             </ul>
           </section>
         )}
+        {s.supports("elsewhere.list") && <>
         <div className="ew-sec" data-testid="where-sec">
           {tr("pn.where", { bot: bot.display_name })}
           <span>{away.length + 1}</span>
@@ -258,6 +263,7 @@ function DetailsTab({ bot, open, head }: { bot: Bot; open: boolean; head: JSXChi
             ? tr("pn.note", { bot: bot.display_name, places: sources || tr("pn.slackDiscord") })
             : tr("pn.noteHere", { bot: bot.display_name })}
         </div>
+        </>}
         <div className="ew-sec" data-testid="routines-sec">
           {tr("pn.routines")}
           <span>{routines.length}</span>
