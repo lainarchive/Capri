@@ -52,6 +52,7 @@ pub(crate) type ApprovalMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, onesho
 type ClarificationMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sender<String>>>>;
 type TeamThreadLocks =
     Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+type DesktopBridge = dyn Fn(&str, &Value) -> std::result::Result<Value, String> + Send + Sync;
 
 fn new_team_thread_locks() -> TeamThreadLocks {
     Arc::new(tokio::sync::Mutex::new(HashMap::new()))
@@ -60,6 +61,7 @@ fn new_team_thread_locks() -> TeamThreadLocks {
 #[derive(Clone)]
 pub struct AppState {
     pub(crate) store: Store,
+    desktop_bridge: Option<Arc<DesktopBridge>>,
     client: reqwest::Client,
     models_dev_client: reqwest::Client,
     models_dev: ModelsDevCache,
@@ -125,6 +127,7 @@ impl AppState {
             .build()?;
         Ok(Self {
             store,
+            desktop_bridge: None,
             client,
             models_dev_client,
             models_dev: Arc::new(tokio::sync::Mutex::new(None)),
@@ -138,6 +141,26 @@ impl AppState {
             browser_origins: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             clarifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         })
+    }
+
+    pub fn with_desktop_bridge(
+        mut self,
+        handler: impl Fn(&str, &Value) -> std::result::Result<Value, String> + Send + Sync + 'static,
+    ) -> Self {
+        self.desktop_bridge = Some(Arc::new(handler));
+        self
+    }
+
+    pub(crate) fn desktop_bridge(
+        &self,
+        op: &str,
+        params: &Value,
+    ) -> std::result::Result<Value, String> {
+        let handler = self
+            .desktop_bridge
+            .as_ref()
+            .ok_or_else(|| "This operation requires the Capri desktop app.".to_owned())?;
+        handler(op, params)
     }
 }
 
@@ -160,6 +183,7 @@ impl AppState {
     pub(crate) fn test(store: Store) -> Self {
         Self {
             store,
+            desktop_bridge: None,
             client: reqwest::Client::new(),
             models_dev_client: reqwest::Client::new(),
             models_dev: Arc::new(tokio::sync::Mutex::new(None)),
@@ -1771,6 +1795,7 @@ async fn create_agent(
     let agent = Agent {
         id: Uuid::new_v4().to_string(),
         name: validate_agent_text(input.name, "name")?,
+        avatar_rev: None,
         system_prompt: validate_agent_text(input.system_prompt, "system prompt")?,
     };
     let mut stored = state.store.state.lock().await;

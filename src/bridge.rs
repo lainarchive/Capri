@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -9,13 +9,14 @@ use axum::{
         Extension, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, StatusCode, Uri, header::{HOST, ORIGIN},
-    },
+    http::{HeaderMap, StatusCode, Uri, header::{HOST, ORIGIN}},
     response::{IntoResponse, Response},
 };
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -27,6 +28,35 @@ use crate::{
 };
 
 type BridgeError = (&'static str, String);
+
+pub const UNSUPPORTED_OPS: &[&str] = &[
+    "elsewhere.list",
+    "bots.platforms",
+    "bots.routes",
+    "bots.routes_set",
+    "links.places",
+    "computer.status",
+    "computer.bot",
+    "computer.toggle",
+    "computer.install",
+    "computer.grant",
+    "voice.speak",
+    "peers.probe",
+    "peers.attach",
+    "peers.detach",
+    "plugins.update",
+    "runs.cli",
+    "cli.title",
+    "runs.list",
+    "runs.get",
+    "runs.prs",
+    "runs.node_session",
+    "kanban.list",
+    "kanban.show",
+    "kanban.comment",
+    "kanban.unblock",
+    "bots.kanban_board",
+];
 
 #[derive(Clone, Default)]
 struct BridgeRuntime {
@@ -96,9 +126,7 @@ pub(crate) async fn upgrade(
     if !allowed {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let revoked = revoked
-        .map(|Extension(token)| token)
-        .unwrap_or_default();
+    let revoked = revoked.map(|Extension(token)| token).unwrap_or_default();
     upgrade.on_upgrade(move |socket| run(state, socket, revoked, BridgeRuntime::default()))
 }
 
@@ -1134,6 +1162,7 @@ async fn dispatch(
         "hello" => Ok(json!({
             "bridge":"real",
             "version":env!("CARGO_PKG_VERSION"),
+            "unsupported":UNSUPPORTED_OPS,
             "hermes":{"home":"","version":"Capri"}
         })),
         "bots.list" => bots_list(&state.store, runtime).await,
@@ -1146,6 +1175,14 @@ async fn dispatch(
             }))
         }
         "bots.restart" => bots_restart(state, outgoing, request).await,
+        "panel.worktrees" => panel_worktrees(state, request).await,
+        "panel.terminal" => panel_terminal(state, request).await,
+        "term.git_status" => term_git_status(request).await,
+        "term.git_stamps" => term_git_stamps(request).await,
+        "media.read" => media_read(state, request).await,
+        "folder.open" => folder_open(state, request).await,
+        "folder.resume" => folder_resume(state, request).await,
+        "folder.close" => folder_close(request),
         "bots.info" => {
             let agent = find_agent(&state.store, bot_param(request)?).await?;
             Ok(json!({
@@ -1153,6 +1190,8 @@ async fn dispatch(
                 "skills":0,"routines":0,"description":agent.system_prompt,"sessions":0
             }))
         }
+        "bots.avatar" => bot_avatar(state, request).await,
+        "bots.set_avatar" => bot_set_avatar(state, request).await,
         "bots.create" => {
             let name = request
                 .get("name")
@@ -1163,11 +1202,22 @@ async fn dispatch(
             let agent = Agent {
                 id: Uuid::new_v4().to_string(),
                 name: name.trim().to_owned(),
-                system_prompt: request
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
+                system_prompt: match (
+                    request
+                        .get("system_prompt")
+                        .and_then(Value::as_str)
+                        .filter(|prompt| !prompt.trim().is_empty()),
+                    request
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .filter(|role| !role.trim().is_empty()),
+                ) {
+                    (Some(prompt), Some(role)) => format!("{prompt}\n\n{role}"),
+                    (Some(prompt), None) => prompt.to_owned(),
+                    (None, Some(role)) => role.to_owned(),
+                    (None, None) => String::new(),
+                },
+                avatar_rev: None,
             };
             stored.agents.push(agent.clone());
             state
@@ -1336,11 +1386,7 @@ async fn dispatch(
                     .await
                     .map_err(|error| ("internal", error.to_string()))?;
             } else if choice == "session" {
-                state
-                    .session_auto_approve
-                    .lock()
-                    .await
-                    .insert(thread_id);
+                state.session_auto_approve.lock().await.insert(thread_id);
             }
             Ok(json!({}))
         }
@@ -1538,6 +1584,65 @@ async fn dispatch(
                 .await
                 .map_err(plugin_bridge_error)?;
             Ok(json!({"html":html}))
+        }
+        "tasks.linear" => {
+            let server = state.store.state.lock().await.mcp_servers.iter().find(|server| {
+                server.name.to_ascii_lowercase().contains("linear")
+                    || matches!(&server.transport, crate::store::McpTransport::Http { url, .. } if url.to_ascii_lowercase().contains("linear"))
+            }).map(|server| server.name.clone()).unwrap_or_default();
+            Ok(json!({"configured":!server.is_empty(),"server":server}))
+        }
+        "accounts.pool" => accounts_pool(state, request).await,
+        "routines.list" => {
+            let agent = find_agent(&state.store, bot_param(request)?).await?;
+            let state = state.store.state.lock().await;
+            let routines = state
+                .automations
+                .iter()
+                .filter(|a| a.bot == agent.id || a.bot == agent.name)
+                .map(|a| {
+                    json!({
+                        "id":a.id,"name":a.name,"schedule":a.schedule,
+                        "next_run_at":a.next_run.map(|at| at as f64 / 1000.0),
+                        "last_run_at":a.last_run.map(|at| at as f64 / 1000.0),
+                        "last_status":a.last_status,"enabled":a.enabled
+                    })
+                })
+                .collect::<Vec<_>>();
+            Ok(json!({"routines":routines}))
+        }
+        "bots.page" => {
+            let agent = find_agent(&state.store, bot_param(request)?).await?;
+            let state = if agent.system_prompt.is_empty() {
+                "missing"
+            } else {
+                "ok"
+            };
+            Ok(
+                json!({"soul":{"file":"","state":state,"size":null,"text":agent.system_prompt,"lossy":false},"memory":[]}),
+            )
+        }
+        "bots.templates" => Ok(json!({"omh":"ok","templates":[
+            {"id":"coder","title":"Coder","summary":"","skills":[],"schedules":[],"webhooks":[],"apps":[],"system_prompt":"Write and maintain clear, reliable software."},
+            {"id":"reviewer","title":"Reviewer","summary":"","skills":[],"schedules":[],"webhooks":[],"apps":[],"system_prompt":"Review code for correctness, security, and maintainability."},
+            {"id":"researcher","title":"Researcher","summary":"","skills":[],"schedules":[],"webhooks":[],"apps":[],"system_prompt":"Research questions using evidence and concise citations."},
+            {"id":"site-builder","title":"Site builder","summary":"","skills":[],"schedules":[],"webhooks":[],"apps":[],"system_prompt":"Build accessible, responsive websites."},
+            {"id":"app-builder","title":"App builder","summary":"","skills":[],"schedules":[],"webhooks":[],"apps":[],"system_prompt":"Build polished applications that solve user needs."},
+            {"id":"writer","title":"Writer","summary":"","skills":[],"schedules":[],"webhooks":[],"apps":[],"system_prompt":"Write clear prose for its intended audience."}
+        ]})),
+        "accounts.list"
+        | "accounts.add"
+        | "accounts.remove"
+        | "accounts.label"
+        | "accounts.discard"
+        | "accounts.set_active" => {
+            let state = state.clone();
+            let op = op.to_owned();
+            let request = request.clone();
+            tokio::task::spawn_blocking(move || state.desktop_bridge(&op, &request))
+                .await
+                .map_err(|error| ("internal", error.to_string()))?
+                .map_err(|error| ("bad_request", error))
         }
         _ => not_available(op),
     }
@@ -1905,7 +2010,10 @@ async fn thread_create(state: &AppState, request: &Value) -> Result<Value, Bridg
             return Err(("bad_request", "This folder isn't a git repository.".into()));
         };
         let canonical_project = std::fs::canonicalize(project_dir).map_err(|error| {
-            ("bad_request", format!("Project folder could not be resolved: {error}"))
+            (
+                "bad_request",
+                format!("Project folder could not be resolved: {error}"),
+            )
         })?;
         let scripts = stored
             .project_scripts
@@ -1929,8 +2037,12 @@ async fn thread_create(state: &AppState, request: &Value) -> Result<Value, Bridg
                     .to_owned(),
             )
         })?;
-        let port = allocate_thread_port()
-            .map_err(|error| ("internal", format!("Could not assign a project port: {error}")))?;
+        let port = allocate_thread_port().map_err(|error| {
+            (
+                "internal",
+                format!("Could not assign a project port: {error}"),
+            )
+        })?;
         let worktree_path = worktree.path.clone();
         thread.project_dir = Some(worktree.path.clone());
         thread.worktree = Some(worktree);
@@ -2008,7 +2120,11 @@ async fn thread_create(state: &AppState, request: &Value) -> Result<Value, Bridg
                 .collect::<Vec<_>>()
                 .join("\n");
             let mut stored = store.state.lock().await;
-            if let Some(thread) = stored.threads.iter_mut().find(|thread| thread.id == thread_id) {
+            if let Some(thread) = stored
+                .threads
+                .iter_mut()
+                .find(|thread| thread.id == thread_id)
+            {
                 thread.setup_notice = Some(crate::store::SetupNotice {
                     status: status.into(),
                     output,
@@ -2081,9 +2197,15 @@ async fn thread_set_goal(state: &AppState, request: &Value) -> Result<Value, Bri
         .get("thread")
         .and_then(Value::as_str)
         .ok_or(("bad_request", "A thread id is required.".into()))?;
-    if !state.store.state.lock().await.threads.iter().any(|thread| {
-        thread.id == id && thread.agent_id.as_deref() == Some(agent.id.as_str())
-    }) {
+    if !state
+        .store
+        .state
+        .lock()
+        .await
+        .threads
+        .iter()
+        .any(|thread| thread.id == id && thread.agent_id.as_deref() == Some(agent.id.as_str()))
+    {
         return Err(("not_found", "Thread not found.".into()));
     }
     let objective = request
@@ -2091,8 +2213,14 @@ async fn thread_set_goal(state: &AppState, request: &Value) -> Result<Value, Bri
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let check = request.get("check").and_then(Value::as_str).map(str::to_owned);
-    let max_turns = request.get("max_turns").and_then(Value::as_u64).unwrap_or(20) as u32;
+    let check = request
+        .get("check")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let max_turns = request
+        .get("max_turns")
+        .and_then(Value::as_u64)
+        .unwrap_or(20) as u32;
     let goal = crate::api::set_thread_goal(state, id, objective, check, max_turns)
         .await
         .map_err(|error| ("bad_request", error.to_string()))?;
@@ -2106,9 +2234,15 @@ async fn thread_clear_goal(state: &AppState, request: &Value) -> Result<Value, B
         .get("thread")
         .and_then(Value::as_str)
         .ok_or(("bad_request", "A thread id is required.".into()))?;
-    if !state.store.state.lock().await.threads.iter().any(|thread| {
-        thread.id == id && thread.agent_id.as_deref() == Some(agent.id.as_str())
-    }) {
+    if !state
+        .store
+        .state
+        .lock()
+        .await
+        .threads
+        .iter()
+        .any(|thread| thread.id == id && thread.agent_id.as_deref() == Some(agent.id.as_str()))
+    {
         return Err(("not_found", "Thread not found.".into()));
     }
     let goal = crate::api::clear_thread_goal(state, id)
@@ -2124,12 +2258,21 @@ async fn thread_set_check_loop(state: &AppState, request: &Value) -> Result<Valu
         .get("thread")
         .and_then(Value::as_str)
         .ok_or(("bad_request", "A thread id is required.".into()))?;
-    if !state.store.state.lock().await.threads.iter().any(|thread| {
-        thread.id == id && thread.agent_id.as_deref() == Some(agent.id.as_str())
-    }) {
+    if !state
+        .store
+        .state
+        .lock()
+        .await
+        .threads
+        .iter()
+        .any(|thread| thread.id == id && thread.agent_id.as_deref() == Some(agent.id.as_str()))
+    {
         return Err(("not_found", "Thread not found.".into()));
     }
-    let enabled = request.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    let enabled = request
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     crate::api::set_thread_check_loop(state, id, enabled)
         .await
         .map_err(|error| ("internal", error.to_string()))?;
@@ -2151,9 +2294,11 @@ async fn thread_resume(
         .ok_or(("bad_request", "A thread id is required.".into()))?;
     {
         let stored = state.store.state.lock().await;
-        if !stored.threads.iter().any(|thread| {
-            thread.id == id && thread.agent_id.as_deref() == Some(agent.id.as_str())
-        }) {
+        if !stored
+            .threads
+            .iter()
+            .any(|thread| thread.id == id && thread.agent_id.as_deref() == Some(agent.id.as_str()))
+        {
             return Err(("not_found", "Thread not found.".into()));
         }
     }
@@ -2651,6 +2796,7 @@ async fn bots_list(
                 "model":route.map(|route|route.model.as_str()).unwrap_or(""),
                 "provider":route.map(|route|route.provider_id.as_str()).unwrap_or_else(||provider.map(|provider|provider.id.as_str()).unwrap_or("")),
                 "description":agent.system_prompt,
+                "avatar_rev":agent.avatar_rev,
                 "status":if provider.is_some() {"online"} else {"offline"},
                 "running":running
             })
@@ -2981,8 +3127,755 @@ fn default_agent() -> Agent {
     Agent {
         id: Uuid::new_v4().to_string(),
         name: "Capri".into(),
+        avatar_rev: None,
         system_prompt: "You are Capri, a helpful coding assistant.".into(),
     }
+}
+
+async fn bot_avatar(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    use base64::Engine as _;
+    let agent = find_agent(&state.store, bot_param(request)?).await?;
+    let Some(rev) = agent.avatar_rev else {
+        return Ok(json!({"rev":null,"data":null}));
+    };
+    let path = avatar_path(state, &agent)?;
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(json!({"rev":null,"data":null}));
+        }
+        Err(error) => return Err(("internal", error.to_string())),
+    };
+    if bytes.len() > 2 * 1024 * 1024 {
+        return Ok(json!({"rev":null,"data":null}));
+    }
+    let Some(mime) = image_mime(&bytes) else {
+        return Ok(json!({"rev":null,"data":null}));
+    };
+    Ok(
+        json!({"rev":rev,"data":format!("data:{mime};base64,{}",base64::engine::general_purpose::STANDARD.encode(bytes))}),
+    )
+}
+
+fn avatar_path(state: &AppState, agent: &Agent) -> Result<PathBuf, BridgeError> {
+    if !agent
+        .id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err((
+            "internal",
+            "Bot id cannot be used as an avatar filename.".into(),
+        ));
+    }
+    Ok(state.store.data_dir().join("avatars").join(&agent.id))
+}
+
+async fn bot_set_avatar(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    use base64::Engine as _;
+    let bot = bot_param(request)?;
+    let clear = request.get("clear").and_then(Value::as_bool) == Some(true)
+        || request.get("data").is_none_or(Value::is_null);
+    let bytes = if clear {
+        None
+    } else {
+        let data = request
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or(("bad_request", "Avatar data is required.".into()))?;
+        if data.len() > 2_800_000 {
+            return Err(("bad_request", "Avatar must be at most 2 MB.".into()));
+        }
+        let (declared, encoded) = data.split_once(',').ok_or((
+            "bad_request",
+            "Avatar data must be a PNG, JPEG, WebP, or GIF data URL.".into(),
+        ))?;
+        let declared = declared
+            .strip_prefix("data:")
+            .and_then(|s| s.strip_suffix(";base64"))
+            .ok_or((
+                "bad_request",
+                "Avatar data must be a PNG, JPEG, WebP, or GIF data URL.".into(),
+            ))?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|_| ("bad_request", "Avatar data is not valid base64.".into()))?;
+        if bytes.len() > 2 * 1024 * 1024 || image_mime(&bytes) != Some(declared) {
+            return Err((
+                "bad_request",
+                "Avatar must be a valid PNG, JPEG, WebP, or GIF image no larger than 2 MB.".into(),
+            ));
+        }
+        Some(bytes)
+    };
+    let mut stored = state.store.state.lock().await;
+    let agent = stored
+        .agents
+        .iter_mut()
+        .find(|a| a.id == bot || a.name == bot)
+        .ok_or(("not_found", "Bot not found.".into()))?;
+    let path = avatar_path(state, agent)?;
+    if let Some(bytes) = bytes {
+        let parent = path
+            .parent()
+            .ok_or(("internal", "Avatar path has no parent.".into()))?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|error| ("internal", error.to_string()))?;
+        let temp = path.with_extension("tmp");
+        tokio::fs::write(&temp, bytes)
+            .await
+            .map_err(|error| ("internal", error.to_string()))?;
+        if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+            tokio::fs::remove_file(&path)
+                .await
+                .map_err(|error| ("internal", error.to_string()))?;
+        }
+        tokio::fs::rename(temp, &path)
+            .await
+            .map_err(|error| ("internal", error.to_string()))?;
+        let next = agent.avatar_rev.unwrap_or_default().saturating_add(1);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos() as u64)
+            .unwrap_or_default();
+        agent.avatar_rev = Some(now.max(next));
+    } else {
+        if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+            tokio::fs::remove_file(&path)
+                .await
+                .map_err(|error| ("internal", error.to_string()))?;
+        }
+        agent.avatar_rev = None;
+    }
+    let rev = agent.avatar_rev;
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| ("internal", error.to_string()))?;
+    Ok(json!({"avatar_rev":rev}))
+}
+
+fn image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+async fn accounts_pool(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let agent = find_agent(&state.store, bot_param(request)?).await?;
+    let stored = state.store.state.lock().await;
+    let current_id = stored
+        .threads
+        .iter()
+        .find(|thread| {
+            thread.agent_id.as_deref() == Some(agent.id.as_str()) && thread.title == "Bot Chat"
+        })
+        .and_then(|thread| thread.route.first())
+        .map(|route| route.provider_id.as_str())
+        .or_else(|| {
+            stored
+                .providers
+                .iter()
+                .find(|provider| provider.enabled)
+                .map(|provider| provider.id.as_str())
+        })
+        .unwrap_or("");
+    let provider = stored
+        .providers
+        .iter()
+        .find(|provider| provider.id == current_id);
+    let pool = provider.and_then(|provider| provider.pool.as_deref());
+    let candidates = stored
+        .providers
+        .iter()
+        .filter(|candidate| {
+            candidate.id == current_id
+                || pool.is_some_and(|pool| candidate.pool.as_deref() == Some(pool))
+        })
+        .enumerate()
+        .map(|(index, candidate)| {
+            json!({
+                "n":index + 1,
+                "label":candidate.name,
+                "auth_type":"provider",
+                "entry_id":candidate.id,
+                "priority":index + 1,
+                "source":"capri",
+                "status":"unknown",
+                "current":candidate.id == current_id
+            })
+        })
+        .collect::<Vec<_>>();
+    let credentials = json!({
+        "id":current_id,
+        "credentials":candidates
+    });
+    let free = stored
+        .providers
+        .iter()
+        .filter(|candidate| candidate.pool.is_none() && candidate.id != current_id)
+        .map(|candidate| json!({"id":candidate.id,"label":candidate.name}))
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "bot":agent.id,
+        "provider":current_id,
+        "via_cpa":false,
+        "version":"Capri",
+        "providers":if current_id.is_empty() { Vec::<Value>::new() } else { vec![credentials] },
+        "free":free
+    }))
+}
+
+async fn panel_worktrees(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let agent = find_agent(&state.store, bot_param(request)?).await?;
+    let worktrees = {
+        let stored = state.store.state.lock().await;
+        stored
+            .threads
+            .iter()
+            .filter(|thread| thread.agent_id.as_deref() == Some(agent.id.as_str()))
+            .filter_map(|thread| {
+                thread.worktree.as_ref().map(|worktree| {
+                    let last = thread
+                        .messages
+                        .iter()
+                        .filter(|message| {
+                            message.tools.iter().any(|tool| tool.name == "run_command")
+                        })
+                        .map(|message| message.created_at as f64 / 1000.0)
+                        .max_by(f64::total_cmp)
+                        .unwrap_or(0.0);
+                    (worktree.clone(), last)
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut result = Vec::with_capacity(worktrees.len());
+    for (worktree, last) in worktrees {
+        let path = Path::new(&worktree.path);
+        let dirty = crate::git::status(path)
+            .await
+            .ok()
+            .and_then(|status| status["files"].as_array().map(|files| files.len() as u64));
+        let head = git_output(path, &["rev-parse", "--verify", "HEAD"])
+            .await
+            .unwrap_or_else(|| worktree.base.clone());
+        result.push(json!({
+            "path":worktree.path,
+            "branch":worktree.branch,
+            "head":head,
+            "repo":worktree.repo,
+            "dirty":dirty,
+            "last":last
+        }));
+    }
+    Ok(json!({"worktrees":result}))
+}
+
+async fn panel_terminal(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let agent = find_agent(&state.store, bot_param(request)?).await?;
+    let stored = state.store.state.lock().await;
+    let mut runs = stored
+        .threads
+        .iter()
+        .filter(|thread| thread.agent_id.as_deref() == Some(agent.id.as_str()))
+        .flat_map(|thread| {
+            thread.messages.iter().flat_map(move |message| {
+                message
+                    .tools
+                    .iter()
+                    .filter(|tool| tool.name == "run_command")
+                    .map(move |tool| {
+                        json!({
+                            "id":tool.id,
+                            "command":tool.args.get("command").and_then(Value::as_str).unwrap_or(""),
+                            "output":tool.output,
+                            "exit_code":if tool.ok { Some(0) } else { None::<i32> },
+                            "cwd":thread.project_dir.as_deref().unwrap_or(""),
+                            "source":"tui",
+                            "session_id":thread.id,
+                            "ts":message.created_at as f64 / 1000.0
+                        })
+                    })
+            })
+        })
+        .collect::<Vec<_>>();
+    runs.sort_by(|a, b| {
+        b.get("ts")
+            .and_then(Value::as_f64)
+            .unwrap_or_default()
+            .total_cmp(&a.get("ts").and_then(Value::as_f64).unwrap_or_default())
+    });
+    runs.truncate(50);
+    Ok(json!({"runs":runs}))
+}
+
+async fn git_output(folder: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .arg("--literal-pathspecs")
+        .arg("-C")
+        .arg(folder)
+        .args(args)
+        .output()
+        .await
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+async fn git_stamp(folder: &Path) -> Option<String> {
+    git_output(folder, &["rev-parse", "--show-toplevel"]).await?;
+    let head = git_output(folder, &["rev-parse", "--verify", "HEAD"])
+        .await
+        .unwrap_or_default();
+    let index = git_output(folder, &["rev-parse", "--git-path", "index"])
+        .await
+        .map(PathBuf::from)
+        .map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                folder.join(path)
+            }
+        });
+    let modified = match index {
+        Some(index) => tokio::fs::metadata(index)
+            .await
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default(),
+        None => 0,
+    };
+    Some(format!("{head}:{modified}"))
+}
+
+async fn term_git_stamps(request: &Value) -> Result<Value, BridgeError> {
+    let folders = request
+        .get("folders")
+        .and_then(Value::as_array)
+        .ok_or(("bad_request", "A folders list is required.".into()))?;
+    if folders.len() > 256 {
+        return Err((
+            "bad_request",
+            "At most 256 folders can be checked at once.".into(),
+        ));
+    }
+    let mut stamps = serde_json::Map::new();
+    for folder in folders.iter().filter_map(Value::as_str) {
+        stamps.insert(
+            folder.to_owned(),
+            git_stamp(Path::new(folder))
+                .await
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        );
+    }
+    Ok(json!({"stamps":stamps}))
+}
+
+async fn term_git_status(request: &Value) -> Result<Value, BridgeError> {
+    let folder = request
+        .get("folder")
+        .and_then(Value::as_str)
+        .filter(|folder| !folder.is_empty())
+        .ok_or(("bad_request", "A folder is required.".into()))?;
+    let path = Path::new(folder);
+    let status = match crate::git::status(path).await {
+        Ok(status) => status,
+        Err(crate::Error::Invalid(_)) => return Ok(json!({"state":null})),
+        Err(error) => return Err(("internal", error.to_string())),
+    };
+    let branch = status.get("branch").cloned().unwrap_or(Value::Null);
+    let changed = status
+        .get("files")
+        .and_then(Value::as_array)
+        .map_or(0, |files| files.len());
+    let commit = git_output(path, &["rev-parse", "--short=7", "--verify", "HEAD"])
+        .await
+        .map(Value::String)
+        .unwrap_or(Value::Null);
+    let upstream = git_output(
+        path,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+    )
+    .await;
+    let has_upstream = upstream.is_some();
+    let (ahead, behind) = if has_upstream {
+        git_output(
+            path,
+            &["rev-list", "--left-right", "--count", "HEAD...@{u}"],
+        )
+        .await
+        .and_then(|counts| {
+            let mut counts = counts
+                .split_whitespace()
+                .filter_map(|part| part.parse::<u64>().ok());
+            Some((counts.next()?, counts.next()?))
+        })
+        .map(|(ahead, behind)| (json!(ahead), json!(behind)))
+        .unwrap_or((Value::Null, Value::Null))
+    } else {
+        (Value::Null, Value::Null)
+    };
+    Ok(json!({"state":{
+        "branch":branch,
+        "commit":commit,
+        "upstream":upstream,
+        "ahead":if has_upstream { ahead } else { Value::Null },
+        "behind":if has_upstream { behind } else { Value::Null },
+        "changed":changed,
+        "more":false
+    }}))
+}
+
+fn media_mime(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
+        "gif" => "image/gif",
+        "jpeg" | "jpg" => "image/jpeg",
+        "json" => "application/json",
+        "md" => "text/markdown",
+        "mp3" => "audio/mpeg",
+        "mp4" => "video/mp4",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "svg" => "image/svg+xml",
+        "txt" => "text/plain",
+        "wav" => "audio/wav",
+        "webm" => "video/webm",
+        "webp" => "image/webp",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn media_read(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    use base64::Engine as _;
+    let agent = find_agent(&state.store, bot_param(request)?).await?;
+    let raw = request
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .ok_or(("bad_request", "A media path is required.".into()))?;
+    let project_dirs = {
+        let stored = state.store.state.lock().await;
+        let mut dirs = stored
+            .threads
+            .iter()
+            .filter(|thread| thread.agent_id.as_deref() == Some(agent.id.as_str()))
+            .filter_map(|thread| thread.project_dir.as_ref().map(PathBuf::from))
+            .collect::<Vec<_>>();
+        if let Some(main) = stored
+            .threads
+            .iter()
+            .find(|thread| {
+                thread.agent_id.as_deref() == Some(agent.id.as_str()) && thread.title == "Bot Chat"
+            })
+            .and_then(|thread| thread.project_dir.as_ref())
+            .map(PathBuf::from)
+        {
+            dirs.retain(|dir| dir != &main);
+            dirs.insert(0, main);
+        }
+        dirs
+    };
+    let mut project_roots = Vec::new();
+    for root in project_dirs {
+        if let Ok(root) = tokio::fs::canonicalize(root).await
+            && !project_roots.contains(&root)
+        {
+            project_roots.push(root);
+        }
+    }
+    let mut roots = project_roots.clone();
+    let data_root = tokio::fs::canonicalize(state.store.data_dir()).await.ok();
+    let mut data_media_roots = Vec::new();
+    if let Some(data_root) = &data_root {
+        for name in ["avatars", "artifacts"] {
+            let root = data_root.join(name);
+            if tokio::fs::symlink_metadata(&root)
+                .await
+                .is_ok_and(|metadata| metadata.file_type().is_dir())
+                && let Ok(canonical) = tokio::fs::canonicalize(&root).await
+                && canonical == root
+            {
+                if !roots.contains(&canonical) {
+                    roots.push(canonical.clone());
+                }
+                data_media_roots.push(canonical);
+            }
+        }
+    }
+    if let Ok(root) = tokio::fs::canonicalize(std::env::temp_dir()).await
+        && !roots.contains(&root)
+    {
+        roots.push(root);
+    }
+    if roots.is_empty() {
+        return Err((
+            "forbidden",
+            "No permitted local directories are available for this bot.".into(),
+        ));
+    }
+    let requested = if let Some(relative) = raw.strip_prefix("~/") {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .filter(|home| !home.as_os_str().is_empty())
+            .ok_or(("bad_request", "Could not resolve the media path home directory.".into()))?;
+        home.join(relative)
+    } else {
+        PathBuf::from(raw)
+    };
+    let candidates = if requested.is_absolute() {
+        vec![requested]
+    } else {
+        project_roots
+            .iter()
+            .map(|root| root.join(&requested))
+            .collect::<Vec<_>>()
+    };
+    let mut resolved = None;
+    for candidate in candidates {
+        let data_candidate = candidate.starts_with(state.store.data_dir())
+            || data_root
+                .as_ref()
+                .is_some_and(|root| candidate.starts_with(root));
+        if let Ok(path) = tokio::fs::canonicalize(candidate).await {
+            let in_data_root = data_root
+                .as_ref()
+                .is_some_and(|root| path.starts_with(root));
+            let in_project = project_roots.iter().any(|root| {
+                path.starts_with(root)
+                    && (!in_data_root
+                        || data_root.as_ref().is_some_and(|data| {
+                            root != data && root.starts_with(data)
+                        }))
+            });
+            if ((!data_candidate && !in_data_root)
+                || in_project
+                || data_media_roots.iter().any(|root| path.starts_with(root)))
+                && roots.iter().any(|root| path.starts_with(root))
+            {
+                resolved = Some(path);
+                break;
+            }
+        }
+    }
+    let path = resolved.ok_or((
+        "forbidden",
+        "Media path must resolve to a file inside one of this bot's project folders, Capri's avatar or browser-artifact folders, or the system temp directory.".into(),
+    ))?;
+    let metadata = tokio::fs::metadata(&path)
+        .await
+        .map_err(|_| ("unreadable", "Media file could not be inspected.".into()))?;
+    if !metadata.file_type().is_file() {
+        return Err(("forbidden", "Media path is not a regular file.".into()));
+    }
+    let size = metadata.len();
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_owned();
+    let mime = media_mime(&path);
+    let mut result = json!({
+        "path":path.to_string_lossy(),
+        "name":name,
+        "mime":mime,
+        "size":size,
+        "remote":false
+    });
+    const MAX_MEDIA_BYTES: u64 = 20 * 1024 * 1024;
+    if size > MAX_MEDIA_BYTES {
+        result["too_big"] = json!(true);
+    } else if request.get("info").and_then(Value::as_bool) != Some(true) {
+        let file = tokio::fs::File::open(&path)
+            .await
+            .map_err(|_| ("unreadable", "Media file could not be read.".into()))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_MEDIA_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|_| ("unreadable", "Media file could not be read.".into()))?;
+        if bytes.len() as u64 > MAX_MEDIA_BYTES {
+            result["too_big"] = json!(true);
+        } else {
+            result["data_base64"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
+        }
+    }
+    Ok(result)
+}
+
+fn folder_close(request: &Value) -> Result<Value, BridgeError> {
+    let _ = bot_param(request)?;
+    request
+        .get("session")
+        .and_then(Value::as_str)
+        .filter(|session| !session.is_empty())
+        .ok_or(("bad_request", "A session is required.".into()))?;
+    Ok(json!({}))
+}
+
+async fn folder_open(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let agent = find_agent(&state.store, bot_param(request)?).await?;
+    let cwd = request
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|cwd| !cwd.is_empty())
+        .ok_or(("bad_request", "A folder is required.".into()))?;
+    let cwd = tokio::fs::canonicalize(cwd)
+        .await
+        .map_err(|_| ("bad_request", "The folder does not exist.".into()))?;
+    if !tokio::fs::metadata(&cwd)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
+        return Err(("bad_request", "The folder is not a directory.".into()));
+    }
+    let mut stored = state.store.state.lock().await;
+    let route = stored
+        .threads
+        .iter()
+        .find(|thread| {
+            thread.agent_id.as_deref() == Some(agent.id.as_str()) && thread.title == "Bot Chat"
+        })
+        .map(|thread| thread.route.clone())
+        .filter(|route| !route.is_empty())
+        .or_else(|| {
+            stored
+                .providers
+                .iter()
+                .find(|provider| provider.enabled)
+                .map(|provider| {
+                    vec![RouteEntry {
+                        provider_id: provider.id.clone(),
+                        model: provider.models.first().cloned().unwrap_or_default(),
+                    }]
+                })
+        })
+        .filter(|route| !route.is_empty())
+        .ok_or((
+            "bad_request",
+            "Configure a provider before opening a folder chat.".into(),
+        ))?;
+    let model = route
+        .first()
+        .map(|entry| entry.model.clone())
+        .unwrap_or_default();
+    let provider = route
+        .first()
+        .map(|entry| entry.provider_id.clone())
+        .unwrap_or_default();
+    let title = cwd
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("Folder chat");
+    let mut thread = Thread::new(
+        title.to_owned(),
+        Some(cwd.to_string_lossy().into_owned()),
+        route,
+    );
+    thread.agent_id = Some(agent.id);
+    let session = thread.id.clone();
+    stored.threads.push(thread);
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| ("internal", error.to_string()))?;
+    Ok(json!({
+        "session":session,
+        "stored":session,
+        "recorded":true,
+        "cwd":cwd.to_string_lossy(),
+        "model":model,
+        "provider":provider,
+        "reasoning":""
+    }))
+}
+
+async fn folder_resume(state: &AppState, request: &Value) -> Result<Value, BridgeError> {
+    let agent = find_agent(&state.store, bot_param(request)?).await?;
+    let cwd = request
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|cwd| !cwd.is_empty())
+        .ok_or(("bad_request", "A folder is required.".into()))?;
+    let cwd = tokio::fs::canonicalize(cwd)
+        .await
+        .map_err(|_| ("bad_request", "The folder does not exist.".into()))?;
+    let cwd = cwd.to_string_lossy().into_owned();
+    let stored_id = request
+        .get("stored")
+        .and_then(Value::as_str)
+        .filter(|stored| !stored.is_empty())
+        .ok_or(("bad_request", "A stored session is required.".into()))?;
+    let thread = state
+        .store
+        .state
+        .lock()
+        .await
+        .threads
+        .iter()
+        .find(|thread| {
+            thread.id == stored_id
+                && thread.agent_id.as_deref() == Some(agent.id.as_str())
+                && thread.project_dir.as_deref() == Some(cwd.as_str())
+        })
+        .cloned();
+    let Some(thread) = thread else {
+        return Ok(
+            json!({"outcome":"refused","reason":"This folder session does not exist for this bot and folder."}),
+        );
+    };
+    let route = thread.route.first();
+    let messages = thread
+        .messages
+        .iter()
+        .filter(|message| matches!(message.role.as_str(), "user" | "assistant"))
+        .map(|message| {
+            json!({
+                "id":message.id,
+                "role":message.role,
+                "text":message.content,
+                "ts":message.created_at as f64 / 1000.0,
+                "auto":message.auto
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "outcome":"ok",
+        "session":thread.id,
+        "stored":thread.id,
+        "recorded":true,
+        "cwd":cwd,
+        "model":route.map(|route| route.model.as_str()).unwrap_or(""),
+        "provider":route.map(|route| route.provider_id.as_str()).unwrap_or(""),
+        "reasoning":"",
+        "messages":messages,
+        "running":crate::api::thread_running(state, &thread.id)
+    }))
 }
 
 fn bot_param(request: &Value) -> Result<String, (&'static str, String)> {
@@ -3519,6 +4412,401 @@ mod tests {
             "op": "plugins.toggle"
         });
         assert_eq!(plugin_id_param(&request).expect("plugin id"), "word-count");
+    }
+
+    #[tokio::test]
+    async fn protocol_operations_are_dispatched_or_advertised_unsupported() {
+        let source = include_str!("../web/src/lib/protocol.ts");
+        let mut in_map = false;
+        let mut ops = Vec::new();
+        for line in source.lines() {
+            if line == "export interface OpMap {" {
+                in_map = true;
+                continue;
+            }
+            if in_map && line == "}" {
+                break;
+            }
+            if !in_map || !line.starts_with("  ") || line.starts_with("    ") {
+                continue;
+            }
+            if let Some((name, _)) = line.trim().split_once(": {") {
+                ops.push(name.trim().trim_matches('"').to_owned());
+            }
+        }
+        assert!(!ops.is_empty(), "OpMap operation names were not extracted");
+
+        let directory = tempfile::tempdir().expect("data directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let state = AppState::test(store);
+        let runtime = BridgeRuntime::default();
+        let (outgoing, _events) = mpsc::unbounded_channel();
+        let unsupported = UNSUPPORTED_OPS.iter().copied().collect::<HashSet<_>>();
+        for op in &ops {
+            let dispatched = !matches!(
+                protocol_test_dispatch(&state, &runtime, &outgoing, op, &json!({})).await,
+                Err(("not_available", _))
+            );
+            assert!(
+                unsupported.contains(op.as_str()) || dispatched,
+                "{op} neither dispatches nor advertises unsupported"
+            );
+            assert!(
+                !unsupported.contains(op.as_str()) || !dispatched,
+                "{op} is dispatched and advertised unsupported"
+            );
+        }
+    }
+
+    async fn protocol_test_dispatch(
+        state: &AppState,
+        runtime: &BridgeRuntime,
+        outgoing: &mpsc::UnboundedSender<Message>,
+        op: &str,
+        request: &Value,
+    ) -> Result<Value, BridgeError> {
+        match op {
+            "chat.send" => prepare_send(state, runtime, outgoing, request)
+                .await
+                .map(|(result, _)| result),
+            "chat.compare" => prepare_compare(state, runtime, outgoing, request)
+                .await
+                .map(|(result, _)| result),
+            "chat.steer" => steer(state, runtime, outgoing, request).await,
+            _ => dispatch(state, runtime, outgoing, op, request).await,
+        }
+    }
+
+    #[tokio::test]
+    async fn bots_create_stores_the_selected_system_prompt() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let state = AppState::test(store.clone());
+        let runtime = BridgeRuntime::default();
+        let (outgoing, _events) = mpsc::unbounded_channel();
+        let result = dispatch(
+            &state,
+            &runtime,
+            &outgoing,
+            "bots.create",
+            &json!({
+                "name":"researcher",
+                "description":"Research a topic",
+                "system_prompt":"Research using reliable sources."
+            }),
+        )
+        .await
+        .expect("create bot");
+        let id = result["bot"].as_str().expect("created id");
+        let stored = store.state.lock().await;
+        let agent = stored.agents.iter().find(|agent| agent.id == id).expect("created agent");
+        assert_eq!(
+            agent.system_prompt,
+            "Research using reliable sources.\n\nResearch a topic"
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_avatar_is_validated_persisted_and_cleared() {
+        use base64::Engine as _;
+        let directory = tempfile::tempdir().expect("data directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        store.state.lock().await.agents.push(Agent {
+            id: "bot".into(),
+            name: "Capri".into(),
+            avatar_rev: None,
+            system_prompt: String::new(),
+        });
+        let state = AppState::test(store);
+        let png = b"\x89PNG\r\n\x1a\nimage bytes";
+        let data = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(png)
+        );
+        let set = bot_set_avatar(&state, &json!({"bot":"bot","data":data}))
+            .await
+            .expect("set avatar");
+        assert!(set["avatar_rev"].as_u64().is_some());
+        let read = bot_avatar(&state, &json!({"bot":"bot"}))
+            .await
+            .expect("read avatar");
+        assert_eq!(read["data"], data);
+
+        let error = bot_set_avatar(
+            &state,
+            &json!({
+                "bot":"bot",
+                "data":"data:image/svg+xml;base64,PHN2Zy8+"
+            }),
+        )
+        .await
+        .expect_err("SVG must be rejected");
+        assert_eq!(error.0, "bad_request");
+        let cleared = bot_set_avatar(&state, &json!({"bot":"bot","clear":true}))
+            .await
+            .expect("clear avatar");
+        assert!(cleared["avatar_rev"].is_null());
+        assert!(!directory.path().join("avatars/bot").exists());
+    }
+
+    #[tokio::test]
+    async fn media_read_keeps_data_store_private_from_ancestor_projects() {
+        let project = tempfile::Builder::new()
+            .prefix("capri-media-ancestor-")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .expect("project directory");
+        let data_dir = project.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data directory");
+        let store = Store::open(&data_dir).await.expect("store");
+        {
+            let mut stored = store.state.lock().await;
+            stored.agents.push(Agent {
+                id: "bot".into(),
+                name: "Capri".into(),
+                avatar_rev: None,
+                system_prompt: String::new(),
+            });
+            let mut thread = Thread::new(
+                "Project".into(),
+                Some(project.path().to_string_lossy().into_owned()),
+                Vec::new(),
+            );
+            thread.agent_id = Some("bot".into());
+            stored.threads.push(thread);
+        }
+        let state = AppState::test(store);
+        let state_file = data_dir.join("state.json");
+        std::fs::write(&state_file, "{}").expect("write store state");
+        let refused = media_read(
+            &state,
+            &json!({"bot":"bot","path":state_file.to_string_lossy()}),
+        )
+        .await
+        .expect_err("an ancestor project must not expose the data directory");
+        assert_eq!(refused.0, "forbidden");
+
+        let project_file = project.path().join("notes.txt");
+        std::fs::write(&project_file, "project").expect("write project file");
+        let readable = media_read(
+            &state,
+            &json!({"bot":"bot","path":project_file.to_string_lossy()}),
+        )
+        .await
+        .expect("read a project file outside the data directory");
+        assert_eq!(readable["data_base64"], "cHJvamVjdA==");
+    }
+
+    #[tokio::test]
+    async fn media_read_is_local_confined_and_supports_metadata_and_size_limits() {
+        let directory = tempfile::Builder::new()
+            .prefix("capri-media-data-")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .expect("user home");
+        let home_project = tempfile::Builder::new()
+            .prefix("capri-media-home-")
+            .tempdir_in(&home)
+            .expect("home project directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        {
+        let mut stored = store.state.lock().await;
+        stored.agents.push(Agent {
+            id: "bot".into(),
+            name: "Capri".into(),
+            avatar_rev: None,
+            system_prompt: String::new(),
+        });
+            let mut thread = Thread::new(
+                "Bot Chat".into(),
+                Some(project.path().to_string_lossy().into_owned()),
+                Vec::new(),
+            );
+            thread.agent_id = Some("bot".into());
+            stored.threads.push(thread);
+            let worktree = directory.path().join("worktrees/thread-worktree");
+            std::fs::create_dir_all(&worktree).expect("create worktree project");
+            let mut worktree_thread = Thread::new(
+                "Worktree".into(),
+                Some(worktree.to_string_lossy().into_owned()),
+                Vec::new(),
+            );
+            worktree_thread.agent_id = Some("bot".into());
+            stored.threads.push(worktree_thread);
+            let mut home_thread = Thread::new(
+                "Home Project".into(),
+                Some(home_project.path().to_string_lossy().into_owned()),
+                Vec::new(),
+            );
+            home_thread.agent_id = Some("bot".into());
+            stored.threads.push(home_thread);
+        }
+        let state = AppState::test(store);
+        let state_file = directory.path().join("state.json");
+        std::fs::write(&state_file, "{}").expect("write store state");
+        let refused = media_read(
+            &state,
+            &json!({"bot":"bot","path":state_file.to_string_lossy()}),
+        )
+        .await
+        .expect_err("data directory root must not be readable");
+        assert_eq!(refused.0, "forbidden");
+        let worktree_file = directory
+            .path()
+            .join("worktrees/thread-worktree/note.txt");
+        std::fs::write(&worktree_file, "worktree").expect("write worktree file");
+        let worktree = media_read(
+            &state,
+            &json!({"bot":"bot","path":worktree_file.to_string_lossy()}),
+        )
+        .await
+        .expect("read a file in a worktree under the data directory");
+        assert_eq!(worktree["data_base64"], "d29ya3RyZWU=");
+        let home_file = home_project.path().join("tilde.txt");
+        std::fs::write(&home_file, "home").expect("write home project file");
+        let home_relative = home_file
+            .strip_prefix(&home)
+            .expect("file inside home")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let home_result = media_read(
+            &state,
+            &json!({"bot":"bot","path":format!("~/{home_relative}")}),
+        )
+        .await
+        .expect("read a path starting with ~/ from the home directory");
+        assert_eq!(home_result["data_base64"], "aG9tZQ==");
+        let avatar_path = directory.path().join("avatars/bot");
+        std::fs::create_dir_all(avatar_path.parent().expect("avatar directory"))
+            .expect("create avatar directory");
+        std::fs::write(&avatar_path, b"avatar").expect("write avatar");
+        let avatar = media_read(
+            &state,
+            &json!({"bot":"bot","path":avatar_path.to_string_lossy(),"info":true}),
+        )
+        .await
+        .expect("read avatar metadata");
+        assert_eq!(avatar["remote"], false);
+        let artifact_path = directory.path().join("artifacts/thread-1/shot-123.png");
+        std::fs::create_dir_all(artifact_path.parent().expect("artifact directory"))
+            .expect("create artifact directory");
+        std::fs::write(&artifact_path, b"png").expect("write browser artifact");
+        let artifact = media_read(
+            &state,
+            &json!({"bot":"bot","path":artifact_path.to_string_lossy(),"info":true}),
+        )
+        .await
+        .expect("read browser artifact metadata");
+        assert_eq!(artifact["mime"], "image/png");
+        std::fs::write(project.path().join("note.txt"), "hello").expect("write note");
+        let info = media_read(&state, &json!({"bot":"bot","path":"note.txt","info":true}))
+            .await
+            .expect("read metadata");
+        assert_eq!(info["remote"], false);
+        assert_eq!(info["mime"], "text/plain");
+        assert!(info.get("data_base64").is_none());
+        let bytes = media_read(&state, &json!({"bot":"bot","path":"note.txt"}))
+            .await
+            .expect("read bytes");
+        assert_eq!(bytes["data_base64"], "aGVsbG8=");
+
+        let outside = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let refused = media_read(
+            &state,
+            &json!({"bot":"bot","path":outside.to_string_lossy()}),
+        )
+        .await
+        .expect_err("outside file must be refused");
+        assert_eq!(refused.0, "forbidden");
+
+        let large = project.path().join("large.txt");
+        let file = std::fs::File::create(&large).expect("create large file");
+        file.set_len(20 * 1024 * 1024 + 1).expect("size large file");
+        let too_big = media_read(&state, &json!({"bot":"bot","path":"large.txt"}))
+            .await
+            .expect("size large file");
+        assert_eq!(too_big["too_big"], true);
+        assert!(too_big.get("data_base64").is_none());
+    }
+
+    #[tokio::test]
+    async fn folder_chat_open_resume_and_close_use_native_thread_history() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let other = tempfile::tempdir().expect("other project directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        {
+            let mut stored = store.state.lock().await;
+            stored.agents.push(Agent {
+                id: "bot".into(),
+                name: "Capri".into(),
+                avatar_rev: None,
+                system_prompt: String::new(),
+            });
+            let mut main = Thread::new(
+                "Bot Chat".into(),
+                None,
+                vec![RouteEntry {
+                    provider_id: "provider".into(),
+                    model: "model".into(),
+                }],
+            );
+            main.agent_id = Some("bot".into());
+            stored.threads.push(main);
+        }
+        let state = AppState::test(store.clone());
+        let opened = folder_open(
+            &state,
+            &json!({"bot":"bot","cwd":project.path().to_string_lossy()}),
+        )
+        .await
+        .expect("open folder chat");
+        let session = opened["session"].as_str().expect("session id");
+        assert_eq!(opened["stored"], session);
+
+        let resumed = folder_resume(
+            &state,
+            &json!({
+                "bot":"bot",
+                "cwd":project.path().to_string_lossy(),
+                "stored":session
+            }),
+        )
+        .await
+        .expect("resume folder chat");
+        assert_eq!(resumed["outcome"], "ok");
+        assert_eq!(resumed["session"], session);
+
+        let refused = folder_resume(
+            &state,
+            &json!({
+                "bot":"bot",
+                "cwd":other.path().to_string_lossy(),
+                "stored":session
+            }),
+        )
+        .await
+        .expect("refuse mismatched folder");
+        assert_eq!(refused["outcome"], "refused");
+        assert!(
+            refused["reason"]
+                .as_str()
+                .is_some_and(|reason| !reason.is_empty())
+        );
+
+        folder_close(&json!({"bot":"bot","session":session})).expect("close folder chat");
+        assert!(
+            store
+                .state
+                .lock()
+                .await
+                .threads
+                .iter()
+                .any(|thread| thread.id == session)
+        );
     }
 
     #[derive(Clone)]
@@ -4218,6 +5506,7 @@ mod tests {
             stored.agents.push(Agent {
                 id: "bot".into(),
                 name: "Capri".into(),
+                avatar_rev: None,
                 system_prompt: String::new(),
             });
             stored.providers.push(Provider {
@@ -4280,6 +5569,7 @@ mod tests {
             stored.agents.push(Agent {
                 id: "bot".into(),
                 name: "Capri".into(),
+                avatar_rev: None,
                 system_prompt: String::new(),
             });
             stored.providers.push(Provider {

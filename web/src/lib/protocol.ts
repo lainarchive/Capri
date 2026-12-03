@@ -520,6 +520,7 @@ export interface BotTemplate {
   schedules: { name: string; title: string }[];
   webhooks: string[];
   apps: { name: string; need: "required" | "optional" }[];
+  system_prompt?: string;
 }
 
 /** `bots.templates`: `missing` when no `omh` is on this computer, `unavailable` when it gave no catalog (one from
@@ -724,6 +725,7 @@ export interface ModelOptions {
 export interface HelloResult {
   bridge: "real" | "mock";
   version: string;
+  unsupported: string[];
   hermes: { home: string; version?: string };
 }
 
@@ -773,13 +775,15 @@ export interface FolderOpenResult {
 }
 
 /** A folder chat `folder.open` made before a restart, attached again (`folder.resume`): its messages come back. */
-export interface FolderResumeResult extends FolderOpenResult {
+export interface FolderResumeSuccess extends FolderOpenResult {
+  outcome?: "ok";
   stored: string;
   messages: Msg[];
   running: boolean;
   /** Turns of this folder chat Hermes lost in a restart (as `chat.open`'s). */
   lost?: LostTurn[];
 }
+export type FolderResumeResult = FolderResumeSuccess | { outcome: "refused"; reason: string };
 
 /** op name -> { params, result }. `bot` is always the profile name. `session` (optional) names a folder chat
  *  the bridge created with `folder.open`; without it an op acts on the bot's main chat. `id` is the frame's
@@ -927,9 +931,11 @@ export interface OpMap {
   "bots.platforms": { params: { fresh?: boolean }; result: PlatformsRead };
   /** OMH's bot templates for Add bot's gallery: rule 43's `omh` runner, its `bot_templates` read (BOUNDARY rule 44). */
   "bots.templates": { params: Record<string, never>; result: BotTemplates };
-  /** Add bot › Create: Hermes' own `hermes -p default profile create <name> --no-alias [--isolated-auth]
-   *  [--description <role>]` on this computer (BOUNDARY rule 44). */
-  "bots.create": { params: { name: string; description?: string; isolated_auth?: boolean }; result: BotCreate };
+  /** Add bot › Create: Hermes' own profile command where available, or a native Capri agent. */
+  "bots.create": {
+    params: { name: string; description?: string; system_prompt?: string; isolated_auth?: boolean };
+    result: BotCreate;
+  };
   /** Delete bot: Hermes' own `hermes -p default profile delete -y <name>` on this computer, only with `confirm` the
    *  name the person typed (BOUNDARY rule 76). */
   "bots.delete": { params: { bot: string; confirm: string }; result: BotDelete };
@@ -997,6 +1003,18 @@ export interface OpMap {
   "accounts.label": { params: { cli: AccountCli; account: string; label: string }; result: Record<string, never> };
   /** A cancelled sign-in: removes the new folder; refused when the CLI did sign in there. */
   "accounts.discard": { params: { cli: AccountCli; account: string }; result: Record<string, never> };
+  "kanban.list": { params: { bot: string }; result: { tasks: import("../items/items").KanbanTask[] } };
+  "kanban.show": { params: { bot: string; task: string }; result: { task: import("../items/items").KanbanDetail } };
+  "kanban.comment": { params: { bot: string; task: string; text: string }; result: Record<string, never> };
+  "kanban.unblock": { params: { bot: string; task: string }; result: Record<string, never> };
+  "runs.node_session": {
+    params: { bot: string } & (
+      | { run: string; node: string }
+      | { ref: string }
+      | { goal: string; since?: number }
+    );
+    result: import("../harness/session").NodeSessionResult;
+  };
 }
 
 /** Which Hermes attach call a file takes: `image.attach_bytes`, `pdf.attach` or `file.attach`. */

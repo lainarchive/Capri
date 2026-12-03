@@ -108,6 +108,210 @@ pub fn session_env(home: &Path, agent: &str) -> Vec<(String, String)> {
     account_env(home, cli, &active_account(home, cli)).unwrap_or_default()
 }
 
+pub fn bridge_op(
+    home: &Path,
+    op: &str,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    use serde_json::{json, Value};
+
+    let cli = || {
+        params
+            .get("cli")
+            .and_then(Value::as_str)
+            .filter(|cli| ACCOUNT_CLIS.contains(cli))
+            .ok_or_else(|| "Unknown coding CLI.".to_owned())
+    };
+    let account = || {
+        params
+            .get("account")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "An account id is required.".to_owned())
+    };
+    let root = home.join(".omher").join("accounts");
+    let labels_path = root.join("labels.json");
+    let read_labels = || -> HashMap<String, String> {
+        std::fs::read_to_string(&labels_path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    };
+    let write_labels = |labels: &HashMap<String, String>| -> Result<(), String> {
+        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        let temp = root.join("labels.json.tmp");
+        std::fs::write(
+            &temp,
+            serde_json::to_vec(labels).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        match std::fs::rename(&temp, &labels_path) {
+            Ok(()) => Ok(()),
+            Err(_) if labels_path.exists() => {
+                std::fs::remove_file(&labels_path).map_err(|e| e.to_string())?;
+                std::fs::rename(temp, &labels_path).map_err(|e| e.to_string())
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    };
+    let account_path = |cli: &str, id: &str| -> Result<PathBuf, String> {
+        if id != "default" && !valid_account_id(id) {
+            return Err("Invalid account id.".into());
+        }
+        account_dir(home, cli, id)
+    };
+
+    match op {
+        "accounts.list" => {
+            let labels = read_labels();
+            let installed = clis_on_this_computer()
+                .into_iter()
+                .collect::<HashMap<_, _>>();
+            let groups = ACCOUNT_CLIS.iter().map(|name| {
+                let cli = *name;
+                let active = active_account(home, cli);
+                let base_status = status(home, cli, "default").ok().flatten();
+                let mut accounts = vec![json!({
+                    "id":"default","label":labels.get(&format!("{cli}:default")).cloned().unwrap_or_default(),
+                    "email":base_status.as_ref().and_then(|s|s.email.clone()).unwrap_or_default(),
+                    "state":if active == "default" { "active" } else if base_status.as_ref().is_some_and(|s|s.logged_in) { "ready" } else { "login" },
+                    "resets_at":null,"dir":null,"usage":null
+                })];
+                let folder = root.join(cli);
+                if let Ok(entries) = std::fs::read_dir(&folder) {
+                    for entry in entries.flatten() {
+                        let id = entry.file_name().to_string_lossy().into_owned();
+                        if !valid_account_id(&id) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                            continue;
+                        }
+                        let state = status(home, cli, &id).ok().flatten();
+                        accounts.push(json!({
+                            "id":id,"label":labels.get(&format!("{cli}:{id}")).cloned().unwrap_or_default(),
+                            "email":state.as_ref().and_then(|s|s.email.clone()).unwrap_or_default(),
+                            "state":if active == id { "active" } else if state.as_ref().is_some_and(|s|s.logged_in) { "ready" } else { "login" },
+                            "resets_at":null,"dir":account_path(cli,&id)?.to_string_lossy(),"usage":null
+                        }));
+                    }
+                }
+                Ok::<_, String>(json!({"cli":cli,"installed":installed.get(cli).copied().unwrap_or(false),"active":active,"accounts":accounts}))
+            }).collect::<Result<Vec<_>, String>>()?;
+            Ok(json!({"groups":groups}))
+        }
+        "accounts.add" => {
+            let cli = cli()?;
+            let label = params
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if label.is_empty() || label.len() > 100 || label.chars().any(char::is_control) {
+                return Err("Enter a label of 1–100 characters.".into());
+            }
+            let slug = label
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>();
+            let base = slug
+                .split('-')
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join("-");
+            let base = base.chars().take(32).collect::<String>();
+            let base = if base.is_empty() {
+                "account".to_owned()
+            } else {
+                base
+            };
+            let dir = root.join(cli);
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let mut id = base.clone();
+            let mut suffix = 2;
+            while account_path(cli, &id)?.exists() {
+                id = format!("{base}-{suffix}");
+                suffix += 1;
+            }
+            let path = account_path(cli, &id)?;
+            std::fs::create_dir(&path).map_err(|e| e.to_string())?;
+            let mut labels = read_labels();
+            labels.insert(format!("{cli}:{id}"), label.to_owned());
+            write_labels(&labels)?;
+            Ok(json!({"id":id,"dir":path.to_string_lossy()}))
+        }
+        "accounts.label" => {
+            let cli = cli()?;
+            let id = account()?;
+            account_path(cli, id)?;
+            let label = params
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if label.len() > 100 || label.chars().any(char::is_control) {
+                return Err("Account labels must be at most 100 characters.".into());
+            }
+            let mut labels = read_labels();
+            let key = format!("{cli}:{id}");
+            if label.is_empty() {
+                labels.remove(&key);
+            } else {
+                labels.insert(key, label.to_owned());
+            }
+            write_labels(&labels)?;
+            Ok(json!({}))
+        }
+        "accounts.set_active" => {
+            let cli = cli()?;
+            let id = account()?;
+            let dir = account_path(cli, id)?;
+            if id != "default" && (!dir.is_dir() || dir.is_symlink()) {
+                return Err("That account does not exist.".into());
+            }
+            std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+            let path = root.join("active.json");
+            let mut active = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default();
+            active.insert(cli.to_owned(), Value::String(id.to_owned()));
+            let temp = root.join("active.json.tmp");
+            std::fs::write(
+                &temp,
+                serde_json::to_vec(&active).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            std::fs::rename(temp, path).map_err(|e| e.to_string())?;
+            Ok(json!({}))
+        }
+        "accounts.remove" | "accounts.discard" => {
+            let cli = cli()?;
+            let id = account()?;
+            if id == "default" {
+                return Err("The computer's own account cannot be removed.".into());
+            }
+            let path = account_path(cli, id)?;
+            if !path.is_dir() || path.is_symlink() {
+                return Err("That account does not exist.".into());
+            }
+            if op == "accounts.discard" {
+                let has_files = std::fs::read_dir(&path)
+                    .map_err(|e| e.to_string())?
+                    .next()
+                    .is_some();
+                if has_files || status(home, cli, id)?.is_some_and(|s| s.logged_in) {
+                    return Err("This account has completed sign-in; use Remove instead.".into());
+                }
+            }
+            std::fs::remove_dir_all(&path).map_err(|e| e.to_string())?;
+            let mut labels = read_labels();
+            labels.remove(&format!("{cli}:{id}"));
+            write_labels(&labels)?;
+            Ok(json!({}))
+        }
+        _ => Err("Unknown accounts operation.".into()),
+    }
+}
+
 /// The env a session omher starts again after a restart gets: the account it ran with (`account`, from the UI's
 /// saved list) when that is `default` or a valid id whose folder still exists, else [`session_env`]'s choice.
 pub fn session_env_for(home: &Path, agent: &str, account: Option<&str>) -> Vec<(String, String)> {
@@ -910,6 +1114,7 @@ mod tests {
             "HOME" => Some("/Users/k".to_string()),
             _ => None,
         };
+
         let dirs = search_dirs(&env, Os::Unix);
         assert_eq!(dirs[0], PathBuf::from("/usr/bin"));
         assert!(dirs.contains(&PathBuf::from("/Users/k/.local/bin")));
@@ -931,6 +1136,63 @@ mod tests {
         let wdirs = search_dirs(&wenv, Os::Windows);
         let shim = Path::new(r"C:\Users\k\AppData\Roaming").join("npm").join("codex.cmd");
         assert_eq!(resolve("codex", &wdirs, |p| p == shim, Os::Windows), Some(shim.clone()));
+    }
+
+    #[test]
+    fn bridge_account_ops_label_activate_refuse_discard_and_remove() {
+        let home = session_home("bridge-ops", "{}", &[]);
+        let added = bridge_op(
+            &home,
+            "accounts.add",
+            &serde_json::json!({"cli":"claude","label":"Work Account"}),
+        )
+        .expect("add account");
+        let id = added["id"].as_str().expect("account id");
+        let directory = account_dir(&home, "claude", id).expect("account directory");
+        assert!(directory.is_dir());
+
+        bridge_op(
+            &home,
+            "accounts.label",
+            &serde_json::json!({"cli":"claude","account":id,"label":"Work profile"}),
+        )
+        .expect("label account");
+        bridge_op(
+            &home,
+            "accounts.set_active",
+            &serde_json::json!({"cli":"claude","account":id}),
+        )
+        .expect("activate account");
+        assert_eq!(active_account(&home, "claude"), id);
+        let labels: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(home.join(".omher/accounts/labels.json")).expect("labels"),
+        )
+        .expect("label JSON");
+        let key = format!("claude:{id}");
+        assert_eq!(
+            labels
+                .as_object()
+                .and_then(|labels| labels.get(&key))
+                .and_then(serde_json::Value::as_str),
+            Some("Work profile")
+        );
+
+        std::fs::write(directory.join("credentials"), "signed in").expect("credential marker");
+        assert!(bridge_op(
+            &home,
+            "accounts.discard",
+            &serde_json::json!({"cli":"claude","account":id}),
+        )
+        .expect_err("signed-in account must not be discarded")
+        .contains("completed sign-in"));
+        bridge_op(
+            &home,
+            "accounts.remove",
+            &serde_json::json!({"cli":"claude","account":id}),
+        )
+        .expect("remove account");
+        assert!(!directory.exists());
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 // Settings view (main column while `ui.view === "settings"`). Left list: You (Accounts), Bots (one page per bot: its
 // picture and name, Persona, Memory, Automations, Elsewhere, Open threads, then Profile, Model, Work) and App (General,
-// Terminal, Agents, Providers, Computer). Pages are `bot:<name>` and the App page names; the page lives in the store
+// Terminal, Agents, Providers, and the other App pages). Pages are `bot:<name>` and the App page names; the page lives in the store
 // (`ui.settingsPage`) so the model popover, the Details panel and the row menu's Edit bot can deep-link to a bot.
 // The search field at the top of the list finds pages and settings (search.ts); while it holds a query its results
 // replace the list, and picking one opens its page and scrolls to the row, which lights up for a moment.
@@ -70,7 +70,11 @@ export const statusText = (status: string) => (STATUS[status] ? t(STATUS[status]
 export default function Settings({ page }: SlotProps["settings"]) {
   const s = useStore();
   const bot = undefined;
-  const current = APP_PAGES.some((p) => p.id === page) ? page : "general";
+  const current = (
+    (page === "accounts" && s.supports("accounts.list")) ||
+    (page === "computer" && s.supports("computer.status")) ||
+    APP_PAGES.some((p) => p.id === page)
+  ) ? page : "general";
   const [q, setQ] = useState("");
   const [hit, setHit] = useState<{ page: string; row: string } | null>(null);
   const field = useRef<HTMLInputElement>(null);
@@ -79,7 +83,8 @@ export default function Settings({ page }: SlotProps["settings"]) {
   // the conditions the pages show their rows under (search.ts `when`)
   const shells = useShells();
   const entries = settingsEntries({ mac: isMacPlatform(), shells: !!shells?.length, bots: [] }).filter((entry) =>
-    APP_PAGES.some((candidate) => candidate.id === entry.page),
+    APP_PAGES.some((candidate) => candidate.id === entry.page) ||
+    (entry.page === "accounts" && s.supports("accounts.list")),
   );
   const results = q.trim()
     ? searchSettings(entries, q)
@@ -226,6 +231,14 @@ export default function Settings({ page }: SlotProps["settings"]) {
           </div>
         ) : (
           <>
+            {s.supports("accounts.list") && (
+              <>
+                <div className="st-sh st-sh2">{t("set.you")}</div>
+                <NavItem id="accounts" current={current} onPick={s.openSettings}>
+                  {t("nav.accounts")}
+                </NavItem>
+              </>
+            )}
             <div className="st-sh st-sh2">{t("set.app")}</div>
             <AppPagesNav current={current} onPick={s.openSettings} />
           </>
@@ -258,7 +271,7 @@ export default function Settings({ page }: SlotProps["settings"]) {
           <DevinPage />
         ) : current === "team" ? (
           <TeamSettingsPage />
-        ) : current === "computer" ? (
+        ) : current === "computer" && s.supports("computer.status") ? (
           <ComputerPage />
         ) : (
           <GeneralPage />
@@ -427,11 +440,11 @@ function BotPage({ bot }: { bot: Bot }) {
         <Row title={t("set.askBefore")} hint={t("set.askBeforeHint")}>
           <Value>{t("set.inHermes")}</Value>
         </Row>
-        <Row title={t("set.useComputer")} hint={t("set.useComputerHint")}>
+        {s.supports("computer.bot") && <Row title={t("set.useComputer")} hint={t("set.useComputerHint")}>
           <button type="button" className="st-btn" onClick={() => s.openSettings("computer")} data-testid="bot-computer">
             {t("set.computerOpen")}
           </button>
-        </Row>
+        </Row>}
       </div>
     </div>
   );

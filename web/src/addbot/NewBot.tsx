@@ -192,11 +192,15 @@ export function NewBot({ onDone, links }: { onDone: () => void; links?: ReactNod
     if (!ready || creating.current) return;
     creating.current = true;
     const template = pick;
+    const systemPrompt = template && list?.omh === "ok"
+      ? list.templates.find((item) => item.id === template)?.system_prompt
+      : undefined;
+    const nativeTemplate = !!systemPrompt?.trim();
     const text = roleMessage(roleLine, style, ownStyle);
     const chosen = upload ?? (face && face !== auto ? face : null);
     setStep({ kind: "creating" });
     try {
-      const r = await withBridge((b) => b.request("bots.create", createParams(name, roleLine)));
+      const r = await withBridge((b) => b.request("bots.create", createParams(name, roleLine, systemPrompt)));
       if (r.outcome === "unconfirmed") {
         // Hermes did not say it finished: nothing is listed, applied or sent; the person checks with Hermes
         setStep({ kind: "unconfirmed", line: createLine(r, name) });
@@ -221,7 +225,7 @@ export function NewBot({ onDone, links }: { onDone: () => void; links?: ReactNod
       }
       // the role and style message, kept for the bot's page when it does not go out below
       const message: PendingStep = { id: "message", role: roleLine, style, own: oneLine(ownStyle) };
-      if (template && r.incomplete) {
+      if (template && !nativeTemplate && r.incomplete) {
         // Hermes made it but a setup step failed (its words below): the template waits on the bot's page
         setPendingTemplate(bot, template);
         if (text) addPendingStep(bot, message);
@@ -230,18 +234,24 @@ export function NewBot({ onDone, links }: { onDone: () => void; links?: ReactNod
         setStep({ kind: "done", bot, applied: false, notes, held: true, picture });
         return;
       }
-      const skill = !!template && (await hasApplySkill(bot).catch(() => false));
-      await addToList(getStore(), bot, { open: !again && (!template || skill) });
-      // exactly one first message: the apply line with the role and style after it, or the role and style alone (a
-      // template the bot cannot see yet waits for Apply template, which sends its line by itself later)
-      let applied = false;
-      if (template && skill) applied = await applyTemplate(bot, template, text);
-      else {
-        if (template) setPendingTemplate(bot, template);
-        if (text) applied = await sendOnce(bot, text);
+      const skill = !!template && !nativeTemplate && (await hasApplySkill(bot).catch(() => false));
+      await addToList(getStore(), bot, { open: !again && (!template || nativeTemplate || skill) });
+      // Capri stores built-in prompts on the bot; Hermes templates use their skill or wait for it.
+      let applied = nativeTemplate;
+      let sentText = false;
+      if (template && skill) {
+        applied = await applyTemplate(bot, template, text);
+        sentText = applied;
       }
-      if (text && !applied) addPendingStep(bot, message);
-      if (template && !applied && !again) {
+      else {
+        if (template && !nativeTemplate) setPendingTemplate(bot, template);
+        if (text) {
+          sentText = await sendOnce(bot, text);
+          applied = applied || sentText;
+        }
+      }
+      if (text && !sentText) addPendingStep(bot, message);
+      if (template && !nativeTemplate && !applied && !again) {
         setStep({ kind: "waiting", bot, template });
         return;
       }

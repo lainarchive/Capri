@@ -42,7 +42,7 @@ export function useReadAloud(bot: Bot | undefined, text: string): { button: Reac
   const recording = useMicBusy();
   // the bubble goes (a chat switch, the chat closing): what it plays stops with it
   useEffect(() => () => run.current?.stop(), []);
-  if (!bot) return { button: null, note: null };
+  if (!bot || !getStore().actions.supports("voice.speak")) return { button: null, note: null };
   const off: Key | null = bot.host ? "voice.offPeer" : remote ? "voice.offRemote" : recording ? "voice.offRecording" : null;
   /** The notice closed: the keyboard goes back to the button that opened it (Stop, after Continue). */
   const back = () => requestAnimationFrame(() => btn.current?.focus());

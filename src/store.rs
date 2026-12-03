@@ -208,6 +208,8 @@ pub struct PluginRecord {
 pub struct Agent {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub avatar_rev: Option<u64>,
     pub system_prompt: String,
 }
 

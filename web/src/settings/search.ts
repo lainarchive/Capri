@@ -38,7 +38,7 @@ export type RowDef = { title: Key; alias: Key; when?: When };
 const KEYBOARD = "keyboard";
 
 /** The labelled rows and headings of each page, in the order the page shows them. */
-export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | "agents" | "providers" | "mcp" | "computer" | "voice" | "phone" | "devin" | "team", readonly (RowDef | typeof KEYBOARD)[]> = {
+export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "sandbox" | "terminal" | "agents" | "providers" | "mcp" | "computer" | "voice" | "phone" | "devin" | "team", readonly (RowDef | typeof KEYBOARD)[]> = {
   accounts: [{ title: "acc.gh.title", alias: "acc.gh.titleAlias" }],
   bot: [
     { title: "bp.persona", alias: "bp.personaAlias" },
@@ -58,6 +58,7 @@ export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | 
     { title: "set.useComputer", alias: "set.useComputerAlias" },
   ],
   general: [
+    { title: "set.general", alias: "set.generalAlias" },
     { title: "app.brand", alias: "app.brand" },
     { title: "set.appearance", alias: "set.appearanceAlias" },
     { title: "look.theme", alias: "look.themeAlias" },
@@ -69,12 +70,15 @@ export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | 
     { title: "look.background", alias: "look.backgroundAlias" },
     { title: "look.bubbles", alias: "look.bubblesAlias" },
     { title: "look.size", alias: "look.sizeAlias" },
+    { title: "look.reduceTransparency", alias: "look.reduceTransparencyHint" },
+    { title: "look.vscodeTheme", alias: "look.vscodeThemeHint" },
     { title: "setup.section", alias: "setup.runAgainHint" },
     { title: "setup.runAgain", alias: "setup.runAgainHint" },
     { title: "lang.title", alias: "lang.titleAlias" },
     { title: "set.notifications", alias: "set.notificationsAlias" },
     { title: "set.notify", alias: "set.notifyAlias" },
     { title: "set.notifyErrors", alias: "set.notifyErrorsAlias" },
+    { title: "set.autoResume", alias: "set.autoResume" },
     { title: "sounds.title", alias: "sounds.titleAlias" },
     { title: "disk.setting", alias: "disk.settingAlias" },
     { title: "cpu.setting", alias: "cpu.settingAlias" },
@@ -88,6 +92,14 @@ export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | 
     { title: "upd.row", alias: "upd.rowAlias" },
     { title: "report.row", alias: "report.rowAlias" },
     { title: "trace.row", alias: "trace.rowAlias" },
+  ],
+  sandbox: [
+    { title: "set.sandboxEnabled", alias: "set.sandboxEnabled" },
+    { title: "set.sandboxRuntime", alias: "set.sandboxRuntime" },
+    { title: "set.sandboxImage", alias: "set.sandboxImage" },
+    { title: "set.sandboxNetworkOn", alias: "set.sandboxNetworkOn" },
+    { title: "set.sandboxNetworkOff", alias: "set.sandboxNetworkOff" },
+    { title: "set.sandboxTest", alias: "set.sandboxTest" },
   ],
   terminal: [
     { title: "term.theme", alias: "term.themeAlias" },
@@ -144,6 +156,9 @@ export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | 
     { title: "provider.pricePerMtok", alias: "provider.pricePerMtok" },
     { title: "provider.enabled", alias: "provider.enabled" },
     { title: "provider.configured", alias: "provider.configured" },
+    { title: "provider.pool", alias: "provider.pool" },
+    { title: "provider.pools", alias: "provider.pools" },
+    { title: "provider.tokenLimits", alias: "provider.tokenLimits" },
     { title: "ollama.title", alias: "ollama.title" },
     { title: "ollama.notRunning", alias: "ollama.download" },
     { title: "ollama.pull", alias: "ollama.title" },
@@ -177,15 +192,16 @@ export const SETTING_ROWS: Record<"accounts" | "bot" | "general" | "terminal" | 
 /** The App pages, in the Settings list's order (Accounts and the bots come before them). */
 const APP_PAGES = [
   { id: "general", title: "set.general", alias: "set.generalAlias" },
+  { id: "sandbox", title: "set.sandbox", alias: "set.sandbox" },
   { id: "terminal", title: "set.terminal", alias: "set.terminalAlias" },
   { id: "agents", title: "set.agents", alias: "set.agentsAlias" },
   { id: "providers", title: "set.providers", alias: "set.providersAlias" },
   { id: "voice", title: "set.voice", alias: "set.voiceAlias" },
   { id: "mcp", title: "set.mcp", alias: "set.mcpAlias" },
+  { id: "computer", title: "set.computer", alias: "set.computerAlias" },
   { id: "phone", title: "set.phone", alias: "set.phoneAlias" },
   { id: "devin", title: "set.devin", alias: "set.devinAlias" },
   { id: "team", title: "set.team", alias: "set.team" },
-  { id: "computer", title: "set.computer", alias: "set.computerAlias" },
 ] as const satisfies readonly { id: keyof typeof SETTING_ROWS; title: Key; alias: Key }[];
 
 export type SearchEntry = {

@@ -21,6 +21,11 @@ describe("the role line Hermes gets as --description", () => {
   it("bots.create params: the name, the role only when set, and never isolated_auth (logins stay shared)", () => {
     expect(createParams("pr-bot", "")).toEqual({ name: "pr-bot" });
     expect(createParams("pr-bot", " Reviews\nPRs ")).toEqual({ name: "pr-bot", description: "Reviews PRs" });
+    expect(createParams("pr-bot", "Reviews PRs", "Write and maintain software.")).toEqual({
+      name: "pr-bot",
+      description: "Reviews PRs",
+      system_prompt: "Write and maintain software.",
+    });
     for (const p of [createParams("pr-bot", ""), createParams("pr-bot", "Reviews PRs")]) expect("isolated_auth" in p).toBe(false);
     expect(() => createParams("pr-bot", "-x")).toThrow();
     expect(() => createParams("pr-bot", "x".repeat(201))).toThrow();

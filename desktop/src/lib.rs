@@ -1499,8 +1499,10 @@ fn start_capri_server<R: tauri::Runtime>(
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
     let token = Uuid::new_v4().to_string();
+    let home = user_home().map_err(std::io::Error::other)?;
     let server_state = tauri::async_runtime::block_on(capri::server::open_state(&data_dir))
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
+        .map_err(|error| std::io::Error::other(error.to_string()))?
+        .with_desktop_bridge(move |op, params| accounts::bridge_op(&home, op, params));
     let router = capri::server::router(
         server_state.clone(),
         &web_dir,

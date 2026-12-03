@@ -3,7 +3,7 @@
 // live state (Working / Needs you / Ready, as the header reads it). A field the source did not give is left out: no
 // guessed model, no percentages, no tokens. A plain shell shows its folder, program and running time.
 import { useEffect, useState } from "react";
-import { getStore } from "../state/store";
+import { getStore, useStore } from "../state/store";
 import { t, type Key } from "../i18n";
 import { harness, harnessByName } from "../harness/registry";
 import { modelName } from "../runs/format";
@@ -20,10 +20,11 @@ import { useSessions } from "./sessions";
 /** What the harness's own files say about its conversation (`cli.title`): title, model, start. Re-read while the
  *  pane is shown, every `every` ms (a rename, a model switch, `/clear` moving to a new conversation). */
 export function useHarnessAbout(h: PaneHarness, cwd: string, every = 15_000): { title: string; model: string; started?: number } | null {
+  const supportsTitle = useStore().supports("cli.title");
   const [got, setGot] = useState<{ key: string; v: { title: string; model: string; started?: number } } | null>(null);
   const key = h.titled ? `${h.titled.agent}:${h.titled.session}` : "";
   useEffect(() => {
-    if (!h.titled) return;
+    if (!h.titled || !supportsTitle) return;
     const { agent, session } = h.titled;
     let live = true;
     const read = () =>
@@ -44,7 +45,7 @@ export function useHarnessAbout(h: PaneHarness, cwd: string, every = 15_000): { 
       clearInterval(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, cwd, every]);
+  }, [key, cwd, every, supportsTitle]);
   return got && got.key === key ? got.v : null;
 }
 
