@@ -34,9 +34,28 @@ class Host extends TauriHost {
   }
 }
 
+class HomeHost extends TauriHost {
+  commands: string[] = [];
+  protected override async core() {
+    const invoke = async (cmd: string) => {
+      this.commands.push(cmd);
+      return "/home/you";
+    };
+    return { invoke, Channel: class {} } as unknown as Awaited<ReturnType<TauriHost["core"]>>;
+  }
+}
+
 /** The end of this task and of everything it queued. */
 const task = () => new Promise<void>((r) => setTimeout(r, 0));
 const total = (sent: Sent[], id: number) => sent.filter((s) => s.id === id).reduce((n, s) => n + s.bytes, 0);
+
+describe("TauriHost.home", () => {
+  it("gets the home folder from the desktop bridge", async () => {
+    const host = new HomeHost();
+    expect(await host.home()).toBe("/home/you");
+    expect(host.commands).toEqual(["user_home_path"]);
+  });
+});
 
 describe("TauriHost.ack", () => {
   it("sends one acknowledgement for everything one session drew in the same task", async () => {

@@ -231,6 +231,11 @@ pub(crate) fn user_home() -> Result<PathBuf, String> {
         .ok_or_else(|| "no home folder".to_string())
 }
 
+#[tauri::command]
+fn user_home_path() -> Result<String, String> {
+    user_home().map(|home| home.to_string_lossy().into_owned())
+}
+
 /// The env a new session of `cli` starts with to use omher account `id` (`default` = the CLI's own home).
 /// SESSIONS calls this when it starts an agent with the account picked for new sessions.
 #[tauri::command]
@@ -1669,6 +1674,7 @@ pub fn run() {
             account_login_start,
             account_login_cancel,
             sessions_agents,
+            user_home_path,
             custom_agents_list,
             custom_agent_preview,
             custom_agent_bot_preview,

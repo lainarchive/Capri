@@ -209,8 +209,8 @@ export class TauriHost implements SessionHost {
     return invoke<AgentInfo[]>("sessions_agents");
   }
   async home() {
-    const { homeDir } = await import("@tauri-apps/api/path");
-    return homeDir();
+    const { invoke } = await this.core();
+    return invoke<string>("user_home_path");
   }
   async pickFolder(defaultPath: string) {
     const { open } = await import("@tauri-apps/plugin-dialog");
