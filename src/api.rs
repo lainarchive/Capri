@@ -4780,12 +4780,32 @@ fn graph_summary(text: &str) -> String {
     text.chars().take(600).collect()
 }
 
+fn merge_graph_comments(run: &mut GraphRun, stored: &GraphRun) {
+    for node in &mut run.nodes {
+        let Some(stored_node) = stored.nodes.iter().find(|candidate| candidate.id == node.id) else {
+            continue;
+        };
+        for comment in &stored_node.comments {
+            if !node.comments.iter().any(|existing| {
+                existing.author == comment.author
+                    && existing.text == comment.text
+                    && existing.at == comment.at
+            }) {
+                node.comments.push(comment.clone());
+            }
+        }
+        node.comments.sort_by_key(|comment| comment.at);
+    }
+}
+
 async fn save_graph(state: &AppState, run: &GraphRun) -> std::result::Result<(), String> {
     let mut stored = state.store.state.lock().await;
-    if let Some(existing) = stored.runs.iter_mut().find(|existing| existing.id == run.id) {
-        *existing = run.clone();
+    let mut updated = run.clone();
+    if let Some(index) = stored.runs.iter().position(|existing| existing.id == run.id) {
+        merge_graph_comments(&mut updated, &stored.runs[index]);
+        stored.runs[index] = updated;
     } else {
-        stored.runs.push(run.clone());
+        stored.runs.push(updated);
     }
     stored.runs.sort_by(|left, right| {
         right
@@ -4890,10 +4910,11 @@ async fn start_graph_node(
         node.child_thread_id = Some(child_id.clone());
     }
     run.updated = now_seconds();
-    let Some(existing) = stored.runs.iter_mut().find(|existing| existing.id == run.id) else {
+    let Some(run_index) = stored.runs.iter().position(|existing| existing.id == run.id) else {
         return Err("Graph run not found.".into());
     };
-    *existing = run.clone();
+    merge_graph_comments(run, &stored.runs[run_index]);
+    stored.runs[run_index] = run.clone();
     stored.threads.push(child);
     state
         .store
@@ -13122,6 +13143,85 @@ data: [DONE]
             .expect("finalized turn checkpoint");
         assert!(files.iter().any(|file| file["path"] == "graph.txt"));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn graph_saves_merge_comments_added_after_a_run_was_cloned() {
+        let data = tempfile::tempdir().expect("graph data");
+        let project = tempfile::tempdir().expect("graph project");
+        let store = Store::open(data.path()).await.expect("store");
+        let mut parent = Thread::new(
+            "Parent".into(),
+            Some(project.path().to_string_lossy().into_owned()),
+            Vec::new(),
+        );
+        parent.id = "parent".into();
+        parent.agent_id = Some("agent".into());
+        let now = now_seconds();
+        let node = GraphNode {
+            id: "node".into(),
+            label: "Build".into(),
+            prompt: "Build it".into(),
+            role: "build".into(),
+            state: "waiting".into(),
+            ..GraphNode::default()
+        };
+        let local = GraphRun {
+            id: "run".into(),
+            agent_id: "agent".into(),
+            thread_id: parent.id.clone(),
+            title: "Graph".into(),
+            goal: "Build".into(),
+            cwd: parent.project_dir.clone(),
+            check: None,
+            state: "running".into(),
+            nodes: vec![node],
+            started: now,
+            updated: now,
+            ended: None,
+        };
+        let mut stored_run = local.clone();
+        stored_run.nodes[0].comments.push(crate::store::GraphComment {
+            author: "User".into(),
+            text: "Please keep this.".into(),
+            at: now,
+        });
+        {
+            let mut stored = store.state.lock().await;
+            stored.threads.push(parent.clone());
+            stored.runs.push(stored_run);
+            store.save(&stored).await.expect("persist graph");
+        }
+        let state = AppState::test(store.clone());
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let mut local_run = local;
+        let child = start_graph_node(
+            &state,
+            &parent,
+            &mut local_run,
+            "node",
+            Mode::Build,
+            &sender,
+        )
+        .await
+        .expect("start graph node");
+        assert!(child.is_some());
+        {
+            let mut stored = store.state.lock().await;
+            stored.runs[0].nodes[0].comments.push(crate::store::GraphComment {
+                author: "User".into(),
+                text: "Added while it ran.".into(),
+                at: now.saturating_add(1),
+            });
+            store.save(&stored).await.expect("persist new comment");
+        }
+        local_run.nodes[0].summary = Some("Completed.".into());
+        save_graph(&state, &local_run).await.expect("save graph");
+        let stored = store.state.lock().await;
+        let comments = &stored.runs[0].nodes[0].comments;
+        assert_eq!(comments.len(), 2);
+        assert!(comments.iter().any(|comment| comment.text == "Please keep this."));
+        assert!(comments.iter().any(|comment| comment.text == "Added while it ran."));
     }
 
     #[tokio::test]
