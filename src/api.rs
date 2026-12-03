@@ -6575,11 +6575,33 @@ async fn execute_agent_tool(
                         )
                     } else if matches!(tool, BuiltinTool::PlanGraph) {
                         execution.tools_ran = true;
-                        run_plan_graph(state, thread, &call.arguments, sender, cancellation)
+                        let graph_state = (*state).clone();
+                        let graph_thread = (*thread).clone();
+                        let graph_args = call.arguments.clone();
+                        let graph_sender = (*sender).clone();
+                        let graph_cancellation = (*cancellation).clone();
+                        tokio::spawn(async move {
+                            run_plan_graph(
+                                &graph_state,
+                                &graph_thread,
+                                &graph_args,
+                                &graph_sender,
+                                &graph_cancellation,
+                            )
+                            .await
+                        })
                             .await
                             .map_or_else(
-                                |output| mcp::ToolResult { ok: false, output },
-                                |output| mcp::ToolResult { ok: true, output },
+                                |_| mcp::ToolResult {
+                                    ok: false,
+                                    output: "Graph executor task failed.".into(),
+                                },
+                                |result| {
+                                    result.map_or_else(
+                                        |output| mcp::ToolResult { ok: false, output },
+                                        |output| mcp::ToolResult { ok: true, output },
+                                    )
+                                },
                             )
                     } else if matches!(tool, BuiltinTool::LoadSkill) {
                         let name = call
@@ -13358,6 +13380,107 @@ data: [DONE]
             run.nodes[0].attempts.last().map(|attempt| attempt.outcome.as_str()),
             Some("cancelled")
         );
+        drop(stored);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn graph_executor_persists_cancellation_after_caller_is_dropped() {
+        let directory = tempfile::tempdir().expect("graph data");
+        let (state, mut parent, server, active, _) = delegation_test_state(
+            directory.path(),
+            std::time::Duration::from_secs(5),
+            "VERDICT: PASS",
+        )
+        .await;
+        parent.autonomy = Autonomy::High;
+        parent.auto_approve = true;
+        let thread_id = parent.id.clone();
+        {
+            let mut stored = state.store.state.lock().await;
+            let thread = stored
+                .threads
+                .iter_mut()
+                .find(|thread| thread.id == thread_id)
+                .expect("parent thread");
+            thread.autonomy = Autonomy::High;
+            thread.auto_approve = true;
+        }
+        let provider = {
+            let stored = state.store.state.lock().await;
+            stored
+                .providers
+                .iter()
+                .find(|provider| provider.id == "mock")
+                .expect("mock provider")
+                .clone()
+        };
+        let mut notes = Vec::new();
+        let toolset = agent_toolset(
+            &state,
+            parent.project_dir.as_deref(),
+            Mode::Build,
+            &mut notes,
+        )
+        .await;
+        let call = provider::ToolCall {
+            id: "graph-call".into(),
+            name: "plan_graph".into(),
+            arguments: json!({
+                "title":"Cancelled",
+                "goal":"Cancel an active graph",
+                "nodes":[{"id":"a","label":"A","prompt":"Build A","deps":[]}]
+            }),
+        };
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let cancellation = CancellationToken::new();
+        let task_cancellation = cancellation.clone();
+        let task_state = state.clone();
+        let task = tokio::spawn(async move {
+            let context = AgentToolContext {
+                state: &task_state,
+                thread: &parent,
+                provider: &provider,
+                toolset: &toolset,
+                sender: &sender,
+                cancellation: &task_cancellation,
+            };
+            execute_agent_tool(&context, &call, &mut AgentToolRunState::default()).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while active.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("graph child provider request started");
+        cancellation.cancel();
+        task.abort();
+        assert!(task.await.is_err());
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let stored = state.store.state.lock().await;
+                if stored.runs.iter().any(|run| {
+                    run.thread_id == thread_id
+                        && run.state == "cancelled"
+                        && run.nodes.iter().all(|node| node.state != "running")
+                }) {
+                    break;
+                }
+                drop(stored);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("detached graph saved cancellation");
+        let stored = state.store.state.lock().await;
+        let run = stored
+            .runs
+            .iter()
+            .find(|run| run.thread_id == thread_id)
+            .expect("persisted graph run");
+        assert_eq!(run.state, "cancelled");
+        assert!(run.nodes.iter().all(|node| node.state != "running"));
         drop(stored);
         server.abort();
     }
