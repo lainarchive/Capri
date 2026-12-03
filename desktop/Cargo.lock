@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "capri-desktop"
-version = "4.0.2"
+version = "4.1.0"
 dependencies = [
  "anyhow",
  "axum",
