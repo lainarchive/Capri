@@ -931,9 +931,11 @@ export interface OpMap {
   "bots.platforms": { params: { fresh?: boolean }; result: PlatformsRead };
   /** OMH's bot templates for Add bot's gallery: rule 43's `omh` runner, its `bot_templates` read (BOUNDARY rule 44). */
   "bots.templates": { params: Record<string, never>; result: BotTemplates };
-  /** Add bot › Create: Hermes' own `hermes -p default profile create <name> --no-alias [--isolated-auth]
-   *  [--description <role>]` on this computer (BOUNDARY rule 44). */
-  "bots.create": { params: { name: string; description?: string; isolated_auth?: boolean }; result: BotCreate };
+  /** Add bot › Create: Hermes' own profile command where available, or a native Capri agent. */
+  "bots.create": {
+    params: { name: string; description?: string; system_prompt?: string; isolated_auth?: boolean };
+    result: BotCreate;
+  };
   /** Delete bot: Hermes' own `hermes -p default profile delete -y <name>` on this computer, only with `confirm` the
    *  name the person typed (BOUNDARY rule 76). */
   "bots.delete": { params: { bot: string; confirm: string }; result: BotDelete };

@@ -1203,8 +1203,10 @@ async fn dispatch(
                 id: Uuid::new_v4().to_string(),
                 name: name.trim().to_owned(),
                 system_prompt: request
-                    .get("description")
+                    .get("system_prompt")
                     .and_then(Value::as_str)
+                    .filter(|prompt| !prompt.trim().is_empty())
+                    .or_else(|| request.get("description").and_then(Value::as_str))
                     .unwrap_or("")
                     .to_owned(),
                 avatar_rev: None,
@@ -4449,6 +4451,32 @@ mod tests {
             "chat.steer" => steer(state, runtime, outgoing, request).await,
             _ => dispatch(state, runtime, outgoing, op, request).await,
         }
+    }
+
+    #[tokio::test]
+    async fn bots_create_stores_the_selected_system_prompt() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let store = Store::open(directory.path()).await.expect("store");
+        let state = AppState::test(store.clone());
+        let runtime = BridgeRuntime::default();
+        let (outgoing, _events) = mpsc::unbounded_channel();
+        let result = dispatch(
+            &state,
+            &runtime,
+            &outgoing,
+            "bots.create",
+            &json!({
+                "name":"researcher",
+                "description":"Research a topic",
+                "system_prompt":"Research using reliable sources."
+            }),
+        )
+        .await
+        .expect("create bot");
+        let id = result["bot"].as_str().expect("created id");
+        let stored = store.state.lock().await;
+        let agent = stored.agents.iter().find(|agent| agent.id == id).expect("created agent");
+        assert_eq!(agent.system_prompt, "Research using reliable sources.");
     }
 
     #[tokio::test]
