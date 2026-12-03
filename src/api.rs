@@ -5614,6 +5614,16 @@ async fn run_plan_graph(
                     break;
                 }
                 let repair_id = graph_internal_id(&run, "repair", repair_round + 1);
+                let repair_target = run
+                    .nodes
+                    .iter()
+                    .find(|node| {
+                        node.role == "build"
+                            && matches!(node.state.as_str(), "failed" | "blocked")
+                    })
+                    .map_or_else(|| verify_id.clone(), |node| node.id.clone());
+                let mut repair_deps = all_build_ids.clone();
+                repair_deps.push(verify_id.clone());
                 let repair_prompt = format!(
                     "Repair the task graph after verification failed.\n\nGoal:\n{}\n\nVerifier failure:\n{}\n\nNode summaries:\n{}\n\nMake the changes needed to satisfy the goal. Do not claim success; the graph will be verified again.",
                     run.goal, reason, node_summaries
@@ -5622,10 +5632,10 @@ async fn run_plan_graph(
                     id: repair_id.clone(),
                     label: format!("Repair {}", repair_round + 1),
                     prompt: repair_prompt.clone(),
-                    deps: all_build_ids.clone(),
+                    deps: repair_deps,
                     lane: Some("deep".into()),
                     role: "repair".into(),
-                    repair_of: Some(verify_id.clone()),
+                    repair_of: Some(repair_target),
                     state: "waiting".into(),
                     ..GraphNode::default()
                 });
@@ -5650,10 +5660,7 @@ async fn run_plan_graph(
         save_graph(state, &run).await?;
         return graph_tool_result(&run, Some("CANCELLED".into()));
     }
-    let build_failed = run.nodes.iter().any(|node| {
-        node.role == "build" && matches!(node.state.as_str(), "failed" | "blocked")
-    });
-    run.state = if verdict == "PASS" && !build_failed {
+    run.state = if verdict == "PASS" {
         "done".into()
     } else {
         "failed".into()
@@ -12616,8 +12623,28 @@ data: [DONE]
         Arc<AtomicUsize>,
         Arc<AtomicUsize>,
     ) {
+        delegation_test_state_with_verification_responses(
+            directory,
+            delay,
+            vec![verify_response],
+        )
+        .await
+    }
+
+    async fn delegation_test_state_with_verification_responses(
+        directory: &std::path::Path,
+        delay: std::time::Duration,
+        verify_responses: Vec<&'static str>,
+    ) -> (
+        AppState,
+        Thread,
+        tokio::task::JoinHandle<()>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+    ) {
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
+        let verification_requests = Arc::new(AtomicUsize::new(0));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("fake provider listener");
@@ -12627,10 +12654,14 @@ data: [DONE]
             post({
                 let active = Arc::clone(&active);
                 let peak = Arc::clone(&peak);
+                let verification_requests = Arc::clone(&verification_requests);
+                let verify_responses = verify_responses.clone();
                 move |Json(body): Json<Value>| {
                     let current = active.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(current, Ordering::SeqCst);
                     let active = Arc::clone(&active);
+                    let verification_requests = Arc::clone(&verification_requests);
+                    let verify_responses = verify_responses.clone();
                     let verifying = body
                         .pointer("/messages")
                         .and_then(Value::as_array)
@@ -12638,7 +12669,16 @@ data: [DONE]
                             message.get("content").and_then(Value::as_str)
                                 .is_some_and(|content| content.contains("Assess whether the goal is satisfied"))
                         }));
-                    let content = if verifying { verify_response } else { "child reply" };
+                    let content = if verifying {
+                        let index = verification_requests.fetch_add(1, Ordering::SeqCst);
+                        verify_responses
+                            .get(index)
+                            .copied()
+                            .or_else(|| verify_responses.last().copied())
+                            .unwrap_or("VERDICT: PASS")
+                    } else {
+                        "child reply"
+                    };
                     async move {
                         tokio::time::sleep(delay).await;
                         active.fetch_sub(1, Ordering::SeqCst);
@@ -12901,6 +12941,58 @@ data: [DONE]
                 .count(),
             2
         );
+        drop(stored);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn graph_run_finishes_when_repair_passes_after_a_build_failure() {
+        let directory = tempfile::tempdir().expect("graph data");
+        let (state, parent, server, _, _) =
+            delegation_test_state_with_verification_responses(
+                directory.path(),
+                std::time::Duration::from_millis(1),
+                vec!["VERDICT: FAIL: build needs repair", "VERDICT: PASS"],
+            )
+            .await;
+        state.store.state.lock().await.lanes.insert(
+            "quick".into(),
+            vec![RouteEntry {
+                provider_id: "missing".into(),
+                model: "missing".into(),
+            }],
+        );
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let request = json!({
+            "title":"Graph",
+            "goal":"Repair the failed build",
+            "nodes":[{"id":"build","label":"Build","prompt":"Build it","deps":[],"lane":"quick"}]
+        });
+        let result = run_plan_graph(
+            &state,
+            &parent,
+            &request,
+            &sender,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("graph result");
+        let result: Value = serde_json::from_str(&result).expect("graph JSON");
+        assert_eq!(result["state"], "done");
+        assert_eq!(result["verdict"], "PASS");
+        let stored = state.store.state.lock().await;
+        let run = stored.runs.first().expect("persisted graph");
+        let build = run.nodes.iter().find(|node| node.id == "build").expect("build node");
+        assert_eq!(build.state, "failed");
+        let repair = run.nodes.iter().find(|node| node.role == "repair").expect("repair node");
+        assert_eq!(repair.state, "done");
+        assert_eq!(repair.repair_of.as_deref(), Some("build"));
+        let failed_verify = run
+            .nodes
+            .iter()
+            .find(|node| node.role == "verify" && node.state == "failed")
+            .expect("failed verifier");
+        assert!(repair.deps.contains(&failed_verify.id));
         drop(stored);
         server.abort();
     }
