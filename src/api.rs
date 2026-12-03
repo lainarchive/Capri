@@ -4795,6 +4795,26 @@ fn merge_graph_state(run: &mut GraphRun, stored: &GraphRun) {
                 attempt.turn_id.clone_from(&stored_attempt.turn_id);
             }
         }
+        if node.state == "running"
+            && stored_node.state == "blocked"
+            && stored_node
+                .summary
+                .as_deref()
+                .is_some_and(|summary| summary.starts_with("Needs you:"))
+        {
+            node.state.clone_from(&stored_node.state);
+            node.summary.clone_from(&stored_node.summary);
+            for stored_attempt in &stored_node.attempts {
+                if let Some(attempt) = node
+                    .attempts
+                    .iter_mut()
+                    .find(|attempt| attempt.n == stored_attempt.n)
+                {
+                    attempt.outcome.clone_from(&stored_attempt.outcome);
+                    attempt.reason.clone_from(&stored_attempt.reason);
+                }
+            }
+        }
         for comment in &stored_node.comments {
             if !node.comments.iter().any(|existing| {
                 existing.author == comment.author
@@ -13393,6 +13413,72 @@ data: [DONE]
         assert_eq!(comments.len(), 2);
         assert!(comments.iter().any(|comment| comment.text == "Please keep this."));
         assert!(comments.iter().any(|comment| comment.text == "Added while it ran."));
+    }
+
+    #[tokio::test]
+    async fn graph_sibling_save_preserves_a_waiting_node() {
+        let directory = tempfile::tempdir().expect("graph data");
+        let store = Store::open(directory.path()).await.expect("store");
+        let now = now_seconds();
+        let waiting_summary = "Needs you: Which greeting?";
+        let mut run = GraphRun {
+            id: "run".into(),
+            agent_id: "agent".into(),
+            thread_id: "parent".into(),
+            title: "Graph".into(),
+            goal: "Answer a question".into(),
+            state: "running".into(),
+            started: now,
+            updated: now,
+            nodes: vec![
+                GraphNode {
+                    id: "waiting".into(),
+                    state: "blocked".into(),
+                    summary: Some(waiting_summary.into()),
+                    attempts: vec![GraphAttempt {
+                        n: 1,
+                        outcome: "blocked".into(),
+                        reason: Some(waiting_summary.into()),
+                        turn_id: Some("graph-turn".into()),
+                        ..GraphAttempt::default()
+                    }],
+                    ..GraphNode::default()
+                },
+                GraphNode {
+                    id: "sibling".into(),
+                    state: "running".into(),
+                    attempts: vec![GraphAttempt {
+                        n: 1,
+                        outcome: "open".into(),
+                        ..GraphAttempt::default()
+                    }],
+                    ..GraphNode::default()
+                },
+            ],
+            ..GraphRun::default()
+        };
+        {
+            let mut stored = store.state.lock().await;
+            stored.runs.push(run.clone());
+            store.save(&stored).await.expect("persist graph");
+        }
+        run.nodes[0].state = "running".into();
+        run.nodes[0].summary = None;
+        run.nodes[0].attempts[0].outcome = "open".into();
+        run.nodes[0].attempts[0].reason = None;
+        run.nodes[0].attempts[0].turn_id = None;
+        run.nodes[1].state = "done".into();
+        save_graph(&AppState::test(store.clone()), &run)
+            .await
+            .expect("save sibling");
+        let stored = store.state.lock().await;
+        let waiting = &stored.runs[0].nodes[0];
+        assert_eq!(waiting.state, "blocked");
+        assert_eq!(waiting.summary.as_deref(), Some(waiting_summary));
+        assert_eq!(waiting.attempts[0].outcome, "blocked");
+        assert_eq!(waiting.attempts[0].reason.as_deref(), Some(waiting_summary));
+        assert_eq!(waiting.attempts[0].turn_id.as_deref(), Some("graph-turn"));
+        assert_eq!(stored.runs[0].nodes[1].state, "done");
     }
 
     #[tokio::test]
