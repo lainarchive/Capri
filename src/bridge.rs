@@ -1145,7 +1145,7 @@ async fn dispatch(
                 "bots":[{"name":bot,"display_name":agent.name}]
             }))
         }
-        "bots.restart" => bots_restart(state, runtime, outgoing, request).await,
+        "bots.restart" => bots_restart(state, outgoing, request).await,
         "bots.info" => {
             let agent = find_agent(&state.store, bot_param(request)?).await?;
             Ok(json!({
@@ -2661,25 +2661,24 @@ async fn bots_list(
 
 async fn bots_restart(
     state: &AppState,
-    runtime: &BridgeRuntime,
     outgoing: &mpsc::UnboundedSender<Message>,
     request: &Value,
 ) -> Result<Value, BridgeError> {
     let bot = bot_param(request)?;
     let agent = find_agent(&state.store, bot.clone()).await?;
-    let active = runtime.inner.lock().await.active.clone();
-    let active_threads = {
+    let bot_threads = {
         let stored = state.store.state.lock().await;
         stored
             .threads
             .iter()
-            .filter(|thread| {
-                thread.agent_id.as_deref() == Some(agent.id.as_str())
-                    && active.contains(&thread.id)
-            })
+            .filter(|thread| thread.agent_id.as_deref() == Some(agent.id.as_str()))
             .map(|thread| (thread.id.clone(), thread.title.clone()))
             .collect::<Vec<_>>()
     };
+    let active_threads = bot_threads
+        .into_iter()
+        .filter(|(thread_id, _)| crate::api::thread_running(state, thread_id))
+        .collect::<Vec<_>>();
     if !active_threads.is_empty()
         && request.get("interrupt").and_then(Value::as_bool) != Some(true)
     {
@@ -2691,12 +2690,6 @@ async fn bots_restart(
         }));
     }
     if !active_threads.is_empty() {
-        {
-            let mut inner = runtime.inner.lock().await;
-            for (thread_id, _) in &active_threads {
-                inner.queued.remove(thread_id);
-            }
-        }
         for (thread_id, _) in &active_threads {
             chat_interrupt(state, &json!({"bot":bot,"session":thread_id})).await?;
         }
@@ -4626,21 +4619,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restart_refuses_active_threads_without_cancelling_or_clearing_queue() {
+    async fn restart_refuses_active_threads_without_cancelling() {
         let data = tempfile::tempdir().expect("data directory");
         let project = tempfile::tempdir().expect("project directory");
         let (state, runtime, outgoing, _output, running, server) =
             start_active_chat(data.path(), project.path()).await;
-        runtime.inner.lock().await.queued.insert(
-            "thread".into(),
-            VecDeque::from([QueuedMessage {
-                id: "queued".into(),
-                bot: "bot".into(),
-                text: "later".into(),
-                attachments: Vec::new(),
-                images: Vec::new(),
-            }]),
-        );
 
         let result = dispatch(
             &state,
@@ -4659,14 +4642,9 @@ mod tests {
                 "work":[{"kind":"chat","name":"Bot Chat","secs":null,"bot":"bot"}]
             })
         );
-        {
-            let inner = runtime.inner.lock().await;
-            assert!(inner.active.contains("thread"));
-            assert_eq!(inner.queued["thread"].len(), 1);
-        }
+        assert!(runtime.inner.lock().await.active.contains("thread"));
         assert!(!running.is_finished());
 
-        runtime.inner.lock().await.queued.remove("thread");
         dispatch(
             &state,
             &runtime,
@@ -4689,16 +4667,6 @@ mod tests {
         let project = tempfile::tempdir().expect("project directory");
         let (state, runtime, outgoing, mut output, running, server) =
             start_active_chat(data.path(), project.path()).await;
-        runtime.inner.lock().await.queued.insert(
-            "thread".into(),
-            VecDeque::from([QueuedMessage {
-                id: "queued".into(),
-                bot: "bot".into(),
-                text: "later".into(),
-                attachments: Vec::new(),
-                images: Vec::new(),
-            }]),
-        );
 
         let result = dispatch(
             &state,
@@ -4717,7 +4685,6 @@ mod tests {
         {
             let inner = runtime.inner.lock().await;
             assert!(!inner.active.contains("thread"));
-            assert!(!inner.queued.contains_key("thread"));
         }
         let events = std::iter::from_fn(|| output.try_recv().ok())
             .filter_map(|message| match message {
@@ -4738,6 +4705,50 @@ mod tests {
                 .iter()
                 .any(|event| event == &json!({"event":"bot.restarted","bot":"bot","ok":true}))
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn restart_sees_turns_started_from_another_socket() {
+        let data = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let (state, runtime, outgoing, _output, running, server) =
+            start_active_chat(data.path(), project.path()).await;
+        let other_runtime = BridgeRuntime::default();
+        assert!(runtime.inner.lock().await.active.contains("thread"));
+
+        let refused = dispatch(
+            &state,
+            &other_runtime,
+            &outgoing,
+            "bots.restart",
+            &json!({"bot":"bot"}),
+        )
+        .await
+        .expect("restart refusal");
+        assert_eq!(
+            refused,
+            json!({
+                "outcome":"refused",
+                "work":[{"kind":"chat","name":"Bot Chat","secs":null,"bot":"bot"}]
+            })
+        );
+        assert!(!running.is_finished());
+
+        let restarted = dispatch(
+            &state,
+            &other_runtime,
+            &outgoing,
+            "bots.restart",
+            &json!({"bot":"bot","interrupt":true}),
+        )
+        .await
+        .expect("restart with interruption");
+        assert_eq!(restarted, json!({"outcome":"ok","bots":["bot"]}));
+        timeout(Duration::from_secs(5), running)
+            .await
+            .expect("interrupted turn finishes")
+            .expect("turn task");
         server.abort();
     }
 
