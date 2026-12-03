@@ -5391,7 +5391,17 @@ async fn run_plan_graph(
         if cancellation.is_cancelled() {
             continue;
         }
-        match graph_verdict(&result.answer) {
+        let verification = if check_ok {
+            graph_verdict(&result.answer)
+        } else {
+            let first_lines = check_output.lines().take(3).collect::<Vec<_>>().join("\n");
+            let detail = graph_summary(&first_lines);
+            Err(format!(
+                "check command failed: {}",
+                if detail.is_empty() { "No output." } else { &detail }
+            ))
+        };
+        match verification {
             Ok(()) => {
                 verdict = "PASS".into();
                 if let Some(node) = run.nodes.iter_mut().find(|node| node.id == verify_id) {
@@ -5404,7 +5414,7 @@ async fn run_plan_graph(
                 verdict = format!("FAIL: {reason}");
                 if let Some(node) = run.nodes.iter_mut().find(|node| node.id == verify_id) {
                     node.state = "failed".into();
-                    node.summary = Some(graph_summary(&result.answer));
+                    node.summary = Some(graph_summary(&reason));
                     if let Some(attempt) = node.attempts.last_mut() {
                         attempt.outcome = "failed".into();
                         attempt.reason = Some(graph_summary(&reason));
@@ -12716,6 +12726,52 @@ data: [DONE]
     }
 
     #[tokio::test]
+    async fn graph_failed_check_overrides_a_verifier_pass_and_repairs() {
+        let directory = tempfile::tempdir().expect("graph data");
+        let (state, parent, server, _, _) = delegation_test_state(
+            directory.path(),
+            std::time::Duration::from_millis(1),
+            "VERDICT: PASS",
+        )
+        .await;
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let request = json!({
+            "title":"Graph",
+            "goal":"Check the project",
+            "check":"git status --porcelain",
+            "nodes":[{"id":"build","label":"Build","prompt":"Build it","deps":[]}]
+        });
+        let result = run_plan_graph(&state, &parent, &request, &sender, &CancellationToken::new())
+            .await
+            .expect("graph result");
+        let result: Value = serde_json::from_str(&result).expect("graph JSON");
+        assert_eq!(result["state"], "failed");
+        assert!(
+            result["verdict"]
+                .as_str()
+                .is_some_and(|verdict| verdict.starts_with("FAIL: check command failed:"))
+        );
+        let stored = state.store.state.lock().await;
+        let run = stored.runs.first().expect("persisted graph");
+        assert_eq!(run.nodes.iter().filter(|node| node.role == "repair").count(), 2);
+        assert!(
+            run.nodes
+                .iter()
+                .filter(|node| node.role == "verify")
+                .all(|node| {
+                    node.state == "failed"
+                        && node
+                            .attempts
+                            .last()
+                            .and_then(|attempt| attempt.reason.as_deref())
+                            .is_some_and(|reason| reason.starts_with("check command failed:"))
+                })
+        );
+        drop(stored);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn graph_cancellation_marks_open_nodes_cancelled() {
         let directory = tempfile::tempdir().expect("graph data");
         let (state, parent, server, active, _) = delegation_test_state(
@@ -12751,7 +12807,7 @@ data: [DONE]
         assert_eq!(result["state"], "cancelled");
         let stored = state.store.state.lock().await;
         let run = stored.runs.first().expect("persisted cancelled graph");
-        assert_eq!(run.state, "cancelled");
+                assert_eq!(run.state, "cancelled");
         assert_eq!(run.nodes[0].state, "cancelled");
         assert_eq!(
             run.nodes[0].attempts.last().map(|attempt| attempt.outcome.as_str()),
