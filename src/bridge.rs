@@ -1849,18 +1849,31 @@ async fn graph_node_session(state: &AppState, request: &Value) -> Result<Value, 
     let last_assistant = thread.messages.iter().rev().find(|message| message.role == "assistant");
     let answer = last_assistant.map_or("", |message| message.content.as_str());
     let mut steps = Vec::new();
+    let mut items = Vec::new();
     for message in &thread.messages {
-        for tool in &message.tools {
-            let input = match serde_json::to_string(&tool.args) {
-                Ok(input) => input,
-                Err(_) => "{}".into(),
-            };
-            steps.push(json!({
-                "tool":tool.name,
-                "input":input,
-                "result":tool.output,
-                "ok":tool.ok
-            }));
+        let ts = message.created_at as f64 / 1_000.0;
+        if message.role == "user" {
+            items.push(json!({"type":"user","text":message.content,"ts":ts}));
+        } else if message.role == "assistant" {
+            for tool in &message.tools {
+                let input = match serde_json::to_string(&tool.args) {
+                    Ok(input) => input,
+                    Err(_) => "{}".into(),
+                };
+                let mut step = json!({
+                    "tool":tool.name,
+                    "input":input,
+                    "result":tool.output,
+                    "ok":tool.ok
+                });
+                steps.push(step.clone());
+                step["type"] = json!("step");
+                step["ts"] = json!(ts);
+                items.push(step);
+            }
+            if !message.content.is_empty() {
+                items.push(json!({"type":"assistant","text":message.content,"ts":ts}));
+            }
         }
     }
     let mut session = json!({
@@ -1869,7 +1882,7 @@ async fn graph_node_session(state: &AppState, request: &Value) -> Result<Value, 
         "steps":steps,
         "answer":answer,
         "children":[],
-        "items":[],
+        "items":items,
         "title":thread.title,
         "cwd":thread.project_dir,
         "started":thread.created_at as f64 / 1000.0,
@@ -5088,6 +5101,118 @@ mod tests {
         .await
         .expect_err("graph child undo refused");
         assert_eq!(error.1, "Undo the parent turn instead");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn graph_node_session_returns_chat_items_for_the_child_thread() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let (state, server) = mock_chat_state(directory.path(), project.path(), Vec::new()).await;
+        let mut child = Thread::new(
+            "Node: Build".into(),
+            Some(project.path().to_string_lossy().into_owned()),
+            Vec::new(),
+        );
+        child.id = "child".into();
+        child.agent_id = Some("bot".into());
+        child.parent_thread_id = Some("thread".into());
+        child.messages = vec![
+            crate::store::ChatMessage {
+                id: "user".into(),
+                role: "user".into(),
+                content: "Create hello.py".into(),
+                provider_id: None,
+                provider_name: None,
+                model: None,
+                duration_ms: None,
+                notes: Vec::new(),
+                auto: false,
+                tools: Vec::new(),
+                usage: None,
+                attachments: Vec::new(),
+                images: Vec::new(),
+                changes: Vec::new(),
+                kind: None,
+                created_at: 1_000,
+            },
+            crate::store::ChatMessage {
+                id: "assistant".into(),
+                role: "assistant".into(),
+                content: "The file is ready.".into(),
+                provider_id: Some("mock".into()),
+                provider_name: Some("Mock".into()),
+                model: Some("m".into()),
+                duration_ms: None,
+                notes: Vec::new(),
+                auto: false,
+                tools: vec![crate::store::ToolRun {
+                    id: "write".into(),
+                    name: "write_file".into(),
+                    args: json!({"path":"hello.py"}),
+                    ok: true,
+                    output: "Wrote hello.py".into(),
+                }],
+                usage: None,
+                attachments: Vec::new(),
+                images: Vec::new(),
+                changes: Vec::new(),
+                kind: None,
+                created_at: 2_000,
+            },
+        ];
+        {
+            let mut stored = state.store.state.lock().await;
+            stored.threads.push(child);
+            stored.runs.push(GraphRun {
+                id: "run".into(),
+                agent_id: "bot".into(),
+                thread_id: "thread".into(),
+                title: "Graph".into(),
+                goal: "Create a file".into(),
+                cwd: Some(project.path().to_string_lossy().into_owned()),
+                check: None,
+                state: "done".into(),
+                nodes: vec![GraphNode {
+                    id: "build".into(),
+                    label: "Build".into(),
+                    prompt: "Create hello.py".into(),
+                    role: "build".into(),
+                    state: "done".into(),
+                    child_thread_id: Some("child".into()),
+                    ..GraphNode::default()
+                }],
+                started: 1,
+                updated: 2,
+                ended: Some(2),
+            });
+            state.store.save(&stored).await.expect("save graph");
+        }
+        let runtime = BridgeRuntime::default();
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let result = dispatch(
+            &state,
+            &runtime,
+            &sender,
+            "runs.node_session",
+            &json!({"bot":"Capri","run":"run","node":"build"}),
+        )
+        .await
+        .expect("node session");
+        let session = &result["session"];
+        assert_eq!(session["kind"], "capri");
+        assert_eq!(session["prompt"], "Create hello.py");
+        assert_eq!(session["answer"], "The file is ready.");
+        assert_eq!(session["items"][0]["type"], "user");
+        assert_eq!(session["items"][0]["ts"], 1.0);
+        assert_eq!(session["items"][1]["type"], "step");
+        assert_eq!(session["items"][1]["tool"], "write_file");
+        assert_eq!(session["items"][1]["input"], "{\"path\":\"hello.py\"}");
+        assert_eq!(session["items"][1]["result"], "Wrote hello.py");
+        assert_eq!(session["items"][1]["ok"], true);
+        assert_eq!(session["items"][2]["type"], "assistant");
+        assert_eq!(session["items"][2]["text"], "The file is ready.");
+        assert_eq!(session["steps"].as_array().map(Vec::len), Some(1));
         server.abort();
     }
 
