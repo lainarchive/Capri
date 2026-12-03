@@ -1,10 +1,11 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import DetailsPanel from "./Details.slot";
+import DetailsPanel, { shouldNormalizePanelTab } from "./Details.slot";
 import { threadKey } from "../threads/types";
 
 const mocks = vi.hoisted(() => ({
   state: {
+    supports: (op: string) => op !== "runs.list",
     ui: { thread: null as string | null, panelTab: "details", panelMax: false },
     chats: {} as Record<string, any>,
     elsewhere: { capri: [] },
@@ -73,5 +74,10 @@ describe("Details panel chat context", () => {
 
     expect(markup).toContain("thread todo");
     expect(markup).not.toContain("main chat todo");
+  });
+
+  it("does not normalize a saved unsupported tab while the panel is closed", () => {
+    expect(shouldNormalizePanelTab(false, "runs", "details")).toBe(false);
+    expect(shouldNormalizePanelTab(true, "runs", "details")).toBe(true);
   });
 });

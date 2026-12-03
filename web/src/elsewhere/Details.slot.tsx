@@ -37,6 +37,10 @@ export const slot = "detailsPanel";
 
 const SHOW = 6;
 
+export function shouldNormalizePanelTab(open: boolean, tab: PanelTab, visibleTab: PanelTab): boolean {
+  return open && visibleTab !== tab;
+}
+
 export default function DetailsPanel({ bot, open, onClose }: SlotProps["detailsPanel"]) {
   const s = useStore();
   const tab = s.ui.panelTab;
@@ -44,8 +48,8 @@ export default function DetailsPanel({ bot, open, onClose }: SlotProps["detailsP
   const [diffPath, setDiffPath] = useState<string | null>(null);
   useEffect(() => setDiffPath(null), [bot.name]);
   useEffect(() => {
-    if (visibleTab !== tab) s.setPanelTab("details");
-  }, [s, tab, visibleTab]);
+    if (shouldNormalizePanelTab(open, tab, visibleTab)) s.setPanelTab("details");
+  }, [open, s, tab, visibleTab]);
   const row = useRef<HTMLDivElement>(null);
   usePanelRowSweep(() => row.current, s.ui.panelMax);
   // Needs you is a tab only while a question waits (or while it is the one open)
