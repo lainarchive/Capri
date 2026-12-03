@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseGoalCommand } from "./goal";
+import { parseDagCommand, parseGoalCommand } from "./goal";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ThreadGoalBanner } from "./ThreadGoalBanner";
 import { initialState, reduce, type Action } from "../state/store";
@@ -38,5 +38,18 @@ describe("parseGoalCommand", () => {
     expect(html).toContain("turn 3/20");
     expect(html).toContain("tests failed");
     expect(html).toContain("Stop goal");
+  });
+});
+
+describe("parseDagCommand", () => {
+  it("parses a task graph goal", () => {
+    expect(parseDagCommand("/dag Ship the landing page")).toBe("Ship the landing page");
+    expect(parseDagCommand("/DAG Fix it\nwith tests")).toBe("Fix it\nwith tests");
+  });
+
+  it("does not consume other slash commands or an empty goal", () => {
+    expect(parseDagCommand("/dagger Build an app")).toBeNull();
+    expect(parseDagCommand("/goal Build an app")).toBeNull();
+    expect(parseDagCommand("/dag")).toBeNull();
   });
 });

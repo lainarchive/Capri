@@ -1,5 +1,5 @@
 // The bot's own runs, read once per bot and shared by the header's panel button and the Plans tab. They re-read by
-// themselves: every 3 s while one of them is live, right after a `delegate_task` step of the bot's chat starts or
+// themselves: every 3 s while one of them is live, right after a graph or delegation tool call starts or
 // ends, and at the end of its turn; never while the window is hidden. A run the bridge calls `stale` (running in
 // its record, but nothing changed for a day) is not live: no live dot, not counted. Read-only.
 import { useEffect, useSyncExternalStore } from "react";
@@ -9,7 +9,7 @@ import { getStore, onBridgeEvent } from "../state/store";
 
 /** How often the runs re-read while one is live (ms). */
 export const LIVE_POLL_MS = 3000;
-/** The window width from which a turn's first `delegate_task` opens the panel on Plans by itself. */
+/** The window width from which a turn's first graph or delegation opens the panel on Plans by itself. */
 export const AUTO_OPEN_MIN_WIDTH = 1100;
 
 export interface BotRuns {
@@ -79,7 +79,7 @@ function autoOpen(bot: string, dagRun: string | undefined) {
   // a fan-out with no dag: its run is the newest delegate run that started in this turn, once the bridge lists it
   void refreshRuns(bot).then(() => {
     const now = getStore().getState();
-    const run = entries.get(bot)?.runs?.find((r) => r.kind === "delegate" && r.started >= since);
+    const run = entries.get(bot)?.runs?.find((r) => (r.kind === "dag" || r.kind === "delegate") && r.started >= since);
     if (run && now.ui.panelOpen && now.ui.panelTab === "runs" && now.ui.runId === null) getStore().actions.openRun(run.id);
   });
 }
@@ -94,7 +94,10 @@ export function useRunsPoll(bot: string): void {
     void refreshRuns(bot);
     const off = onBridgeEvent((ev) => {
       if (ev.bot !== bot || ev.session) return;
-      if ((ev.event === "tool.start" || ev.event === "tool.end") && ev.name === "delegate_task") {
+      if (
+        (ev.event === "tool.start" || ev.event === "tool.end")
+        && ["delegate_task", "delegate", "plan_graph"].includes(ev.name)
+      ) {
         if (ev.event === "tool.start") autoOpen(bot, ev.dag?.[0]?.run);
         void refreshRuns(bot);
       } else if (ev.event === "turn.end") void refreshRuns(bot);

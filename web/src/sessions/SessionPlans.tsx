@@ -74,12 +74,14 @@ export async function readSessionRun(
   agent: CliAgent,
   cwd: string,
   since?: number,
+  cliSupported = true,
 ): Promise<{ id: string; summary: AgentRunSummary; detail: RunDetail } | null> {
   try {
     const detail = await a.runsGet("", runId);
     const { nodes, ...run } = detail.run;
     return { id: runId, summary: { ...run, counts: countsOf({ nodes }) }, detail };
   } catch {
+    if (!cliSupported) return null;
     const r = await a.runsCli({ agent, cwd, ...(since !== undefined ? { since } : {}) });
     const summary = r.runs.find((x) => x.id === runId);
     if (!summary) return null;
@@ -96,19 +98,20 @@ function useSessionRun(rec: SessionRec, working: number, moved: string) {
   const cwd = h.inShell ? (termActs.get(rec.id).cwd ?? rec.cwd) : rec.cwd;
   const [got, setGot] = useState<{ id: string; summary: AgentRunSummary; detail: RunDetail } | null>(null);
   const [n, setN] = useState(0);
+  const cliSupported = getStore().actions.supports("runs.cli");
   useEffect(() => {
     if (!runId || !h.runAgent) return;
     let live = true;
     const a = getStore().actions;
     // a conversation typed in a shell (or resumed there) can be older than the row: its own id finds it
     const since = h.inShell ? undefined : Math.floor(rec.startedAt / 1000) - 60;
-    readSessionRun(a, runId, h.runAgent, cwd, since)
+    readSessionRun(a, runId, h.runAgent, cwd, since, cliSupported)
       .then((r) => live && setGot(r))
       .catch(() => undefined);
     return () => {
       live = false;
     };
-  }, [runId, cwd, h.runAgent, h.inShell, rec.startedAt, n, moved]);
+  }, [runId, cwd, h.runAgent, h.inShell, rec.startedAt, n, moved, cliSupported]);
   // a shell's harness has no chat to say a subagent moved: its record is re-read while the pane is shown
   const poll = working > 0 || (h.inShell && !!runId);
   useEffect(() => {
@@ -252,7 +255,7 @@ function SplitMap({ rec }: { rec: SessionRec }) {
 export function SessionPanel({ onClose }: { onClose: () => void }) {
   const s = useStore();
   const ss = useSessions();
-  if (!s.supports("runs.list") || !s.supports("runs.get") || !s.supports("runs.cli")) return null;
+  if (!s.supports("runs.list") || !s.supports("runs.get")) return null;
   const rec = ss.list.find((r) => r.id === s.ui.session) ?? null;
   if (!rec) return null;
   const key = getSessions().chatKey(rec.id);

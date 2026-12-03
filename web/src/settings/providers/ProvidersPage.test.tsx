@@ -5,7 +5,32 @@ const { capriApi, reloadBots } = vi.hoisted(() => ({ capriApi: vi.fn(), reloadBo
 vi.mock("../../lib/capriApi", () => ({ capriApi }));
 vi.mock("../../state/store", () => ({ getStore: () => ({ actions: { reloadBots } }) }));
 
-import { OllamaCard, refreshBotsAfterProviderMutation } from "./ProvidersPage";
+import { ModelLanesCard, OllamaCard, refreshBotsAfterProviderMutation } from "./ProvidersPage";
+
+it("offers configured provider models and the thread model for each lane", () => {
+  const html = renderToStaticMarkup(
+    <ModelLanesCard
+      providers={[{
+        id: "provider-1",
+        kind: "openai",
+        name: "Fast",
+        enabled: true,
+        base_url: "https://example.test",
+        has_key: true,
+        models: ["small-model"],
+        prices: {},
+      }]}
+      lanes={{ quick: [{ provider_id: "provider-1", model: "small-model" }] }}
+      error=""
+      busy={false}
+      onChange={() => {}}
+    />,
+  );
+  expect(html).toContain("Model lanes");
+  expect(html).toContain("Thread&#x27;s model");
+  expect(html).toContain("Fast · small-model");
+  expect(html).toContain('aria-label="Quick model lane"');
+});
 
 describe("provider mutations", () => {
   beforeEach(() => reloadBots.mockReset());

@@ -158,12 +158,12 @@ export function ItemsView() {
           )}
         </div>
       </div>
-      {sel && bot && <ItemPage bot={bot.name} task={sel} onOpen={setSel} onChanged={() => void load()} onClose={() => setSel(null)} />}
+      {sel && bot && <ItemPage bot={bot.name} task={sel} canUnblock={s.supports("kanban.unblock")} onOpen={setSel} onChanged={() => void load()} onClose={() => setSel(null)} />}
     </div>
   );
 }
 
-function ItemPage({ bot, task, onOpen, onChanged, onClose }: { bot: string; task: string; onOpen: (id: string) => void; onChanged: () => void; onClose: () => void }) {
+function ItemPage({ bot, task, canUnblock, onOpen, onChanged, onClose }: { bot: string; task: string; canUnblock: boolean; onOpen: (id: string) => void; onChanged: () => void; onClose: () => void }) {
   const [d, setD] = useState<KanbanDetail | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [text, setText] = useState("");
@@ -236,7 +236,7 @@ function ItemPage({ bot, task, onOpen, onChanged, onClose }: { bot: string; task
               {d.status === "running" ? wait : t("items.waitsOn", { what: wait })}
             </div>
           )}
-          {d.status === "blocked" && (
+          {d.status === "blocked" && canUnblock && (
             <div className="tk-dr-acts">
               <button type="button" className="tk-btn primary it-primary" disabled={busy} onClick={() => void act(() => kanbanUnblock(bot, task))} data-testid="items-unblock">
                 {t("items.unblock")}

@@ -66,6 +66,12 @@ function useRuns(bot: string, n = 0) {
   useEffect(() => {
     let live = true;
     if (n > 0) void refreshRuns(bot);
+    if (!act().supports("runs.cli")) {
+      setCli({ bot, runs: [] });
+      return () => {
+        live = false;
+      };
+    }
     // the CLI list is extra: a bridge without `runs.cli` (or a failed read) leaves the bot's own runs showing
     act()
       .runsCli()
