@@ -2327,6 +2327,12 @@ async fn thread_list(
                 "thread":thread.id,
                 "title":thread.title,
                 "parent_thread_id":thread.parent_thread_id,
+                "graph_node":stored.runs.iter().any(|run| {
+                    run.agent_id == agent.id
+                        && run.nodes.iter().any(|node| {
+                            node.child_thread_id.as_deref() == Some(thread.id.as_str())
+                        })
+                }),
                 "cwd":thread.project_dir.as_deref().unwrap_or(""),
                 "started_at":thread.created_at as f64 / 1000.0,
                 "running":active.contains(&thread.id),
@@ -4603,6 +4609,13 @@ async fn undo_chat_turn(
         false,
     )
     .await?;
+    if state.store.state.lock().await.runs.iter().any(|run| {
+        run.nodes
+            .iter()
+            .any(|node| node.child_thread_id.as_deref() == Some(thread_id.as_str()))
+    }) {
+        return Err(("bad_request", "Undo the parent turn instead".into()));
+    }
     if runtime.inner.lock().await.active.contains(&thread_id) {
         return Err(("busy", "Stop the chat before undoing a turn.".into()));
     }
@@ -5024,6 +5037,58 @@ mod tests {
             agent.system_prompt,
             "Research using reliable sources.\n\nResearch a topic"
         );
+    }
+
+    #[tokio::test]
+    async fn graph_node_undo_is_refused_and_thread_is_marked() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let (state, server) = mock_chat_state(directory.path(), project.path(), Vec::new()).await;
+        {
+            let mut stored = state.store.state.lock().await;
+            let cwd = stored
+                .threads
+                .first()
+                .expect("child thread")
+                .project_dir
+                .clone();
+            let thread = stored.threads.first_mut().expect("child thread");
+            thread.title = "Node: Build".into();
+            thread.parent_thread_id = Some("parent".into());
+            stored.runs.push(GraphRun {
+                id: "run".into(),
+                agent_id: "bot".into(),
+                thread_id: "parent".into(),
+                title: "Graph".into(),
+                goal: "Build".into(),
+                cwd,
+                check: None,
+                state: "running".into(),
+                nodes: vec![GraphNode {
+                    id: "build".into(),
+                    child_thread_id: Some("thread".into()),
+                    ..GraphNode::default()
+                }],
+                started: 1,
+                updated: 1,
+                ended: None,
+            });
+            state.store.save(&stored).await.expect("save graph");
+        }
+        let runtime = BridgeRuntime::default();
+        let threads = thread_list(&state, &runtime, &json!({"bot":"Capri"}))
+            .await
+            .expect("thread list");
+        assert_eq!(threads["threads"][0]["graph_node"], true);
+        let error = undo_chat_turn(
+            &state,
+            &runtime,
+            &json!({"bot":"Capri","session":"thread"}),
+        )
+        .await
+        .expect_err("graph child undo refused");
+        assert_eq!(error.1, "Undo the parent turn instead");
+        server.abort();
     }
 
     #[tokio::test]

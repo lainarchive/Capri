@@ -7,6 +7,7 @@ import type { DiffFile, LostTurn, ThreadGoal } from "../lib/protocol";
 export interface ThreadRow {
   thread: string;
   parent_thread_id?: string | null;
+  graph_node?: boolean;
   /** Without the `omher · ` prefix; "" until the first message names it. */
   title: string;
   cwd: string;
