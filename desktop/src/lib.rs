@@ -1142,25 +1142,44 @@ async fn term_history_clear() -> Result<(), String> {
 #[tauri::command]
 async fn term_share_write(link: String, status: term_share::Status) -> Result<(), String> {
     let home = user_home()?;
-    tauri::async_runtime::spawn_blocking(move || term_share::write(&home, &link, &status))
+    let data_dir = term_share_data_dir()?;
+    tauri::async_runtime::spawn_blocking(move || term_share::write(&home, &data_dir, &link, &status))
         .await
         .map_err(|e| e.to_string())?
 }
 
+fn term_share_data_dir() -> Result<std::path::PathBuf, String> {
+    #[cfg(windows)]
+    {
+        let appdata = std::env::var_os("APPDATA")
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| "no per-user app-data folder".to_string())?;
+        if !appdata.is_absolute() {
+            return Err("the per-user app-data folder is not absolute".into());
+        }
+        Ok(appdata.join("Capri"))
+    }
+    #[cfg(not(windows))]
+    {
+        user_home()
+    }
+}
+
 #[tauri::command]
 async fn term_share_remove(link: String) -> Result<(), String> {
-    term_share::remove(&user_home()?, &link)
+    term_share::remove(&term_share_data_dir()?, &link)
 }
 
 #[tauri::command]
 async fn term_share_prune(keep: Vec<String>) -> Result<(), String> {
-    term_share::prune(&user_home()?, &keep)
+    term_share::prune(&term_share_data_dir()?, &keep)
 }
 
 #[tauri::command]
 async fn term_share_take(links: Vec<String>) -> Result<Vec<term_share::Request>, String> {
-    let home = user_home()?;
-    tauri::async_runtime::spawn_blocking(move || term_share::take(&home, &links).0)
+    let data_dir = term_share_data_dir()?;
+    tauri::async_runtime::spawn_blocking(move || term_share::take(&data_dir, &links).0)
         .await
         .map_err(|e| e.to_string())
 }

@@ -1,17 +1,19 @@
 //! What a bot may know of a TERMINALS session it holds a link to, and how it asks to type into one.
 //!
-//! While a TERMINALS session is listed, omher keeps one small status file for it:
-//! `<home>/.omher/terminals/<link id>.json`, owner-only (0600), in an owner-only folder (0700). It holds the session's
+//! While a TERMINALS session is listed, Capri keeps one small status file for it:
+//! `<home>/.omher/terminals/<link id>.json` on Unix and `%APPDATA%\\Capri\\terminals\\<link id>.json` on Windows. Unix
+//! files are owner-only (0600), in an owner-only folder (0700); Windows files inherit their per-user data folder's ACLs.
+//! It holds the session's
 //! title, its CLI, its folder (`~`-relative), its state (working, news, waiting, done, ended; news: it rang or reported done and the person has not looked yet), when it started, the last line
 //! it printed (one line, at most [`LINE_MAX`] characters, the row's second line) and when the file was written. Nothing
 //! else of the terminal is written there. The file goes when the session is closed, the files of sessions no longer
 //! listed go when omher starts, and every one goes when omher quits.
 //!
-//! Next to it sits the session's inbox, `<link id>.inbox/` (0700), made with the status file. A bot (the OMH tool
-//! `omh_omher_terminal`) asks to type a prompt by putting one JSON file there: `{"prompt", "from", "session"}`.
-//! omher reads an inbox file only when it is a plain file (never a link: it is opened without following one), owned by
-//! the user omher runs as, readable and writable by that user only (0600) and at most [`REQUEST_MAX`] bytes. Every
-//! file it looks at is removed, taken or refused. The prompt comes back with control characters and invisible format
+//! Next to it sits the session's inbox, `<link id>.inbox/`, made with the status file (0700 on Unix, inherited ACLs
+//! on Windows). A bot (the OMH tool `omh_omher_terminal`) asks to type a prompt by putting one JSON file there:
+//! `{"prompt", "from", "session"}`. Capri reads an inbox file only when it is a bounded plain file, never a link or
+//! reparse point; Unix also checks that it is owned by this user and mode 0600. Every file it looks at is removed,
+//! taken or refused. The prompt comes back with control characters and invisible format
 //! characters (bidirectional overrides, zero-width characters: rule 45's rule) taken out (a newline stays). Nothing here
 //! types anything: the page shows the request as a card, and only the person's Allow types it.
 //!
@@ -19,9 +21,7 @@
 //! id, an outcome (waiting, typed, pasted, denied, refused), a reason code and when, never the prompt's text. A value
 //! of another shape is left out, so a bot reads only those codes.
 //!
-//! Sharing is off on Windows ([`ENABLED`]): the owner-only folder, file mode, no-follow open and owner check above are
-//! POSIX, and Windows would leave the files to inherited permissions. There no status file or inbox is made and no
-//! inbox is read; Copy link and the link chip still work.
+//! On Windows, storage stays under `%APPDATA%\\Capri`; paths outside that directory and all reparse points are refused.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -55,16 +55,25 @@ pub const REASONS: [&str; 23] = [
 /// Characters a request id may have (the tool names its files `<ms>-<hex>`).
 pub const REQUEST_ID_MAX: usize = 64;
 
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
 /// What a `waiting` terminal waits for, when its Claude Code or Codex says (agent_state.rs): an approval or an answer.
 /// No command text and no dialog text goes with it.
 pub const WAITS: [&str; 2] = ["permission", "question"];
 
-/// Whether status files and inboxes are kept on this system (off on Windows, where the owner-only checks cannot hold).
-pub const ENABLED: bool = cfg!(not(windows));
-
-/// `<home>/.omher/terminals`.
-pub fn root(home: &Path) -> PathBuf {
-    home.join(".omher").join("terminals")
+/// The terminal-share directory under the user's home on Unix or app-data directory on Windows.
+pub fn root(data_dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        data_dir.join("terminals")
+    }
+    #[cfg(not(windows))]
+    {
+        data_dir.join(".omher").join("terminals")
+    }
 }
 
 /// A link id: 10 characters of lowercase base32 (term_link.rs takes links the same way).
@@ -201,14 +210,90 @@ pub fn tilde(cwd: &str, home: &Path) -> String {
     }
 }
 
-/// Refuse a link anywhere on the way (`.omher`, `terminals`, and `more`).
-fn no_links(home: &Path, more: &[&Path]) -> Result<(), String> {
-    for p in [home.join(".omher"), root(home)].iter().map(PathBuf::as_path).chain(more.iter().copied()) {
-        if p.is_symlink() {
-            return Err(format!("{} is a link", p.display()));
+/// Refuse links on Unix and paths outside the per-user data directory or reparse points on Windows.
+fn no_links(data_dir: &Path, more: &[&Path]) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let root = root(data_dir);
+        for path in [data_dir, root.as_path()].into_iter().chain(more.iter().copied()) {
+            windows_path(data_dir, path)?;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let omher = data_dir.join(".omher");
+        let root = root(data_dir);
+        for path in [omher.as_path(), root.as_path()].into_iter().chain(more.iter().copied()) {
+            if path.is_symlink() {
+                return Err(format!("{} is a link", path.display()));
+            }
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn windows_path(data_dir: &Path, path: &Path) -> Result<(), String> {
+    use std::path::Component;
+
+    if !data_dir.is_absolute()
+        || !path.is_absolute()
+        || path.strip_prefix(data_dir).is_err()
+        || data_dir.components().chain(path.components()).any(|c| c == Component::ParentDir)
+    {
+        return Err(format!("{} is outside {}", path.display(), data_dir.display()));
+    }
+
+    let mut current = data_dir.to_path_buf();
+    for component in path.strip_prefix(data_dir).map_err(|e| e.to_string())?.components() {
+        if !matches!(component, Component::Normal(_)) {
+            return Err(format!("{} is outside {}", path.display(), data_dir.display()));
+        }
+        current.push(component);
+        check_windows_component(&current)?;
+    }
+    check_windows_component(data_dir)?;
+
+    let base = canonicalize_missing(data_dir)?;
+    let resolved = canonicalize_missing(path)?;
+    if !resolved.starts_with(&base) {
+        return Err(format!("{} resolves outside {}", path.display(), data_dir.display()));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn check_windows_component(path: &Path) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => Err(format!("{} is a reparse point", path.display())),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[cfg(windows)]
+fn canonicalize_missing(path: &Path) -> Result<PathBuf, String> {
+    let mut current = path;
+    let mut missing = Vec::new();
+    loop {
+        match fs::canonicalize(current) {
+            Ok(mut resolved) => {
+                for component in missing.iter().rev() {
+                    resolved.push(component);
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let name = current.file_name().ok_or_else(|| error.to_string())?;
+                missing.push(name.to_os_string());
+                current = current.parent().ok_or_else(|| error.to_string())?;
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -221,15 +306,15 @@ fn owner_only_dir(_p: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn file_of(home: &Path, id: &str) -> Result<PathBuf, String> {
+fn file_of(data_dir: &Path, id: &str) -> Result<PathBuf, String> {
     if !valid_id(id) {
         return Err("bad link id".into());
     }
-    Ok(root(home).join(format!("{id}.json")))
+    Ok(root(data_dir).join(format!("{id}.json")))
 }
 
-fn inbox_of(home: &Path, id: &str) -> PathBuf {
-    root(home).join(format!("{id}.inbox"))
+fn inbox_of(data_dir: &Path, id: &str) -> PathBuf {
+    root(data_dir).join(format!("{id}.inbox"))
 }
 
 /// The file for session `id` as `write` makes it (a pure step, for tests).
@@ -258,26 +343,21 @@ pub fn status_file(id: &str, s: &Status, home: &Path, now: u64) -> Result<Status
     })
 }
 
-/// Write session `id`'s status file (owner-only, replacing the last one) and make its inbox.
-pub fn write(home: &Path, id: &str, s: &Status) -> Result<(), String> {
-    let file = file_of(home, id)?;
-    if !ENABLED {
-        return Ok(()); // nothing is kept for bots on this system
-    }
+/// Write session `id`'s status file (replacing the last one) and make its inbox.
+pub fn write(home: &Path, data_dir: &Path, id: &str, s: &Status) -> Result<(), String> {
+    let file = file_of(data_dir, id)?;
     let body = serde_json::to_vec_pretty(&status_file(id, s, home, now_s())?).map_err(|e| e.to_string())?;
-    let inbox = inbox_of(home, id);
-    no_links(home, &[&file, &inbox])?;
-    fs::create_dir_all(root(home)).map_err(|e| e.to_string())?;
-    owner_only_dir(&root(home))?;
-    no_links(home, &[&file, &inbox])?;
+    let inbox = inbox_of(data_dir, id);
+    no_links(data_dir, &[&file, &inbox])?;
+    fs::create_dir_all(root(data_dir)).map_err(|e| e.to_string())?;
+    owner_only_dir(&root(data_dir))?;
+    no_links(data_dir, &[&file, &inbox])?;
     if !inbox.is_dir() {
         fs::create_dir(&inbox).map_err(|e| e.to_string())?;
     }
     owner_only_dir(&inbox)?;
-    let tmp = root(home).join(format!(".{id}.tmp"));
-    if tmp.is_symlink() {
-        return Err(format!("{} is a link", tmp.display()));
-    }
+    let tmp = root(data_dir).join(format!(".{id}.tmp"));
+    no_links(data_dir, &[&tmp])?;
     let _ = fs::remove_file(&tmp);
     let mut o = fs::OpenOptions::new();
     o.write(true).create_new(true);
@@ -286,6 +366,7 @@ pub fn write(home: &Path, id: &str, s: &Status) -> Result<(), String> {
     let mut f = o.open(&tmp).map_err(|e| e.to_string())?;
     f.write_all(&body).map_err(|e| e.to_string())?;
     drop(f);
+    no_links(data_dir, &[&tmp, &file])?;
     fs::rename(&tmp, &file).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         e.to_string()
@@ -293,16 +374,13 @@ pub fn write(home: &Path, id: &str, s: &Status) -> Result<(), String> {
 }
 
 /// Remove session `id`'s status file and its inbox (the session was closed).
-pub fn remove(home: &Path, id: &str) -> Result<(), String> {
-    let file = file_of(home, id)?;
-    no_links(home, &[])?;
+pub fn remove(data_dir: &Path, id: &str) -> Result<(), String> {
+    let file = file_of(data_dir, id)?;
+    let inbox = inbox_of(data_dir, id);
+    no_links(data_dir, &[&file, &inbox])?;
     match fs::remove_file(&file) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
         _ => {}
-    }
-    let inbox = inbox_of(home, id);
-    if inbox.is_symlink() {
-        return fs::remove_file(&inbox).map_err(|e| e.to_string());
     }
     match fs::remove_dir_all(&inbox) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
@@ -312,9 +390,9 @@ pub fn remove(home: &Path, id: &str) -> Result<(), String> {
 
 /// Remove the files of every session not in `keep` (omher started, or quits with `keep` empty). Only names made of a
 /// valid link id are touched.
-pub fn prune(home: &Path, keep: &[String]) -> Result<(), String> {
-    let root = root(home);
-    if no_links(home, &[]).is_err() || !root.is_dir() {
+pub fn prune(data_dir: &Path, keep: &[String]) -> Result<(), String> {
+    let root = root(data_dir);
+    if no_links(data_dir, &[]).is_err() || !root.is_dir() {
         return Ok(());
     }
     for e in fs::read_dir(&root).map_err(|e| e.to_string())?.flatten() {
@@ -322,7 +400,7 @@ pub fn prune(home: &Path, keep: &[String]) -> Result<(), String> {
         let id = name.strip_suffix(".json").or_else(|| name.strip_suffix(".inbox"));
         if let Some(id) = id {
             if valid_id(id) && !keep.iter().any(|k| k == id) {
-                remove(home, id)?;
+                remove(data_dir, id)?;
             }
         }
     }
@@ -334,7 +412,9 @@ pub fn prune(home: &Path, keep: &[String]) -> Result<(), String> {
 pub enum Refused {
     Link,
     NotFile,
+    #[cfg(unix)]
     NotOwner,
+    #[cfg(unix)]
     Mode,
     TooBig,
     NotJson,
@@ -347,19 +427,25 @@ fn my_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// Open inbox file `p` without following a link and check it is the user's own owner-only plain file, small enough.
-fn open_checked(p: &Path) -> Result<fs::File, Refused> {
+/// Open inbox file `p` without following reparse points and require a bounded plain file; Unix also checks owner and mode.
+fn open_checked(data_dir: &Path, p: &Path) -> Result<fs::File, Refused> {
+    no_links(data_dir, &[p]).map_err(|_| Refused::Link)?;
     let meta = fs::symlink_metadata(p).map_err(|_| Refused::NotFile)?;
-    if meta.file_type().is_symlink() {
+    if is_reparse_point(&meta) {
         return Err(Refused::Link);
     }
     let mut o = fs::OpenOptions::new();
     o.read(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut o, FILE_FLAG_OPEN_REPARSE_POINT);
     let f = o.open(p).map_err(|_| Refused::Link)?;
     // what was opened, not the name: a file swapped after the first look is judged as it is
     let meta = f.metadata().map_err(|_| Refused::NotFile)?;
+    if is_reparse_point(&meta) {
+        return Err(Refused::Link);
+    }
     if !meta.is_file() {
         return Err(Refused::NotFile);
     }
@@ -379,9 +465,21 @@ fn open_checked(p: &Path) -> Result<fs::File, Refused> {
     Ok(f)
 }
 
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 /// Read one inbox file into a request, or say why not.
-pub fn read_request(link: &str, p: &Path) -> Result<Request, Refused> {
-    let f = open_checked(p)?;
+pub fn read_request(data_dir: &Path, link: &str, p: &Path) -> Result<Request, Refused> {
+    let f = open_checked(data_dir, p)?;
     let mut buf = Vec::new();
     f.take(REQUEST_MAX + 1).read_to_end(&mut buf).map_err(|_| Refused::NotFile)?;
     if buf.len() as u64 > REQUEST_MAX {
@@ -399,9 +497,9 @@ pub fn read_request(link: &str, p: &Path) -> Result<Request, Refused> {
 }
 
 /// The inbox folder of `id` when it is the user's own plain folder.
-fn inbox_ok(home: &Path, id: &str) -> Option<PathBuf> {
-    let inbox = inbox_of(home, id);
-    no_links(home, &[&inbox]).ok()?;
+fn inbox_ok(data_dir: &Path, id: &str) -> Option<PathBuf> {
+    let inbox = inbox_of(data_dir, id);
+    no_links(data_dir, &[&inbox]).ok()?;
     let meta = fs::symlink_metadata(&inbox).ok()?;
     if !meta.is_dir() {
         return None;
@@ -419,15 +517,12 @@ fn inbox_ok(home: &Path, id: &str) -> Option<PathBuf> {
 /// Take what waits in the inboxes of `links` (link ids): each request file is removed, taken or refused. Names
 /// starting with a dot (a file the tool is still writing) and other names are left alone. At most [`TAKE_MAX`] files
 /// per call. Returns the requests and, for tests, what was refused.
-pub fn take(home: &Path, links: &[String]) -> (Vec<Request>, Vec<(String, Refused)>) {
+pub fn take(data_dir: &Path, links: &[String]) -> (Vec<Request>, Vec<(String, Refused)>) {
     let mut got = Vec::new();
     let mut refused = Vec::new();
-    if !ENABLED {
-        return (got, refused); // no inbox is read on this system
-    }
     let mut looked = 0;
     for id in links.iter().filter(|id| valid_id(id)) {
-        let Some(inbox) = inbox_ok(home, id) else { continue };
+        let Some(inbox) = inbox_ok(data_dir, id) else { continue };
         let Ok(rd) = fs::read_dir(&inbox) else { continue };
         let mut names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !n.starts_with('.') && n.ends_with(".json")).collect();
         names.sort();
@@ -437,7 +532,7 @@ pub fn take(home: &Path, links: &[String]) -> (Vec<Request>, Vec<(String, Refuse
             }
             looked += 1;
             let p = inbox.join(&name);
-            let r = read_request(id, &p);
+            let r = read_request(data_dir, id, &p);
             // removed whatever it was: a link goes, never what it points at
             let _ = fs::remove_file(&p);
             match r {
@@ -453,24 +548,73 @@ pub fn take(home: &Path, links: &[String]) -> (Vec<Request>, Vec<(String, Refuse
 mod tests {
     use super::*;
 
-    #[test]
-    fn sharing_is_off_on_windows_only() {
-        assert_eq!(ENABLED, !cfg!(windows));
-    }
-
-    /// Windows: no status file, no inbox, and an inbox file someone put there is never read.
+    /// Windows inherits its per-user app-data ACLs and keeps both status and inbox beneath the supplied data directory.
     #[cfg(windows)]
     #[test]
-    fn windows_keeps_and_reads_nothing() {
-        let h = home("off");
-        write(&h, "abcdefgh23", &st(&h)).unwrap();
-        assert!(!root(&h).exists());
-        let inbox = root(&h).join("abcdefgh23.inbox");
-        fs::create_dir_all(&inbox).unwrap();
+    fn windows_shares_under_the_data_directory() {
+        let data_dir = home("windows-data");
+        let user_home = home("windows-home");
+        write(&user_home, &data_dir, "abcdefgh23", &st(&user_home)).unwrap();
+        let file = root(&data_dir).join("abcdefgh23.json");
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved["folder"], "~/code/web-app");
+        assert!(file.starts_with(&data_dir));
+        let mut updated = st(&user_home);
+        updated.state = "done".into();
+        write(&user_home, &data_dir, "abcdefgh23", &updated).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved["state"], "done");
+        let inbox = root(&data_dir).join("abcdefgh23.inbox");
         fs::write(inbox.join("1.json"), br#"{"prompt":"x","from":"b","session":""}"#).unwrap();
-        let (got, refused) = take(&h, &["abcdefgh23".into()]);
-        assert!(got.is_empty() && refused.is_empty());
-        assert!(inbox.join("1.json").exists());
+        let (got, refused) = take(&data_dir, &["abcdefgh23".into()]);
+        assert_eq!(got.len(), 1);
+        assert!(refused.is_empty());
+        assert!(!inbox.join("1.json").exists());
+        remove(&data_dir, "abcdefgh23").unwrap();
+        let _ = fs::remove_dir_all(&user_home);
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_paths_outside_the_data_directory() {
+        let data_dir = home("windows-inside");
+        let outside = home("windows-outside");
+        assert!(no_links(&data_dir, &[&outside]).is_err());
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_reparse_storage_directories() {
+        let data_dir = home("windows-reparse-data");
+        let outside = home("windows-reparse-outside");
+        std::os::windows::fs::symlink_dir(&outside, root(&data_dir)).unwrap();
+        assert!(write(&data_dir, &data_dir, "abcdefgh23", &st(&data_dir)).is_err());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        fs::remove_dir(root(&data_dir)).unwrap();
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_does_not_read_reparse_request_files() {
+        let data_dir = home("windows-reparse-file");
+        write(&data_dir, &data_dir, "abcdefgh23", &st(&data_dir)).unwrap();
+        let inbox = root(&data_dir).join("abcdefgh23.inbox");
+        let outside = home("windows-request-outside");
+        let target = outside.join("1.json");
+        fs::write(&target, br#"{"prompt":"outside","from":"b","session":""}"#).unwrap();
+        std::os::windows::fs::symlink_file(&target, inbox.join("1.json")).unwrap();
+        let (got, refused) = take(&data_dir, &["abcdefgh23".into()]);
+        assert!(got.is_empty());
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].1, Refused::Link);
+        assert!(target.exists());
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 
     fn home(tag: &str) -> PathBuf {
@@ -559,12 +703,10 @@ mod tests {
         p
     }
 
-    // sharing is off on Windows (`ENABLED`); `windows_keeps_and_reads_nothing` covers it there
-    #[cfg(not(windows))]
     #[test]
     fn writes_only_the_listed_fields_owner_only_and_removes_them() {
         let h = home("write");
-        write(&h, "abcdefgh23", &st(&h)).unwrap();
+        write(&h, &h, "abcdefgh23", &st(&h)).unwrap();
         let f = root(&h).join("abcdefgh23.json");
         let got: serde_json::Value = serde_json::from_slice(&fs::read(&f).unwrap()).unwrap();
         let mut keys: Vec<&str> = got.as_object().unwrap().keys().map(String::as_str).collect();
@@ -594,18 +736,16 @@ mod tests {
         let _ = fs::remove_dir_all(&h);
     }
 
-    // sharing is off on Windows (`ENABLED`); `windows_keeps_and_reads_nothing` covers it there
-    #[cfg(not(windows))]
     #[test]
     fn refuses_bad_ids_states_and_links_on_the_way() {
         let h = home("bad");
         for bad in ["", "abc", "ABCDEFGH23", "abcdefgh01", "../abcdefg", "abcdefgh2/", "abcdefgh234"] {
-            assert!(write(&h, bad, &st(&h)).is_err(), "{bad}");
+            assert!(write(&h, &h, bad, &st(&h)).is_err(), "{bad}");
             assert!(remove(&h, bad).is_err(), "{bad}");
         }
         let mut s = st(&h);
         s.state = "running".into();
-        assert!(write(&h, "abcdefgh23", &s).is_err());
+        assert!(write(&h, &h, "abcdefgh23", &s).is_err());
         // every state the app sends is accepted, `news` (a ring nobody has seen) among them
         for ok in STATES {
             s.state = ok.into();
@@ -630,19 +770,17 @@ mod tests {
             fs::create_dir_all(&elsewhere).unwrap();
             fs::create_dir_all(h.join(".omher")).unwrap();
             std::os::unix::fs::symlink(&elsewhere, root(&h)).unwrap();
-            assert!(write(&h, "abcdefgh23", &st(&h)).is_err());
+            assert!(write(&h, &h, "abcdefgh23", &st(&h)).is_err());
             assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
         }
         let _ = fs::remove_dir_all(&h);
     }
 
-    // sharing is off on Windows (`ENABLED`); `windows_keeps_and_reads_nothing` covers it there
-    #[cfg(not(windows))]
     #[test]
     fn prune_keeps_listed_sessions_and_other_files() {
         let h = home("prune");
         for id in ["aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc"] {
-            write(&h, id, &st(&h)).unwrap();
+            write(&h, &h, id, &st(&h)).unwrap();
         }
         fs::write(root(&h).join("notes.md"), "keep").unwrap();
         prune(&h, &["bbbbbbbbbb".into()]).unwrap();
@@ -671,7 +809,7 @@ mod tests {
     #[test]
     fn takes_only_the_users_own_small_owner_only_plain_files_and_removes_every_one() {
         let h = home("take");
-        write(&h, "abcdefgh23", &st(&h)).unwrap();
+        write(&h, &h, "abcdefgh23", &st(&h)).unwrap();
         let inbox = root(&h).join("abcdefgh23.inbox");
         let ok = r#"{"prompt": "run the tests\u001b[2J\nthen stop", "from": "Kami", "session": "s-1"}"#;
         put(&inbox, "1.json", ok, 0o600);
@@ -705,7 +843,7 @@ mod tests {
     #[test]
     fn a_linked_inbox_or_one_of_another_user_is_not_read() {
         let h = home("inboxlink");
-        write(&h, "abcdefgh23", &st(&h)).unwrap();
+        write(&h, &h, "abcdefgh23", &st(&h)).unwrap();
         let inbox = root(&h).join("abcdefgh23.inbox");
         fs::remove_dir(&inbox).unwrap();
         let other = h.join("other");
@@ -722,21 +860,21 @@ mod tests {
     #[test]
     fn a_file_not_owned_by_the_user_is_refused() {
         // root may own anything here; anyone else cannot chown, so check the owner test through a file root owns
+        let h = home("notowner");
         let p = Path::new("/etc/hosts");
         if my_uid() != 0 && p.exists() {
-            assert!(matches!(read_request("abcdefgh23", p), Err(Refused::NotOwner) | Err(Refused::Mode)));
+            assert!(matches!(read_request(&h, "abcdefgh23", p), Err(Refused::NotOwner) | Err(Refused::Mode)));
             use std::os::unix::fs::MetadataExt;
             assert_ne!(fs::metadata(p).unwrap().uid(), my_uid());
-            assert_eq!(open_checked(p).err(), Some(Refused::NotOwner));
+            assert_eq!(open_checked(&h, p).err(), Some(Refused::NotOwner));
         }
+        let _ = fs::remove_dir_all(&h);
     }
 
-    // sharing is off on Windows (`ENABLED`); `windows_keeps_and_reads_nothing` covers it there
-    #[cfg(not(windows))]
     #[test]
     fn takes_at_most_a_few_files_per_look() {
         let h = home("many");
-        write(&h, "abcdefgh23", &st(&h)).unwrap();
+        write(&h, &h, "abcdefgh23", &st(&h)).unwrap();
         let inbox = root(&h).join("abcdefgh23.inbox");
         for i in 0..TAKE_MAX + 4 {
             let p = inbox.join(format!("{i:03}.json"));

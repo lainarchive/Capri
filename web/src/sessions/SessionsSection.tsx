@@ -39,7 +39,6 @@ import { ChevronDown, ChevronRight } from "../ui/icons";
 import { CUE_PX, useEdgeFade } from "../sidebar/edgeFade";
 import { getHost, type PastChat } from "./host";
 import { getShellHost } from "../terminal/host";
-import { isWindows } from "../terminal/terms";
 import { getSessions, useSessions } from "./sessions";
 import { pickTitle } from "./titles";
 import { pastRunning } from "./pastRunning";
@@ -1401,8 +1400,8 @@ export function rowMenuItems(rec: Pick<SessionRec, "cwd" | "agentSession">): Row
   return ["rename", ...(rec.cwd ? (["reveal", "terminal"] as const) : []), ...(rec.agentSession ? (["copy"] as const) : []), "here", "close"];
 }
 /** A TERMINALS row's menu: Rename, Reveal, Open in the system terminal, Copy link, Hand to an agent, New session here, Close. */
-export function termMenuItems(rec: Pick<SessionRec, "cwd" | "linkId" | "shared" | "sshHost">, canHand = false, canShare = !isWindows()): RowAction[] {
-  return ["rename", ...(rec.cwd ? (["reveal", "terminal"] as const) : []), ...(rec.linkId ? (["link"] as const) : []), ...(rec.linkId && !rec.sshHost && canShare ? ([rec.shared ? "unshare" : "share"] as const) : []), ...(rec.cwd && canHand ? (["hand"] as const) : []), "here", "close"];
+export function termMenuItems(rec: Pick<SessionRec, "cwd" | "linkId" | "shared" | "sshHost">, canHand = false): RowAction[] {
+  return ["rename", ...(rec.cwd ? (["reveal", "terminal"] as const) : []), ...(rec.linkId ? (["link"] as const) : []), ...(rec.linkId && !rec.sshHost ? ([rec.shared ? "unshare" : "share"] as const) : []), ...(rec.cwd && canHand ? (["hand"] as const) : []), "here", "close"];
 }
 export type RowAction = "rename" | "reveal" | "terminal" | "copy" | "link" | "share" | "unshare" | "hand" | "here" | "close";
 
@@ -1563,7 +1562,7 @@ function NameInput({ initial, auto, onDone }: { initial: string; auto: boolean; 
 /** A TERMINALS session's menu items, a row's and a split card cell's alike: Hand to <bot> while a bot of this computer
  *  is online. Read, not subscribed: the row or cell re-renders when its menu opens, which is when the bots are looked
  *  at. */
-export const termItems = (rec: SessionRec) => termMenuItems(rec, handBots(getStore().getSnapshot().bots).length > 0, !isWindows());
+export const termItems = (rec: SessionRec) => termMenuItems(rec, handBots(getStore().getSnapshot().bots).length > 0);
 
 /** Hand to <bot> of TERMINALS session `rec`, from a row or a split card cell: the folder the session started in
  *  (never one its shell reported later through OSC 7, which stays in the page). */

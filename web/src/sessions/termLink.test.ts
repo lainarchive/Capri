@@ -90,10 +90,10 @@ describe("a TERMINALS session's link id", () => {
     expect(ss.linkOf(a)).toBe(`omher://terminal/${ra.linkId}`);
     expect(ss.byLink(rb.linkId!)?.id).toBe(b);
     expect(ss.byLink("aaaaaaaaaa")).toBeNull();
-    expect(termMenuItems(ra, false, true)).toEqual(["rename", "reveal", "terminal", "link", "share", "here", "close"]);
+    expect(termMenuItems(ra, false)).toEqual(["rename", "reveal", "terminal", "link", "share", "here", "close"]);
     expect(termMenuItems({ cwd: "/w" })).toEqual(["rename", "reveal", "terminal", "here", "close"]);
     // Hand to <bot>: only with a folder and a bot to hand it to
-    expect(termMenuItems(ra, true, true)).toEqual(["rename", "reveal", "terminal", "link", "share", "hand", "here", "close"]);
+    expect(termMenuItems(ra, true)).toEqual(["rename", "reveal", "terminal", "link", "share", "hand", "here", "close"]);
     expect(termMenuItems({ cwd: "" }, true)).toEqual(["rename", "here", "close"]);
   });
 

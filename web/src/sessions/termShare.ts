@@ -1,8 +1,9 @@
-// Bots and TERMINALS sessions. While a TERMINALS session is listed, omher keeps a small status file for it that a bot
-// holding its link can read (`~/.omher/terminals/<link id>.json`, written by the shell, src-tauri/src/term_share.rs):
+// Bots and TERMINALS sessions. While a TERMINALS session is listed, Capri keeps a small status file for it that a bot
+// holding its link can read (`~/.omher/terminals/<link id>.json` on Unix, `%APPDATA%/Capri/terminals/<link id>.json`
+// on Windows, written by the shell, desktop/src/term_share.rs):
 // its title, CLI, folder, state, start time and last printed line. A bot asks to type into the session by putting a
-// request in the session's inbox (the OMH tool `omh_omher_terminal`). The shell checks every inbox file (the user's
-// own owner-only plain file, 16 KB at most, never a link) and hands the page the request; the page shows it as a card
+// request in the session's inbox (the OMH tool `omh_omher_terminal`). The shell checks every inbox file (bounded and
+// plain, never a link or reparse point; Unix also checks owner and mode) and hands the page the request; the page shows it as a card
 // on the session ("<bot> wants to type into <title>"), with Deny and Allow once. Only Allow types it, through the
 // delivery of termDeliver.ts (it waits for the terminal to be ready, pastes, sees the paste land, then presses Enter;
 // the card says why it waits, and "Send now" skips the waits that are the person's to skip), and every request asks
