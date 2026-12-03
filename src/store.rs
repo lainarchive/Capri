@@ -387,6 +387,7 @@ pub struct GraphAttempt {
     pub ended: Option<u64>,
     pub lane: Option<String>,
     pub model: Option<String>,
+    pub turn_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

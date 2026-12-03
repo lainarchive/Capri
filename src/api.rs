@@ -4780,11 +4780,21 @@ fn graph_summary(text: &str) -> String {
     text.chars().take(600).collect()
 }
 
-fn merge_graph_comments(run: &mut GraphRun, stored: &GraphRun) {
+fn merge_graph_state(run: &mut GraphRun, stored: &GraphRun) {
     for node in &mut run.nodes {
         let Some(stored_node) = stored.nodes.iter().find(|candidate| candidate.id == node.id) else {
             continue;
         };
+        for stored_attempt in &stored_node.attempts {
+            if let Some(attempt) = node
+                .attempts
+                .iter_mut()
+                .find(|attempt| attempt.n == stored_attempt.n)
+                && stored_attempt.turn_id.is_some()
+            {
+                attempt.turn_id.clone_from(&stored_attempt.turn_id);
+            }
+        }
         for comment in &stored_node.comments {
             if !node.comments.iter().any(|existing| {
                 existing.author == comment.author
@@ -4802,7 +4812,7 @@ async fn save_graph(state: &AppState, run: &GraphRun) -> std::result::Result<(),
     let mut stored = state.store.state.lock().await;
     let mut updated = run.clone();
     if let Some(index) = stored.runs.iter().position(|existing| existing.id == run.id) {
-        merge_graph_comments(&mut updated, &stored.runs[index]);
+        merge_graph_state(&mut updated, &stored.runs[index]);
         stored.runs[index] = updated;
     } else {
         stored.runs.push(updated);
@@ -4913,7 +4923,7 @@ async fn start_graph_node(
     let Some(run_index) = stored.runs.iter().position(|existing| existing.id == run.id) else {
         return Err("Graph run not found.".into());
     };
-    merge_graph_comments(run, &stored.runs[run_index]);
+    merge_graph_state(run, &stored.runs[run_index]);
     stored.runs[run_index] = run.clone();
     stored.threads.push(child);
     state
@@ -4940,6 +4950,44 @@ struct GraphChildResult {
     ok: bool,
     provider_id: Option<String>,
     model: Option<String>,
+}
+
+async fn graph_node_turn_started(
+    state: &AppState,
+    run_id: &str,
+    node_id: &str,
+    thread_id: &str,
+) -> std::result::Result<(), String> {
+    let mut stored = state.store.state.lock().await;
+    let turn_id = stored
+        .threads
+        .iter()
+        .find(|thread| thread.id == thread_id)
+        .and_then(|thread| {
+            thread
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == "user")
+        })
+        .map(|message| message.id.clone())
+        .ok_or_else(|| "Graph child turn was not recorded.".to_owned())?;
+    let Some(run) = stored.runs.iter_mut().find(|run| run.id == run_id) else {
+        return Err("Graph run not found.".into());
+    };
+    let Some(node) = run.nodes.iter_mut().find(|node| node.id == node_id) else {
+        return Err("Graph node not found.".into());
+    };
+    let Some(attempt) = node.attempts.last_mut() else {
+        return Err("Graph node attempt not found.".into());
+    };
+    attempt.turn_id = Some(turn_id);
+    run.updated = now_seconds();
+    state
+        .store
+        .save(&stored)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 async fn graph_node_waiting(
@@ -5017,7 +5065,7 @@ fn run_graph_child(
                 images: Vec::new(),
                 auto: false,
             },
-            cancellation,
+            cancellation.clone(),
         )
         .await
         {
@@ -5031,6 +5079,15 @@ fn run_graph_child(
                 };
             }
         };
+        if let Err(error) = graph_node_turn_started(&state, &run_id, &node_id, &thread_id).await {
+            cancellation.cancel();
+            return GraphChildResult {
+                answer: error,
+                ok: false,
+                provider_id: None,
+                model: None,
+            };
+        }
         let mut answer = String::new();
         let mut ok = false;
         let mut waiting_request = None;
@@ -13619,6 +13676,17 @@ data: [DONE]
             assert_eq!(node.state, "blocked");
             assert_eq!(node.summary.as_deref(), Some("Needs you: Which greeting?"));
             assert_eq!(node.attempts[0].outcome, "blocked");
+            let turn_id = node.attempts[0]
+                .turn_id
+                .as_deref()
+                .expect("graph child turn id");
+            assert!(stored.threads.iter().any(|thread| {
+                thread.id == "child"
+                    && thread
+                        .messages
+                        .iter()
+                        .any(|message| message.id == turn_id && message.role == "user")
+            }));
         }
         respond_bridge_clarification(&state, "child", "ask-1", "hello".into())
             .await

@@ -4622,13 +4622,6 @@ async fn undo_chat_turn(
         false,
     )
     .await?;
-    if state.store.state.lock().await.runs.iter().any(|run| {
-        run.nodes
-            .iter()
-            .any(|node| node.child_thread_id.as_deref() == Some(thread_id.as_str()))
-    }) {
-        return Err(("bad_request", "Undo the parent turn instead".into()));
-    }
     if runtime.inner.lock().await.active.contains(&thread_id) {
         return Err(("busy", "Stop the chat before undoing a turn.".into()));
     }
@@ -4659,6 +4652,17 @@ async fn undo_chat_turn(
             .any(|message| message.id == turn_id && message.role == "user")
         {
             return Err(("not_found", "Turn not found.".into()));
+        }
+        if stored.runs.iter().any(|run| {
+            run.nodes.iter().any(|node| {
+                node.child_thread_id.as_deref() == Some(thread_id.as_str())
+                    && node
+                        .attempts
+                        .iter()
+                        .any(|attempt| attempt.turn_id.as_deref() == Some(turn_id.as_str()))
+            })
+        }) {
+            return Err(("bad_request", "Undo the parent turn instead".into()));
         }
         (thread, turn_id)
     };
@@ -5068,6 +5072,44 @@ mod tests {
             let thread = stored.threads.first_mut().expect("child thread");
             thread.title = "Node: Build".into();
             thread.parent_thread_id = Some("parent".into());
+            thread.messages = vec![
+                crate::store::ChatMessage {
+                    id: "graph-turn".into(),
+                    role: "user".into(),
+                    content: "Graph task".into(),
+                    provider_id: None,
+                    provider_name: None,
+                    model: None,
+                    duration_ms: None,
+                    notes: Vec::new(),
+                    auto: false,
+                    tools: Vec::new(),
+                    usage: None,
+                    attachments: Vec::new(),
+                    images: Vec::new(),
+                    changes: Vec::new(),
+                    kind: None,
+                    created_at: 1,
+                },
+                crate::store::ChatMessage {
+                    id: "follow-up".into(),
+                    role: "user".into(),
+                    content: "Follow-up task".into(),
+                    provider_id: None,
+                    provider_name: None,
+                    model: None,
+                    duration_ms: None,
+                    notes: Vec::new(),
+                    auto: false,
+                    tools: Vec::new(),
+                    usage: None,
+                    attachments: Vec::new(),
+                    images: Vec::new(),
+                    changes: Vec::new(),
+                    kind: None,
+                    created_at: 2,
+                },
+            ];
             stored.runs.push(GraphRun {
                 id: "run".into(),
                 agent_id: "bot".into(),
@@ -5080,6 +5122,11 @@ mod tests {
                 nodes: vec![GraphNode {
                     id: "build".into(),
                     child_thread_id: Some("thread".into()),
+                    attempts: vec![crate::store::GraphAttempt {
+                        n: 1,
+                        turn_id: Some("graph-turn".into()),
+                        ..crate::store::GraphAttempt::default()
+                    }],
                     ..GraphNode::default()
                 }],
                 started: 1,
@@ -5096,11 +5143,32 @@ mod tests {
         let error = undo_chat_turn(
             &state,
             &runtime,
-            &json!({"bot":"Capri","session":"thread"}),
+            &json!({"bot":"Capri","session":"thread","turn_id":"graph-turn"}),
         )
         .await
         .expect_err("graph child undo refused");
         assert_eq!(error.1, "Undo the parent turn instead");
+        let project_dir = project.path().to_str().expect("project path");
+        let snapshot = crate::checkpoint::begin(
+            &state.store,
+            "thread",
+            "follow-up",
+            Some(project_dir),
+        )
+        .await
+        .expect("follow-up checkpoint")
+        .expect("project checkpoint");
+        let follow_up_file = project.path().join("follow-up.txt");
+        tokio::fs::write(&follow_up_file, b"follow-up")
+            .await
+            .expect("write follow-up");
+        crate::checkpoint::finish(snapshot)
+            .await
+            .expect("finish follow-up checkpoint");
+        undo_chat_turn(&state, &runtime, &json!({"bot":"Capri","session":"thread"}))
+            .await
+            .expect("follow-up turn undo succeeds");
+        assert!(!follow_up_file.exists());
         server.abort();
     }
 
