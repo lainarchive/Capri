@@ -5194,6 +5194,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verifier_unavailable_preserves_build_turn_ids_for_undo_guard() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let project = tempfile::tempdir().expect("project directory");
+        let (state, server) = mock_chat_state(directory.path(), project.path(), Vec::new()).await;
+        let project_dir = project.path().to_string_lossy().into_owned();
+        let mut parent = Thread::new("Parent".into(), Some(project_dir.clone()), Vec::new());
+        parent.id = "parent".into();
+        parent.agent_id = Some("bot".into());
+        let stored_run = GraphRun {
+            id: "run".into(),
+            agent_id: "bot".into(),
+            thread_id: parent.id.clone(),
+            title: "Graph".into(),
+            goal: "Build".into(),
+            cwd: Some(project_dir),
+            state: "running".into(),
+            started: 1,
+            updated: 1,
+            nodes: vec![
+                GraphNode {
+                    id: "build".into(),
+                    label: "Build".into(),
+                    state: "done".into(),
+                    child_thread_id: Some("thread".into()),
+                    attempts: vec![crate::store::GraphAttempt {
+                        n: 1,
+                        outcome: "accepted".into(),
+                        turn_id: Some("graph-turn".into()),
+                        ..crate::store::GraphAttempt::default()
+                    }],
+                    ..GraphNode::default()
+                },
+                GraphNode {
+                    id: "verify".into(),
+                    label: "Verify".into(),
+                    role: "verify".into(),
+                    state: "waiting".into(),
+                    ..GraphNode::default()
+                },
+            ],
+            ..GraphRun::default()
+        };
+        let mut local_run = stored_run.clone();
+        local_run.nodes[0].attempts[0].turn_id = None;
+        {
+            let mut stored = state.store.state.lock().await;
+            let child = stored.threads.first_mut().expect("build child");
+            child.title = "Node: Build".into();
+            child.parent_thread_id = Some(parent.id.clone());
+            child.messages.push(crate::store::ChatMessage {
+                id: "graph-turn".into(),
+                role: "user".into(),
+                content: "Build the requested task".into(),
+                provider_id: None,
+                provider_name: None,
+                model: None,
+                duration_ms: None,
+                notes: Vec::new(),
+                auto: false,
+                tools: Vec::new(),
+                usage: None,
+                attachments: Vec::new(),
+                images: Vec::new(),
+                changes: Vec::new(),
+                kind: None,
+                created_at: 1,
+            });
+            stored.threads.push(parent.clone());
+            stored.runs.push(stored_run);
+            state.store.save(&stored).await.expect("save graph");
+        }
+        let (sender, _events) = mpsc::unbounded_channel();
+        assert!(
+            crate::api::start_graph_node(
+                &state,
+                &parent,
+                &mut local_run,
+                "verify",
+                Mode::Plan,
+                &sender,
+            )
+            .await
+            .expect("unavailable verifier")
+            .is_none()
+        );
+        {
+            let stored = state.store.state.lock().await;
+            assert_eq!(
+                stored.runs[0].nodes[0].attempts[0].turn_id.as_deref(),
+                Some("graph-turn")
+            );
+            assert_eq!(stored.runs[0].nodes[1].state, "failed");
+        }
+        let error = undo_chat_turn(
+            &state,
+            &BridgeRuntime::default(),
+            &json!({"bot":"Capri","session":"thread","turn_id":"graph-turn"}),
+        )
+        .await
+        .expect_err("graph build turn remains protected");
+        assert_eq!(error.1, "Undo the parent turn instead");
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn graph_node_session_returns_chat_items_for_the_child_thread() {
         let directory = tempfile::tempdir().expect("data directory");
         let project = tempfile::tempdir().expect("project directory");

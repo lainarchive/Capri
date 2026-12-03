@@ -4851,7 +4851,7 @@ async fn save_graph(state: &AppState, run: &GraphRun) -> std::result::Result<(),
         .map_err(|error| error.to_string())
 }
 
-async fn start_graph_node(
+pub(crate) async fn start_graph_node(
     state: &AppState,
     parent: &Thread,
     run: &mut GraphRun,
@@ -4914,10 +4914,11 @@ async fn start_graph_node(
             }
         }
         run.updated = now_seconds();
-        let Some(existing) = stored.runs.iter_mut().find(|existing| existing.id == run.id) else {
+        let Some(run_index) = stored.runs.iter().position(|existing| existing.id == run.id) else {
             return Err("Graph run not found.".into());
         };
-        *existing = run.clone();
+        merge_graph_state(run, &stored.runs[run_index]);
+        stored.runs[run_index] = run.clone();
         state
             .store
             .save(&stored)
