@@ -30,15 +30,12 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    Error, Result,
-    command_path::resolve_executable,
-    mcp,
+    Error, Result, command_path::resolve_executable, mcp,
     provider::{self, ChatMessage, ProviderKind, ProviderView},
     store::{
-        Agent, Autonomy, BrowserEngine, BrowserSettings, ChatMessage as StoredMessage,
-        DevinSettings, Effort, Image, McpServer, McpTransport, Mode, Provider, ProviderLimits,
-        RouteEntry, SandboxSettings, Store, TeamSettings, Thread, ToolRun, Usage, VoiceSettings,
-        now_ms,
+        Agent, Autonomy, ChatMessage as StoredMessage, Effort, Image, McpServer, McpTransport,
+        Mode, BrowserEngine, BrowserSettings, DevinSettings, Provider, ProviderLimits, RouteEntry, SandboxSettings, Store,
+        TeamSettings, Thread, ToolRun, Usage, VoiceSettings, now_ms,
     },
 };
 
@@ -53,7 +50,8 @@ static SANDBOX_RUN_ID: AtomicU64 = AtomicU64::new(0);
 type ApprovalKey = (String, String);
 pub(crate) type ApprovalMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sender<bool>>>>;
 type ClarificationMap = Arc<tokio::sync::Mutex<HashMap<ApprovalKey, oneshot::Sender<String>>>>;
-type TeamThreadLocks = Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+type TeamThreadLocks =
+    Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
 type DesktopBridge = dyn Fn(&str, &Value) -> std::result::Result<Value, String> + Send + Sync;
 
 fn new_team_thread_locks() -> TeamThreadLocks {
@@ -158,11 +156,11 @@ impl AppState {
         op: &str,
         params: &Value,
     ) -> std::result::Result<Value, String> {
-        self.desktop_bridge
+        let handler = self
+            .desktop_bridge
             .as_ref()
-            .ok_or_else(|| "This operation requires the Capri desktop app.".to_owned())?(
-            op, params
-        )
+            .ok_or_else(|| "This operation requires the Capri desktop app.".to_owned())?;
+        handler(op, params)
     }
 }
 
@@ -255,11 +253,10 @@ fn models_dev_match(
     catalog: &BTreeMap<String, ModelMetadata>,
     model: &str,
 ) -> Option<ModelMetadata> {
-    catalog.get(model).copied().or_else(|| {
-        model
-            .rsplit_once('/')
-            .and_then(|(_, short)| catalog.get(short).copied())
-    })
+    catalog
+        .get(model)
+        .copied()
+        .or_else(|| model.rsplit_once('/').and_then(|(_, short)| catalog.get(short).copied()))
 }
 
 impl AppState {
@@ -279,10 +276,7 @@ impl AppState {
         if !response.status().is_success() {
             return None;
         }
-        let providers = response
-            .json::<BTreeMap<String, ModelsDevProvider>>()
-            .await
-            .ok()?;
+        let providers = response.json::<BTreeMap<String, ModelsDevProvider>>().await.ok()?;
         let catalog = models_dev_catalog(providers);
         *cache = Some((Instant::now(), catalog.clone()));
         Some(catalog)
@@ -370,7 +364,10 @@ pub(crate) fn router_with_state(state: AppState, allowed_hosts: Vec<String>) -> 
             get(get_devin_messages).post(post_devin_message),
         )
         .route("/api/providers/test", post(test_provider))
-        .route("/api/sandbox", get(get_sandbox).put(update_sandbox))
+        .route(
+            "/api/sandbox",
+            get(get_sandbox).put(update_sandbox),
+        )
         .route("/api/sandbox/test", post(test_sandbox))
         .route(
             "/api/settings/general",
@@ -405,10 +402,7 @@ pub(crate) fn router_with_state(state: AppState, allowed_hosts: Vec<String>) -> 
         )
         .route("/api/threads/{id}/messages", post(post_message))
         .route("/api/threads/{id}/resume", post(resume_thread))
-        .route(
-            "/api/threads/{id}/run",
-            axum::routing::delete(dismiss_thread_run),
-        )
+        .route("/api/threads/{id}/run", axum::routing::delete(dismiss_thread_run))
         .route("/api/threads/{id}/stop", post(stop_thread))
         .route("/api/threads/{id}/shell", post(shell_thread))
         .route("/api/threads/{id}/files", get(search_thread_files))
@@ -477,21 +471,14 @@ impl IntoResponse for ApiError {
             Error::StaleFile(message) => (StatusCode::CONFLICT, message, None),
             Error::ConversationChanged => (
                 StatusCode::CONFLICT,
-                "Capri's conversation changed — paste the new session ID in Settings > Devin."
-                    .into(),
+                "Capri's conversation changed — paste the new session ID in Settings > Devin.".into(),
                 Some("conversation_changed"),
             ),
             Error::Upstream(message) => (StatusCode::BAD_GATEWAY, message, None),
             Error::ProviderStatus { message, .. } => (StatusCode::BAD_GATEWAY, message, None),
-            Error::Http(_) => (
-                StatusCode::BAD_GATEWAY,
-                "Provider request failed.".into(),
-                None,
+            Error::Http(_) => (StatusCode::BAD_GATEWAY, "Provider request failed.".into(), None,
             ),
-            Error::Io(_) | Error::Json(_) => (
-                StatusCode::BAD_GATEWAY,
-                "Storage operation failed.".into(),
-                None,
+            Error::Io(_) | Error::Json(_) => (StatusCode::BAD_GATEWAY, "Storage operation failed.".into(), None,
             ),
         };
         let body = match code {
@@ -536,21 +523,9 @@ async fn local_providers(State(state): State<AppState>) -> Json<Vec<LocalProvide
 
 async fn probe_local_provider(state: &AppState, id: &'static str) -> LocalProviderStatus {
     let (base_url, endpoint, ollama) = match id {
-        "ollama" => (
-            "http://localhost:11434/v1",
-            "http://localhost:11434/api/tags",
-            true,
-        ),
-        "lmstudio" => (
-            "http://localhost:1234/v1/",
-            "http://localhost:1234/v1/models",
-            false,
-        ),
-        _ => (
-            "http://localhost:8000/v1/",
-            "http://localhost:8000/v1/models",
-            false,
-        ),
+        "ollama" => ("http://localhost:11434/v1", "http://localhost:11434/api/tags", true),
+        "lmstudio" => ("http://localhost:1234/v1/", "http://localhost:1234/v1/models", false),
+        _ => ("http://localhost:8000/v1/", "http://localhost:8000/v1/models", false),
     };
     probe_local_provider_at(state, id, base_url, endpoint, ollama).await
 }
@@ -562,13 +537,16 @@ async fn probe_local_provider_at(
     endpoint: &str,
     ollama: bool,
 ) -> LocalProviderStatus {
-    let value = tokio::time::timeout(Duration::from_millis(1500), async {
-        let response = state.client.get(endpoint).send().await.ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-        response.json::<Value>().await.ok()
-    })
+    let value = tokio::time::timeout(
+        Duration::from_millis(1500),
+        async {
+            let response = state.client.get(endpoint).send().await.ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            response.json::<Value>().await.ok()
+        },
+    )
     .await;
     let Some(value) = value.ok().flatten() else {
         return LocalProviderStatus {
@@ -622,8 +600,13 @@ async fn connect_local_provider(
         _ => "vLLM",
     };
     let mut stored = state.store.state.lock().await;
-    let provider =
-        crate::ollama::upsert_openai_provider(&mut stored, id, name, local.base_url, local.models);
+    let provider = crate::ollama::upsert_openai_provider(
+        &mut stored,
+        id,
+        name,
+        local.base_url,
+        local.models,
+    );
     state.store.save(&stored).await?;
     Ok(Json(provider::view(&provider)))
 }
@@ -657,11 +640,7 @@ async fn get_project_scripts(
         .get(&key)
         .cloned()
         .unwrap_or_default();
-    if scripts
-        .check
-        .as_deref()
-        .is_none_or(|check| check.trim().is_empty())
-    {
+    if scripts.check.as_deref().is_none_or(|check| check.trim().is_empty()) {
         scripts.check = detect_project_check(Path::new(&key));
     }
     Ok(Json(scripts))
@@ -697,7 +676,9 @@ async fn get_browser_settings(
         {
             Ok(Ok(output)) if output.status.success() => {
                 let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-                let version = version.strip_prefix("agent-browser ").unwrap_or(&version);
+                let version = version
+                    .strip_prefix("agent-browser ")
+                    .unwrap_or(&version);
                 format!("agent-browser {version} found")
             }
             _ => "Not installed".into(),
@@ -717,9 +698,7 @@ async fn put_browser_settings(
     Json(input): Json<BrowserSettingsRequest>,
 ) -> std::result::Result<StatusCode, ApiError> {
     let mut stored = state.store.state.lock().await;
-    stored.browser = BrowserSettings {
-        engine: input.engine,
-    };
+    stored.browser = BrowserSettings { engine: input.engine };
     state.store.save(&stored).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -745,9 +724,7 @@ async fn install_browser(
         .ok_or_else(|| Error::Upstream("agent-browser was not found after installation.".into()))?;
     let browser = tokio::time::timeout(
         Duration::from_secs(600),
-        Command::new(executable)
-            .args(["install", "--with-deps"])
-            .output(),
+        Command::new(executable).args(["install", "--with-deps"]).output(),
     )
     .await
     .map_err(|_| Error::Upstream("Browser installation timed out.".into()))?
@@ -778,7 +755,14 @@ async fn put_thread_goal(
     PathParam(id): PathParam<String>,
     Json(input): Json<GoalRequest>,
 ) -> std::result::Result<Json<crate::store::Goal>, ApiError> {
-    let goal = set_thread_goal(&state, &id, input.objective, input.check, input.max_turns).await?;
+    let goal = set_thread_goal(
+        &state,
+        &id,
+        input.objective,
+        input.check,
+        input.max_turns,
+    )
+    .await?;
     Ok(Json(goal))
 }
 
@@ -879,7 +863,8 @@ async fn ollama_pull(
     State(state): State<AppState>,
     Json(input): Json<OllamaPull>,
 ) -> std::result::Result<Json<crate::ollama::Status>, ApiError> {
-    Ok(Json(crate::ollama::pull(&state.store, &input.model).await?))
+    Ok(Json(
+        crate::ollama::pull(&state.store, &input.model).await?))
 }
 
 async fn list_providers(State(state): State<AppState>) -> Json<Vec<ProviderView>> {
@@ -889,16 +874,13 @@ async fn list_providers(State(state): State<AppState>) -> Json<Vec<ProviderView>
         .filter(|provider| provider.kind != ProviderKind::Cli)
         .map(provider::view)
         .collect();
-    views.extend(
-        provider::cli_providers()
+    views.extend(provider::cli_providers().iter().map(|(builtin, available)| {
+        let configured = providers
             .iter()
-            .map(|(builtin, available)| {
-                let configured = providers
-                    .iter()
-                    .find(|provider| provider.id == builtin.id)
-                    .unwrap_or(builtin);
-                ProviderView::from_provider(configured, *available)
-            }),
+            .find(|provider| provider.id == builtin.id)
+            .unwrap_or(builtin);
+        ProviderView::from_provider(configured, *available)
+    }),
     );
     Json(views)
 }
@@ -909,48 +891,31 @@ async fn get_pools(State(state): State<AppState>) -> Json<Value> {
     let now = now_ms();
     let mut pools: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for provider in &stored.providers {
-        let Some(pool) = provider
-            .pool
-            .as_deref()
-            .filter(|pool| !pool.trim().is_empty())
-        else {
+        let Some(pool) = provider.pool.as_deref().filter(|pool| !pool.trim().is_empty()) else {
             continue;
         };
         let five_hour_tokens = stored
             .usage_ledger
             .iter()
-            .filter(|mark| {
-                mark.provider_id == provider.id
-                    && mark.at_ms >= now.saturating_sub(5 * 60 * 60 * 1000)
-            })
+            .filter(|mark| mark.provider_id == provider.id && mark.at_ms >= now.saturating_sub(5 * 60 * 60 * 1000))
             .map(|mark| mark.tokens)
             .sum::<u64>();
         let weekly_tokens = stored
             .usage_ledger
             .iter()
-            .filter(|mark| {
-                mark.provider_id == provider.id
-                    && mark.at_ms >= now.saturating_sub(7 * 24 * 60 * 60 * 1000)
-            })
+            .filter(|mark| mark.provider_id == provider.id && mark.at_ms >= now.saturating_sub(7 * 24 * 60 * 60 * 1000))
             .map(|mark| mark.tokens)
             .sum::<u64>();
         let recent_hour = stored
             .usage_ledger
             .iter()
-            .filter(|mark| {
-                mark.provider_id == provider.id && mark.at_ms >= now.saturating_sub(60 * 60 * 1000)
-            })
+            .filter(|mark| mark.provider_id == provider.id && mark.at_ms >= now.saturating_sub(60 * 60 * 1000))
             .map(|mark| mark.tokens)
             .sum::<u64>();
-        let cooldown_until = cooldowns
-            .get(&provider.id)
-            .copied()
-            .filter(|until| *until > now);
+        let cooldown_until = cooldowns.get(&provider.id).copied().filter(|until| *until > now);
         let runs_out_in_ms = provider.limits.as_ref().and_then(|limits| {
             [
-                limits
-                    .five_hour_tokens
-                    .map(|limit| (limit, five_hour_tokens)),
+                limits.five_hour_tokens.map(|limit| (limit, five_hour_tokens)),
                 limits.weekly_tokens.map(|limit| (limit, weekly_tokens)),
             ]
             .into_iter()
@@ -1170,10 +1135,15 @@ async fn update_sandbox(
     Ok(Json(updated))
 }
 
-async fn test_sandbox(State(state): State<AppState>) -> std::result::Result<Json<Value>, ApiError> {
+async fn test_sandbox(
+    State(state): State<AppState>,
+) -> std::result::Result<Json<Value>, ApiError> {
     let settings = state.store.state.lock().await.sandbox.clone();
     if !sandbox_runtime_available(&settings.runtime) {
-        return Err(Error::Upstream("Sandbox is on but Docker/Podman wasn't found.".into()).into());
+        return Err(Error::Upstream(
+            "Sandbox is on but Docker/Podman wasn't found.".into(),
+        )
+        .into());
     }
     let command = Command::new(&settings.runtime)
         .args(sandbox_test_argv(&settings.image, settings.network))
@@ -1219,7 +1189,10 @@ fn sandbox_runtime_available(runtime: &str) -> bool {
 async fn get_team_settings(State(state): State<AppState>) -> Json<TeamSettingsView> {
     let stored = state.store.state.lock().await;
     let shared_count = stored.threads.iter().filter(|thread| thread.shared).count();
-    Json(TeamSettingsView::new(stored.team.as_ref(), shared_count, 0))
+    Json(TeamSettingsView::new(
+        stored.team.as_ref(),
+        shared_count,
+        0))
 }
 
 #[derive(Deserialize)]
@@ -1427,8 +1400,7 @@ async fn test_team_server(
             input.token
         };
         if token.is_empty() {
-            return Err(
-                Error::Invalid("Add a team server token in Settings > Team.".into()).into(),
+            return Err(Error::Invalid("Add a team server token in Settings > Team.".into()).into(),
             );
         }
         TeamSettings {
@@ -1513,23 +1485,25 @@ async fn update_thread_sharing(
     let thread_lock = team_thread_lock(&state, &id).await;
     let _thread_guard = thread_lock.lock().await;
     if input.shared {
-        let (settings, thread) =
-            {
-                let mut stored = state.store.state.lock().await;
-                let settings =
-                    validate_configured_team_settings(stored.team.clone().ok_or_else(|| {
+        let (settings, thread) = {
+            let mut stored = state.store.state.lock().await;
+            let settings = validate_configured_team_settings(
+                stored
+                    .team
+                    .clone()
+                    .ok_or_else(|| {
                         Error::Invalid("Configure Team in Settings > Team.".into())
                     })?)?;
-                let thread = stored
-                    .threads
-                    .iter_mut()
-                    .find(|thread| thread.id == id)
-                    .ok_or_else(|| Error::NotFound("Thread not found.".into()))?;
-                thread.shared = true;
-                let thread = thread.clone();
-                state.store.save(&stored).await?;
-                (settings, thread)
-            };
+            let thread = stored
+                .threads
+                .iter_mut()
+                .find(|thread| thread.id == id)
+                .ok_or_else(|| Error::NotFound("Thread not found.".into()))?;
+            thread.shared = true;
+            let thread = thread.clone();
+            state.store.save(&stored).await?;
+            (settings, thread)
+        };
         push_team_thread(&state, &settings, &thread).await?;
     } else {
         let settings = {
@@ -1653,12 +1627,7 @@ async fn push_shared_team_thread(state: &AppState, id: &str) -> Result<()> {
     let _thread_guard = thread_lock.lock().await;
     let (thread, settings) = {
         let stored = state.store.state.lock().await;
-        let Some(thread) = stored
-            .threads
-            .iter()
-            .find(|thread| thread.id == id)
-            .cloned()
-        else {
+        let Some(thread) = stored.threads.iter().find(|thread| thread.id == id).cloned() else {
             return Ok(());
         };
         if !thread.shared {
@@ -1903,10 +1872,8 @@ async fn patch_provider(
             || input.pool.is_some()
             || input.limits.is_some()
         {
-            return Err(Error::Invalid(
-                "Only the enabled state can be changed for a CLI provider.".into(),
-            )
-            .into());
+            return Err(Error::Invalid("Only the enabled state can be changed for a CLI provider.".into(),
+            ).into());
         }
         let view = update_cli_provider(&mut stored.providers, &id, input.enabled)
             .ok_or_else(|| Error::NotFound("Provider not found.".into()))?;
@@ -2045,9 +2012,7 @@ async fn refresh_models(
         current.models = models;
         provider::view(current)
     };
-    stored
-        .model_context_lengths
-        .insert(id.clone(), context_lengths);
+    stored.model_context_lengths.insert(id.clone(), context_lengths);
     stored.model_prices.insert(id, prices);
     state.store.save(&stored).await?;
     Ok(Json(view))
@@ -2462,34 +2427,9 @@ async fn close_browser_session(thread_id: &str, engine: BrowserEngine) {
 }
 
 const BROWSER_COMMANDS: &[&str] = &[
-    "open",
-    "back",
-    "forward",
-    "reload",
-    "read",
-    "snapshot",
-    "get",
-    "is",
-    "click",
-    "dblclick",
-    "fill",
-    "type",
-    "press",
-    "hover",
-    "focus",
-    "select",
-    "check",
-    "uncheck",
-    "scroll",
-    "wait",
-    "screenshot",
-    "console",
-    "errors",
-    "tab",
-    "find",
-    "vitals",
-    "eval",
-    "close",
+    "open", "back", "forward", "reload", "read", "snapshot", "get", "is", "click", "dblclick",
+    "fill", "type", "press", "hover", "focus", "select", "check", "uncheck", "scroll", "wait",
+    "screenshot", "console", "errors", "tab", "find", "vitals", "eval", "close",
 ];
 
 fn browser_allowed(command: &str, autonomy: Autonomy) -> bool {
@@ -2503,10 +2443,7 @@ fn browser_url_external(input: &str, project_dir: Option<&str>) -> bool {
     };
     match url.scheme() {
         "http" | "https" => !matches!(
-            url.host_str()
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .as_str(),
+            url.host_str().unwrap_or_default().to_ascii_lowercase().as_str(),
             "localhost" | "127.0.0.1" | "::1"
         ),
         "file" => {
@@ -2565,9 +2502,7 @@ async fn browser_external(state: &AppState, thread: &Thread, args: &Value) -> bo
 fn valid_browser_artifact(name: &str) -> bool {
     name.strip_prefix("shot-")
         .and_then(|name| name.strip_suffix(".png"))
-        .is_some_and(|digits| {
-            !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
-        })
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn artifact_thread_component(thread_id: &str) -> Option<&str> {
@@ -2597,15 +2532,11 @@ async fn run_browser_tool(
         .collect::<Result<Vec<_>>>()?;
     let command = args.first().map(String::as_str).unwrap_or_default();
     if !BROWSER_COMMANDS.contains(&command) {
-        return Err(Error::Invalid(format!(
-            "browser: '{command}' isn't allowed"
-        )));
+        return Err(Error::Invalid(format!("browser: '{command}' isn't allowed")));
     }
     let autonomy = thread_autonomy(state, &thread.id).await;
     if !browser_allowed(command, autonomy) {
-        return Err(Error::Invalid(format!(
-            "browser: '{command}' isn't allowed"
-        )));
+        return Err(Error::Invalid(format!("browser: '{command}' isn't allowed")));
     }
     let engine = state.store.state.lock().await.browser.engine;
     let mut argv = browser_argv(&thread.id, engine, &args);
@@ -2619,10 +2550,7 @@ async fn run_browser_tool(
             .await
             .map_err(|_| Error::Upstream("Could not create browser artifact directory.".into()))?;
         argv.truncate(2 + usize::from(engine == BrowserEngine::Lightpanda) * 2);
-        argv.extend([
-            "screenshot".into(),
-            directory.join(&name).to_string_lossy().into_owned(),
-        ]);
+        argv.extend(["screenshot".into(), directory.join(&name).to_string_lossy().into_owned()]);
         artifact = Some(name);
     }
     let executable = resolve_executable("agent-browser")
@@ -2701,14 +2629,7 @@ async fn get_thread_artifact(
     if !valid_browser_artifact(&name) {
         return Err(Error::NotFound("Artifact not found.".into()).into());
     }
-    let thread_exists = state
-        .store
-        .state
-        .lock()
-        .await
-        .threads
-        .iter()
-        .any(|thread| thread.id == id);
+    let thread_exists = state.store.state.lock().await.threads.iter().any(|thread| thread.id == id);
     let Some(component) = artifact_thread_component(&id).filter(|_| thread_exists) else {
         return Err(Error::NotFound("Artifact not found.".into()).into());
     };
@@ -3086,10 +3007,7 @@ async fn start_message_cancellable(
     };
 
     let (sender, receiver) = mpsc::unbounded_channel::<String>();
-    emit(
-        &sender,
-        json!({"type":"run_state","run":thread.run.clone()}),
-    );
+    emit(&sender, json!({"type":"run_state","run":thread.run.clone()}));
     let user_message = thread.messages.last().cloned();
     if let Some(message) = user_message {
         emit(&sender, json!({ "type": "user", "message": message }));
@@ -3102,14 +3020,8 @@ async fn start_message_cancellable(
         let _running_guard = running_guard;
         run_route(state, thread, route, task_sender, cancellation).await;
         let mut stored = cleanup_state.store.state.lock().await;
-        if let Some(thread) = stored
-            .threads
-            .iter_mut()
-            .find(|thread| thread.id == thread_id)
-            && thread
-                .run
-                .as_ref()
-                .is_some_and(|run| run.status != "paused")
+        if let Some(thread) = stored.threads.iter_mut().find(|thread| thread.id == thread_id)
+            && thread.run.as_ref().is_some_and(|run| run.status != "paused")
         {
             thread.run = None;
         }
@@ -3321,13 +3233,12 @@ async fn shell_thread(
         .find(|thread| thread.id == id)
         .map(|thread| (thread.project_dir.clone(), thread.port))
         .ok_or_else(|| Error::NotFound("Thread not found.".into()))?;
-    let project_dir =
-        project_dir.ok_or_else(|| Error::Invalid("A project folder is required.".into()))?;
+    let project_dir = project_dir
+        .ok_or_else(|| Error::Invalid("A project folder is required.".into()))?;
     if !Path::new(&project_dir).is_dir() {
         return Err(Error::Invalid("Project folder not found.".into()).into());
     }
-    let output = match run_project_command(&project_dir, &input.command, port, &cancellation).await
-    {
+    let output = match run_project_command(&project_dir, &input.command, port, &cancellation).await {
         Ok(output) => output,
         Err(Error::Upstream(output)) => output,
         Err(error) => error.to_string(),
@@ -3767,9 +3678,7 @@ enum BuiltinTool {
 #[derive(Clone)]
 enum ToolTarget {
     Builtin(BuiltinTool),
-    Browser {
-        external: bool,
-    },
+    Browser { external: bool },
     Plugin {
         directory: PathBuf,
         tool: crate::plugin::PluginTool,
@@ -4183,7 +4092,12 @@ async fn request_user_answer(
 }
 
 pub(crate) async fn thread_autonomy(state: &AppState, thread_id: &str) -> Autonomy {
-    if state.session_auto_approve.lock().await.contains(thread_id) {
+    if state
+        .session_auto_approve
+        .lock()
+        .await
+        .contains(thread_id)
+    {
         return Autonomy::High;
     }
     state
@@ -4232,8 +4146,9 @@ fn risky_command(command: &str) -> bool {
         let Some(command) = argv.first().map(String::as_str) else {
             return false;
         };
-        let recursive =
-            |flag: &str| flag.starts_with('-') && !flag.starts_with("--") && flag.contains('r');
+        let recursive = |flag: &str| {
+            flag.starts_with('-') && !flag.starts_with("--") && flag.contains('r')
+        };
         let next_command = segments[index + 1..]
             .iter()
             .find_map(|(argv, _)| argv.first().map(String::as_str));
@@ -4265,12 +4180,14 @@ fn risky_command(command: &str) -> bool {
     })
 }
 
-fn needs_approval(autonomy: Autonomy, target: &ToolTarget, command: Option<&str>) -> bool {
+fn needs_approval(
+    autonomy: Autonomy,
+    target: &ToolTarget,
+    command: Option<&str>,
+) -> bool {
     match autonomy {
         Autonomy::Off if matches!(target, ToolTarget::Browser { .. }) => true,
-        Autonomy::Low | Autonomy::Medium if let ToolTarget::Browser { external } = target => {
-            *external
-        }
+        Autonomy::Low | Autonomy::Medium if let ToolTarget::Browser { external } = target => *external,
         Autonomy::High => false,
         Autonomy::Off => !matches!(
             target,
@@ -4291,7 +4208,9 @@ fn needs_approval(autonomy: Autonomy, target: &ToolTarget, command: Option<&str>
                 | ToolTarget::Builtin(BuiltinTool::PluginManager)
         ),
         Autonomy::Medium => match target {
-            ToolTarget::Builtin(BuiltinTool::RunCommand) => command.is_some_and(risky_command),
+            ToolTarget::Builtin(BuiltinTool::RunCommand) => {
+                command.is_some_and(risky_command)
+            }
             ToolTarget::Plugin { .. }
             | ToolTarget::Mcp { .. }
             | ToolTarget::Builtin(BuiltinTool::PluginManager) => true,
@@ -4336,9 +4255,7 @@ fn truncate_read_file(mut output: String) -> String {
     output
 }
 
-pub(crate) async fn canonical_project_path(
-    project_dir: &str,
-    input: &str,
+pub(crate) async fn canonical_project_path(project_dir: &str, input: &str,
 ) -> Result<(PathBuf, PathBuf)> {
     let path = Path::new(input);
     if path.is_absolute() {
@@ -5040,7 +4957,12 @@ fn docker_argv_builder(
     if !network {
         args.extend(["--network".into(), "none".into()]);
     }
-    args.extend([image.into(), "sh".into(), "-lc".into(), command.into()]);
+    args.extend([
+        image.into(),
+        "sh".into(),
+        "-lc".into(),
+        command.into(),
+    ]);
     args
 }
 
@@ -5144,13 +5066,12 @@ async fn run_project_command_for_thread_with_timeout(
     );
     let mut child = Command::new(&settings.runtime)
         .args(args)
-        .envs(
-            thread
-                .port
-                .map(|port| [("CAPRI_PORT", port.to_string()), ("PORT", port.to_string())])
-                .into_iter()
-                .flatten(),
-        )
+        .envs(thread.port.map(|port| {
+            [
+                ("CAPRI_PORT", port.to_string()),
+                ("PORT", port.to_string()),
+            ]
+        }).into_iter().flatten())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -5216,11 +5137,12 @@ pub(crate) async fn run_project_command_with_timeout(
         .arg(shell.1)
         .arg(command)
         .current_dir(project_dir)
-        .envs(
-            port.map(|port| [("CAPRI_PORT", port.to_string()), ("PORT", port.to_string())])
-                .into_iter()
-                .flatten(),
-        )
+        .envs(port.map(|port| {
+            [
+                ("CAPRI_PORT", port.to_string()),
+                ("PORT", port.to_string()),
+            ]
+        }).into_iter().flatten())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -6045,33 +5967,19 @@ fn pool_candidate_eligible(
     now: u64,
     cooldowns: &HashMap<String, u64>,
 ) -> bool {
-    if !provider.enabled
-        || cooldowns
-            .get(&provider.id)
-            .is_some_and(|until| *until > now)
-    {
+    if !provider.enabled || cooldowns.get(&provider.id).is_some_and(|until| *until > now) {
         return false;
     }
     let Some(limits) = provider.limits.as_ref() else {
         return true;
     };
     [
-        limits.five_hour_tokens.map(|limit| {
-            (
-                limit,
-                pool_usage(state, &provider.id, now.saturating_sub(5 * 60 * 60 * 1000)),
-            )
-        }),
-        limits.weekly_tokens.map(|limit| {
-            (
-                limit,
-                pool_usage(
-                    state,
-                    &provider.id,
-                    now.saturating_sub(7 * 24 * 60 * 60 * 1000),
-                ),
-            )
-        }),
+        limits
+            .five_hour_tokens
+            .map(|limit| (limit, pool_usage(state, &provider.id, now.saturating_sub(5 * 60 * 60 * 1000)))),
+        limits
+            .weekly_tokens
+            .map(|limit| (limit, pool_usage(state, &provider.id, now.saturating_sub(7 * 24 * 60 * 60 * 1000)))),
     ]
     .into_iter()
     .flatten()
@@ -6083,22 +5991,12 @@ fn pool_headroom(state: &crate::store::State, provider: &Provider, now: u64) -> 
         return 1.0;
     };
     [
-        limits.five_hour_tokens.map(|limit| {
-            (
-                limit,
-                pool_usage(state, &provider.id, now.saturating_sub(5 * 60 * 60 * 1000)),
-            )
-        }),
-        limits.weekly_tokens.map(|limit| {
-            (
-                limit,
-                pool_usage(
-                    state,
-                    &provider.id,
-                    now.saturating_sub(7 * 24 * 60 * 60 * 1000),
-                ),
-            )
-        }),
+        limits
+            .five_hour_tokens
+            .map(|limit| (limit, pool_usage(state, &provider.id, now.saturating_sub(5 * 60 * 60 * 1000)))),
+        limits
+            .weekly_tokens
+            .map(|limit| (limit, pool_usage(state, &provider.id, now.saturating_sub(7 * 24 * 60 * 60 * 1000)))),
     ]
     .into_iter()
     .flatten()
@@ -6116,12 +6014,7 @@ async fn expand_route(state: &AppState, route: &[RouteEntry]) -> Vec<RouteCandid
             .providers
             .iter()
             .find(|provider| provider.id == entry.provider_id);
-        let Some(primary) = primary.filter(|provider| {
-            provider
-                .pool
-                .as_deref()
-                .is_some_and(|pool| !pool.trim().is_empty())
-        }) else {
+        let Some(primary) = primary.filter(|provider| provider.pool.as_deref().is_some_and(|pool| !pool.trim().is_empty())) else {
             plans.push(RouteCandidatePlan {
                 entry: entry.clone(),
                 group,
@@ -6143,8 +6036,7 @@ async fn expand_route(state: &AppState, route: &[RouteEntry]) -> Vec<RouteCandid
                 provider.id != primary.id
                     && provider.pool.as_deref() == Some(pool)
                     && provider.enabled
-                    && (provider.models.is_empty()
-                        || provider.models.iter().any(|model| model == &entry.model))
+                    && (provider.models.is_empty() || provider.models.iter().any(|model| model == &entry.model))
                     && pool_candidate_eligible(&stored, provider, now, &cooldowns)
             })
             .map(|(index, provider)| (index, provider.clone()))
@@ -6220,8 +6112,8 @@ fn rate_limit_until(error: &Error, now: u64) -> Option<u64> {
         "quota",
         "resets at",
     ]
-    .iter()
-    .any(|term| lower.contains(term))
+        .iter()
+        .any(|term| lower.contains(term))
     {
         60 * 60 * 1000
     } else {
@@ -6285,9 +6177,7 @@ async fn run_route(
             .iter()
             .take_while(|next| next.group == plan.group)
             .any(|next| next.pool);
-        let has_next_route = plans[index + 1..]
-            .iter()
-            .any(|next| next.group > plan.group);
+        let has_next_route = plans[index + 1..].iter().any(|next| next.group > plan.group);
         let has_fallback = has_next_pool || has_next_route;
         if sender.is_closed() {
             return;
@@ -6422,68 +6312,68 @@ async fn run_route(
         let result = loop {
             let request = async {
                 if candidate.kind == ProviderKind::Cli {
-                    let partial = Arc::new(Mutex::new(String::new()));
-                    let partial_for_delta = Arc::clone(&partial);
-                    let sender_for_delta = sender.clone();
-                    tokio::select! {
-                        result = provider::stream_chat_with_port(
-                            &state.client,
-                            &candidate,
-                            &entry.model,
-                            &messages,
-                            cwd,
-                            thread.port,
-                            move |text| {
-                                append_agent_content(&partial_for_delta, &text);
-                                emit(&sender_for_delta, json!({ "type": "delta", "text": text }));
-                            },
-                        ) => result
-                            .map(|content| AgentOutcome {
-                                content,
-                                tools: Vec::new(),
-                                usage: None,
-                            })
-                            .map_err(|error| AgentFailure {
-                                error,
-                                content: agent_content_snapshot(&partial),
-                                tools: Vec::new(),
-                                tools_ran: false,
-                                usage: None,
-                                stopped: false,
-                            }),
-                        _ = cancellation.cancelled() => Err(AgentFailure {
-                            error: Error::Upstream("Stopped.".into()),
-                            content: agent_content_snapshot(&partial),
+                let partial = Arc::new(Mutex::new(String::new()));
+                let partial_for_delta = Arc::clone(&partial);
+                let sender_for_delta = sender.clone();
+                tokio::select! {
+                    result = provider::stream_chat_with_port(
+                        &state.client,
+                        &candidate,
+                        &entry.model,
+                        &messages,
+                        cwd,
+                        thread.port,
+                        move |text| {
+                            append_agent_content(&partial_for_delta, &text);
+                            emit(&sender_for_delta, json!({ "type": "delta", "text": text }));
+                        },
+                    ) => result
+                        .map(|content| AgentOutcome {
+                            content,
                             tools: Vec::new(),
-                            tools_ran: false,
                             usage: None,
-                            stopped: true,
-                        }),
-                    }
-                } else {
-                    match toolset.as_mut() {
-                        Some(toolset) => {
-                            run_agent_attempt(AgentAttempt {
-                                state: &state,
-                                provider: &candidate,
-                                model: &entry.model,
-                                thread: &thread,
-                                toolset,
-                                messages: &messages,
-                                attempt_notes: &mut notes,
-                                sender: &sender,
-                                cancellation: &cancellation,
-                            })
-                            .await
-                        }
-                        None => Err(AgentFailure {
-                            error: Error::Upstream("Agent tools are unavailable.".into()),
-                            content: String::new(),
+                        })
+                        .map_err(|error| AgentFailure {
+                            error,
+                            content: agent_content_snapshot(&partial),
                             tools: Vec::new(),
                             tools_ran: false,
                             usage: None,
                             stopped: false,
                         }),
+                    _ = cancellation.cancelled() => Err(AgentFailure {
+                        error: Error::Upstream("Stopped.".into()),
+                        content: agent_content_snapshot(&partial),
+                        tools: Vec::new(),
+                        tools_ran: false,
+                        usage: None,
+                        stopped: true,
+                    }),
+                }
+                } else {
+                    match toolset.as_mut() {
+                    Some(toolset) => {
+                        run_agent_attempt(AgentAttempt {
+                            state: &state,
+                            provider: &candidate,
+                            model: &entry.model,
+                            thread: &thread,
+                            toolset,
+                            messages: &messages,
+                            attempt_notes: &mut notes,
+                            sender: &sender,
+                            cancellation: &cancellation,
+                        })
+                        .await
+                    }
+                    None => Err(AgentFailure {
+                        error: Error::Upstream("Agent tools are unavailable.".into()),
+                        content: String::new(),
+                        tools: Vec::new(),
+                        tools_ran: false,
+                        usage: None,
+                        stopped: false,
+                    }),
                     }
                 }
             };
@@ -6554,7 +6444,14 @@ async fn run_route(
                     "message":assistant.clone(),
                     "usage":assistant.usage,
                 });
-                if save_done_message_deferred(&state, &thread.id, assistant, &sender).await {
+                if save_done_message_deferred(
+                    &state,
+                    &thread.id,
+                    assistant,
+                    &sender,
+                )
+                .await
+                {
                     let post_turn_result = if cancellation.is_cancelled() {
                         PostTurnResult::None
                     } else {
@@ -6563,30 +6460,30 @@ async fn run_route(
                     emit(&sender, done_event);
                     if !cancellation.is_cancelled() {
                         match post_turn_result {
-                            PostTurnResult::Continue(prompt) => {
-                                if let Some(next) = append_auto_message(
-                                    &state,
-                                    &thread.id,
-                                    prompt,
-                                    &sender,
-                                    &cancellation,
-                                )
-                                .await
-                                {
-                                    Box::pin(run_route(
-                                        state.clone(),
-                                        next,
-                                        route.clone(),
-                                        sender.clone(),
-                                        cancellation.clone(),
-                                    ))
-                                    .await;
-                                }
+                        PostTurnResult::Continue(prompt) => {
+                            if let Some(next) = append_auto_message(
+                                &state,
+                                &thread.id,
+                                prompt,
+                                &sender,
+                                &cancellation,
+                            )
+                            .await
+                            {
+                                Box::pin(run_route(
+                                    state.clone(),
+                                    next,
+                                    route.clone(),
+                                    sender.clone(),
+                                    cancellation.clone(),
+                                ))
+                                .await;
                             }
-                            PostTurnResult::Notice(note) => {
-                                append_auto_notice(&state, &thread.id, note, &sender).await;
-                            }
-                            PostTurnResult::None => {}
+                        }
+                        PostTurnResult::Notice(note) => {
+                            append_auto_notice(&state, &thread.id, note, &sender).await;
+                        }
+                        PostTurnResult::None => {}
                         }
                     }
                 }
@@ -6595,13 +6492,8 @@ async fn run_route(
             Err(failure) => {
                 record_usage(&state, &candidate.id, failure.usage.as_deref().copied()).await;
                 if failure.stopped {
-                    let usage = priced_usage(
-                        &state,
-                        &candidate,
-                        &entry.model,
-                        failure.usage.map(|usage| *usage),
-                    )
-                    .await;
+                    let usage = priced_usage(&state, &candidate, &entry.model, failure.usage.map(|usage| *usage),
+                    ).await;
                     save_stopped_message(
                         &state,
                         StoppedRun {
@@ -6624,10 +6516,7 @@ async fn run_route(
                 if authentication_error(&failure.error) && !failure.tools_ran {
                     let reason = format!("{} needs you to sign in again", candidate.name);
                     let mut stored = state.store.state.lock().await;
-                    if let Some(current) = stored
-                        .threads
-                        .iter_mut()
-                        .find(|current| current.id == thread.id)
+                    if let Some(current) = stored.threads.iter_mut().find(|current| current.id == thread.id)
                         && let Some(run) = current.run.as_mut()
                     {
                         run.status = "paused".into();
@@ -6641,13 +6530,8 @@ async fn run_route(
                     let pause_reason = authentication_error(&failure.error)
                         .then(|| format!("{} needs you to sign in again", candidate.name));
                     let now = now_ms();
-                    let usage = priced_usage(
-                        &state,
-                        &candidate,
-                        &entry.model,
-                        failure.usage.map(|usage| *usage),
-                    )
-                    .await;
+                    let usage = priced_usage(&state, &candidate, &entry.model, failure.usage.map(|usage| *usage),
+                    ).await;
                     let assistant = StoredMessage {
                         id: Uuid::new_v4().to_string(),
                         role: "assistant".into(),
@@ -6702,11 +6586,7 @@ async fn run_route(
                 if let Some(reset_at) = rate_limit_until(&failure.error, now_ms())
                     && plan.pool
                 {
-                    state
-                        .cooldowns
-                        .lock()
-                        .await
-                        .insert(candidate.id.clone(), reset_at);
+                    state.cooldowns.lock().await.insert(candidate.id.clone(), reset_at);
                     let text = format!("Switching account: {} hit its limit", candidate.name);
                     emit(
                         &sender,
@@ -6883,8 +6763,7 @@ fn detect_project_check(project_dir: &Path) -> Option<String> {
         Some("cargo check --message-format short".into())
     } else if project_dir.join("go.mod").is_file() {
         Some("go vet ./...".into())
-    } else if (project_dir.join("pyproject.toml").is_file()
-        || project_dir.join("setup.py").is_file())
+    } else if (project_dir.join("pyproject.toml").is_file() || project_dir.join("setup.py").is_file())
         && executable_on_path("ruff")
     {
         Some("ruff check --output-format concise .".into())
@@ -6943,19 +6822,10 @@ async fn record_check_skipped(
 ) {
     let message = "Check skipped: needs Medium or High autonomy";
     let mut stored = state.store.state.lock().await;
-    if let Some(thread) = stored
-        .threads
-        .iter_mut()
-        .find(|thread| thread.id == thread_id)
-        && let Some(assistant) = thread
-            .messages
-            .iter_mut()
-            .rev()
-            .find(|message| message.role == "assistant")
+    if let Some(thread) = stored.threads.iter_mut().find(|thread| thread.id == thread_id)
+        && let Some(assistant) = thread.messages.iter_mut().rev().find(|message| message.role == "assistant")
     {
-        assistant
-            .notes
-            .push(format!("{message}\nCommand: {command}"));
+        assistant.notes.push(format!("{message}\nCommand: {command}"));
         let _ = state.store.save(&stored).await;
     }
     emit(
@@ -6986,21 +6856,16 @@ async fn post_turn(
         .iter()
         .rev()
         .find(|message| message.role == "assistant");
-    let final_content = final_assistant
-        .map(|message| message.content.as_str())
-        .unwrap_or("");
-    let can_run_project_checks = matches!(thread.autonomy, Autonomy::Medium | Autonomy::High);
+    let final_content = final_assistant.map(|message| message.content.as_str()).unwrap_or("");
+    let can_run_project_checks =
+        matches!(thread.autonomy, Autonomy::Medium | Autonomy::High);
 
     if let (Some(automation_id), Some(message)) = (
         thread.automation_id.as_deref(),
         final_assistant.map(|message| message.content.chars().take(2_000).collect::<String>()),
     ) {
         let mut stored = state.store.state.lock().await;
-        if let Some(automation) = stored
-            .automations
-            .iter_mut()
-            .find(|row| row.id == automation_id)
-        {
+        if let Some(automation) = stored.automations.iter_mut().find(|row| row.id == automation_id) {
             automation.memory = Some(message);
             let _ = state.store.save(&stored).await;
         }
@@ -7109,19 +6974,12 @@ async fn post_turn(
     if cancellation.is_cancelled() {
         return PostTurnResult::None;
     }
-    let Some(mut goal) = thread
-        .goal
-        .clone()
-        .filter(|goal| goal.status == crate::store::GoalStatus::Active)
+    let Some(mut goal) = thread.goal.clone().filter(|goal| goal.status == crate::store::GoalStatus::Active)
     else {
         return PostTurnResult::None;
     };
     goal.turns = goal.turns.saturating_add(1);
-    let result = if let Some(check) = goal
-        .check
-        .as_deref()
-        .filter(|check| !check.trim().is_empty())
-    {
+    let result = if let Some(check) = goal.check.as_deref().filter(|check| !check.trim().is_empty()) {
         match thread
             .project_dir
             .as_deref()
@@ -7220,10 +7078,7 @@ async fn append_auto_message(
     }
     let now = now_ms();
     let mut stored = state.store.state.lock().await;
-    let thread = stored
-        .threads
-        .iter_mut()
-        .find(|thread| thread.id == thread_id)?;
+    let thread = stored.threads.iter_mut().find(|thread| thread.id == thread_id)?;
     let resumes = thread.run.as_ref().map_or(0, |run| run.resumes);
     let message = StoredMessage {
         id: Uuid::new_v4().to_string(),
@@ -7260,19 +7115,10 @@ async fn append_auto_message(
     Some(thread)
 }
 
-async fn append_auto_notice(
-    state: &AppState,
-    thread_id: &str,
-    content: String,
-    sender: &UnboundedSender<String>,
-) {
+async fn append_auto_notice(state: &AppState, thread_id: &str, content: String, sender: &UnboundedSender<String>) {
     let now = now_ms();
     let mut stored = state.store.state.lock().await;
-    let Some(thread) = stored
-        .threads
-        .iter_mut()
-        .find(|thread| thread.id == thread_id)
-    else {
+    let Some(thread) = stored.threads.iter_mut().find(|thread| thread.id == thread_id) else {
         return;
     };
     let message = StoredMessage {
@@ -7309,12 +7155,10 @@ async fn priced_usage(
     let mut usage = usage?;
     let stored = state.store.state.lock().await;
     let fetched = stored.model_prices.get(&provider.id);
-    let input = usage
-        .billed_input
-        .map(std::num::NonZeroU64::get)
-        .unwrap_or(usage.input);
+    let input = usage.billed_input.map(std::num::NonZeroU64::get).unwrap_or(usage.input);
     usage.cost = provider::model_price(provider, model, fetched).map(|price| {
-        (input as f64 * price.input_per_mtok + usage.output as f64 * price.output_per_mtok)
+        (input as f64 * price.input_per_mtok
+            + usage.output as f64 * price.output_per_mtok)
             / 1_000_000.0
     });
     Some(usage)
@@ -7339,7 +7183,9 @@ async fn record_usage(state: &AppState, provider_id: &str, usage: Option<Usage>)
 fn authentication_error(error: &Error) -> bool {
     let message = match error {
         Error::ProviderStatus {
-            status, message, ..
+            status,
+            message,
+            ..
         } => {
             if matches!(status, 401 | 403) {
                 return true;
@@ -7350,14 +7196,9 @@ fn authentication_error(error: &Error) -> bool {
         _ => return false,
     };
     let lower = message.to_ascii_lowercase();
-    [
-        "not logged in",
-        "login required",
-        "authentication",
-        "expired",
-    ]
-    .iter()
-    .any(|term| lower.contains(term))
+    ["not logged in", "login required", "authentication", "expired"]
+        .iter()
+        .any(|term| lower.contains(term))
 }
 
 fn record_step_usage(total: &mut Option<Usage>, input: u64, output: u64) {
@@ -7369,11 +7210,7 @@ fn record_step_usage(total: &mut Option<Usage>, input: u64, output: u64) {
     });
     usage.input = input;
     usage.output = usage.output.saturating_add(output);
-    let billed_input = usage
-        .billed_input
-        .map(std::num::NonZeroU64::get)
-        .unwrap_or_default()
-        .saturating_add(input);
+    let billed_input = usage.billed_input.map(std::num::NonZeroU64::get).unwrap_or_default().saturating_add(input);
     usage.billed_input = std::num::NonZeroU64::new(billed_input);
 }
 
@@ -7383,8 +7220,8 @@ fn emit(sender: &UnboundedSender<String>, event: Value) {
 
 #[cfg(test)]
 mod tests {
-    use std::process::{Child, Command};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::process::{Child, Command};
 
     use axum::{
         body::{Body, to_bytes},
@@ -7462,10 +7299,14 @@ mod tests {
     fn git_path_argv_disables_fsmonitor_before_each_subcommand() {
         assert_eq!(
             git_path_argv("rev-parse", &["--show-prefix"]),
-            ["-c", "core.fsmonitor=false", "rev-parse", "--show-prefix"].map(str::to_owned)
+            ["-c", "core.fsmonitor=false", "rev-parse", "--show-prefix"]
+                .map(str::to_owned)
         );
         assert_eq!(
-            git_path_argv("status", &["--porcelain=v1", "--untracked-files=all", "-z"],),
+            git_path_argv(
+                "status",
+                &["--porcelain=v1", "--untracked-files=all", "-z"],
+            ),
             [
                 "-c",
                 "core.fsmonitor=false",
@@ -7527,14 +7368,8 @@ mod tests {
         for (autonomy, expected) in [
             (Autonomy::Off, [false, true, true, true, true, true, true]),
             (Autonomy::Low, [false, false, true, true, true, false, true]),
-            (
-                Autonomy::Medium,
-                [false, false, false, true, true, false, true],
-            ),
-            (
-                Autonomy::High,
-                [false, false, false, false, false, false, false],
-            ),
+            (Autonomy::Medium, [false, false, false, true, true, false, true]),
+            (Autonomy::High, [false, false, false, false, false, false, false]),
         ] {
             let browser_loopback = ToolTarget::Browser { external: false };
             let browser_external = ToolTarget::Browser { external: true };
@@ -7601,29 +7436,17 @@ mod tests {
         let outside = reqwest::Url::from_file_path(&outside_file).expect("outside URL");
         let project_dir = project.to_str().expect("project path");
         let traversal = inside.as_str().replace("index.html", "../outside.html");
-        assert!(!browser_url_external(
-            "http://localhost:5173",
-            Some(project_dir)
-        ));
-        assert!(!browser_url_external(
-            "http://127.0.0.1:5173",
-            Some(project_dir)
-        ));
+        assert!(!browser_url_external("http://localhost:5173", Some(project_dir)));
+        assert!(!browser_url_external("http://127.0.0.1:5173", Some(project_dir)));
         assert!(!browser_url_external(inside.as_str(), Some(project_dir)));
-        assert!(browser_url_external(
-            "https://example.com",
-            Some(project_dir)
-        ));
+        assert!(browser_url_external("https://example.com", Some(project_dir)));
         assert!(browser_url_external(outside.as_str(), Some(project_dir)));
         assert!(browser_url_external(&traversal, Some(project_dir)));
     }
 
     #[test]
     fn browser_origin_after_command_uses_the_injected_current_url() {
-        assert!(!browser_origin_after_command(
-            "http://localhost:5173/\n",
-            None
-        ));
+        assert!(!browser_origin_after_command("http://localhost:5173/\n", None));
         assert!(browser_origin_after_command("https://example.com/\n", None));
     }
 
@@ -7634,23 +7457,19 @@ mod tests {
         let state = AppState::test(store);
         let mut thread = Thread::new("Browser".into(), None, Vec::new());
         thread.id = "browser-thread".into();
-        assert!(
-            !browser_external(
-                &state,
-                &thread,
-                &json!({"args":["open","http://localhost:5173"]})
-            )
-            .await
-        );
+        assert!(!browser_external(
+            &state,
+            &thread,
+            &json!({"args":["open","http://localhost:5173"]})
+        )
+        .await);
         assert!(!browser_external(&state, &thread, &json!({"args":["snapshot","-i"]})).await);
-        assert!(
-            browser_external(
-                &state,
-                &thread,
-                &json!({"args":["open","https://example.com"]})
-            )
-            .await
-        );
+        assert!(browser_external(
+            &state,
+            &thread,
+            &json!({"args":["open","https://example.com"]})
+        )
+        .await);
         assert!(browser_external(&state, &thread, &json!({"args":["read"]})).await);
     }
 
@@ -7791,9 +7610,7 @@ mod tests {
             &CancellationToken::new(),
         )
         .await;
-        assert!(
-            matches!(result, PostTurnResult::Continue(prompt) if prompt.contains("typecheck found"))
-        );
+        assert!(matches!(result, PostTurnResult::Continue(prompt) if prompt.contains("typecheck found")));
         let stored = state.store.state.lock().await;
         assert_eq!(stored.threads[0].goal.as_ref().unwrap().turns, 0);
         assert_eq!(stored.threads[0].check_rounds, 1);
@@ -7824,9 +7641,10 @@ mod tests {
         assert!(matches!(result, PostTurnResult::None));
         let event = loop {
             let raw = receiver.recv().await.expect("diagnostic");
-            let event: Value =
-                serde_json::from_str(raw.strip_prefix("data: ").expect("event data").trim())
-                    .expect("diagnostic JSON");
+            let event: Value = serde_json::from_str(
+                raw.strip_prefix("data: ").expect("event data").trim(),
+            )
+            .expect("diagnostic JSON");
             if event["type"] == "diagnostics" {
                 break event;
             }
@@ -7869,27 +7687,21 @@ mod tests {
         assert!(matches!(result, PostTurnResult::Notice(notice) if notice.contains("Goal met")));
         let mut events = Vec::new();
         while let Ok(raw) = receiver.try_recv() {
-            let event: Value =
-                serde_json::from_str(raw.strip_prefix("data: ").expect("event data").trim())
-                    .expect("goal event JSON");
+            let event: Value = serde_json::from_str(
+                raw.strip_prefix("data: ").expect("event data").trim(),
+            )
+            .expect("goal event JSON");
             events.push(event);
         }
-        assert!(
-            events
-                .iter()
-                .any(|event| { event["type"] == "goal" && event["goal"]["status"] == "met" })
-        );
+        assert!(events.iter().any(|event| {
+            event["type"] == "goal" && event["goal"]["status"] == "met"
+        }));
         assert!(!events.iter().any(|event| event["skipped"] == true));
         let stored = state.store.state.lock().await;
         let goal = stored.threads[0].goal.as_ref().expect("goal");
         assert_eq!(goal.status, crate::store::GoalStatus::Met);
         assert_eq!(goal.turns, 1);
-        assert!(
-            goal.last_check
-                .as_deref()
-                .unwrap_or_default()
-                .contains("goal-check-passed")
-        );
+        assert!(goal.last_check.as_deref().unwrap_or_default().contains("goal-check-passed"));
     }
 
     #[tokio::test]
@@ -7923,9 +7735,10 @@ mod tests {
             PostTurnResult::Notice(notice) if notice == "Project folder missing; goal stopped"
         ));
         let raw = receiver.try_recv().expect("goal event");
-        let event: Value =
-            serde_json::from_str(raw.strip_prefix("data: ").expect("event data").trim())
-                .expect("goal event JSON");
+        let event: Value = serde_json::from_str(
+            raw.strip_prefix("data: ").expect("event data").trim(),
+        )
+        .expect("goal event JSON");
         assert_eq!(event["type"], "goal");
         assert_eq!(event["goal"]["status"], "stopped");
         assert_eq!(
@@ -7979,18 +7792,17 @@ mod tests {
             &CancellationToken::new(),
         )
         .await;
-        assert!(
-            matches!(result, PostTurnResult::Continue(prompt) if prompt.contains("Keep working toward"))
-        );
+        assert!(matches!(result, PostTurnResult::Continue(prompt) if prompt.contains("Keep working toward")));
         let stored = state.store.state.lock().await;
         let goal = stored.threads[0].goal.as_ref().expect("goal");
         assert_eq!(goal.turns, 1);
         assert_eq!(goal.status, crate::store::GoalStatus::Active);
         drop(stored);
         let raw = receiver.recv().await.expect("skipped check diagnostic");
-        let event: Value =
-            serde_json::from_str(raw.strip_prefix("data: ").expect("event data").trim())
-                .expect("diagnostic JSON");
+        let event: Value = serde_json::from_str(
+            raw.strip_prefix("data: ").expect("event data").trim(),
+        )
+        .expect("diagnostic JSON");
         assert_eq!(event["skipped"], true);
     }
 
@@ -8029,20 +7841,17 @@ mod tests {
         assert!(matches!(result, PostTurnResult::None));
         let event = loop {
             let raw = receiver.recv().await.expect("diagnostic");
-            let event: Value =
-                serde_json::from_str(raw.strip_prefix("data: ").expect("event data").trim())
-                    .expect("diagnostic JSON");
+            let event: Value = serde_json::from_str(
+                raw.strip_prefix("data: ").expect("event data").trim(),
+            )
+            .expect("diagnostic JSON");
             if event["type"] == "diagnostics" {
                 break event;
             }
         };
         assert_eq!(event["failed"], true);
         assert_eq!(event["count"], 0);
-        assert!(
-            event["lines"]
-                .as_array()
-                .is_some_and(|lines| !lines.is_empty())
-        );
+        assert!(event["lines"].as_array().is_some_and(|lines| !lines.is_empty()));
         assert!(
             state.store.state.lock().await.threads[0].messages[0]
                 .notes
@@ -8097,8 +7906,7 @@ mod tests {
         thread
             .messages
             .push(stored_message("user", "user", "Create a file."));
-        let store =
-            store_with_thread(&directory.path().join("store"), address, thread.clone()).await;
+        let store = store_with_thread(&directory.path().join("store"), address, thread.clone()).await;
         let project_dir = project.to_string_lossy().into_owned();
         store.state.lock().await.project_scripts.insert(
             project_dir,
@@ -8165,15 +7973,14 @@ mod tests {
             &CancellationToken::new(),
         )
         .await;
-        assert!(
-            matches!(result, PostTurnResult::Notice(message) if message.contains("after 3 fix attempts"))
-        );
+        assert!(matches!(result, PostTurnResult::Notice(message) if message.contains("after 3 fix attempts")));
     }
 
     #[tokio::test]
     async fn goal_check_passes_and_fails_at_the_turn_limit() {
         let project = tempfile::tempdir().expect("project");
-        let (_data, state, mut thread) = test_post_turn_state(Some(project.path()), "done").await;
+        let (_data, state, mut thread) =
+            test_post_turn_state(Some(project.path()), "done").await;
         thread.check_loop = false;
         thread.autonomy = Autonomy::High;
         thread.goal = Some(crate::store::Goal {
@@ -8196,11 +8003,7 @@ mod tests {
         .await;
         assert!(matches!(result, PostTurnResult::Notice(message) if message.contains("Goal met")));
         assert_eq!(
-            state.store.state.lock().await.threads[0]
-                .goal
-                .as_ref()
-                .unwrap()
-                .status,
+            state.store.state.lock().await.threads[0].goal.as_ref().unwrap().status,
             crate::store::GoalStatus::Met
         );
 
@@ -8223,11 +8026,7 @@ mod tests {
         .await;
         assert!(matches!(result, PostTurnResult::Notice(message) if message.contains("exhausted")));
         assert_eq!(
-            state.store.state.lock().await.threads[0]
-                .goal
-                .as_ref()
-                .unwrap()
-                .status,
+            state.store.state.lock().await.threads[0].goal.as_ref().unwrap().status,
             crate::store::GoalStatus::Exhausted
         );
     }
@@ -8257,11 +8056,7 @@ mod tests {
         .await;
         assert!(matches!(result, PostTurnResult::Notice(message) if message.contains("Goal met")));
         assert_eq!(
-            state.store.state.lock().await.threads[0]
-                .goal
-                .as_ref()
-                .unwrap()
-                .status,
+            state.store.state.lock().await.threads[0].goal.as_ref().unwrap().status,
             crate::store::GoalStatus::Met
         );
     }
@@ -8277,16 +8072,10 @@ mod tests {
         set_thread_goal(&state, &thread_id, "finish it".into(), None, 20)
             .await
             .expect("set goal");
-        let stopped = clear_thread_goal(&state, &thread_id)
-            .await
-            .expect("stop goal");
+        let stopped = clear_thread_goal(&state, &thread_id).await.expect("stop goal");
         assert_eq!(stopped.status, crate::store::GoalStatus::Stopped);
         assert_eq!(
-            state.store.state.lock().await.threads[0]
-                .goal
-                .as_ref()
-                .unwrap()
-                .status,
+            state.store.state.lock().await.threads[0].goal.as_ref().unwrap().status,
             crate::store::GoalStatus::Stopped
         );
     }
@@ -8306,11 +8095,7 @@ mod tests {
             .await
             .expect("artifact");
         let state = AppState::test(store);
-        for name in [
-            "../shot-123.png",
-            "shot-no.png",
-            "shot-123.png/../../secret",
-        ] {
+        for name in ["../shot-123.png", "shot-no.png", "shot-123.png/../../secret"] {
             assert!(
                 get_thread_artifact(
                     State(state.clone()),
@@ -8552,23 +8337,13 @@ mod tests {
         }
         let state = AppState::test(store.clone());
         let (sender, mut receiver) = mpsc::unbounded_channel();
-        run_route(
-            state.clone(),
-            thread,
-            route,
-            sender,
-            CancellationToken::new(),
-        )
-        .await;
+        run_route(state.clone(), thread, route, sender, CancellationToken::new()).await;
 
         assert_eq!(primary_requests.load(Ordering::SeqCst), 1);
         assert_eq!(backup_requests.load(Ordering::SeqCst), 1);
         assert!(state.cooldowns.lock().await["primary"] > now_ms());
         let stored = store.state.lock().await;
-        let assistant = stored.threads[0]
-            .messages
-            .last()
-            .expect("assistant response");
+        let assistant = stored.threads[0].messages.last().expect("assistant response");
         assert_eq!(assistant.provider_id.as_deref(), Some("backup"));
         assert_eq!(assistant.model.as_deref(), Some("same-model"));
         drop(stored);
@@ -8613,7 +8388,10 @@ mod tests {
         .expect("Retry-After date");
         assert!((81_000..=91_000).contains(&date_reset));
         assert_eq!(
-            rate_limit_until(&Error::Upstream("weekly usage limit reached".into()), 1_000,),
+            rate_limit_until(
+                &Error::Upstream("weekly usage limit reached".into()),
+                1_000,
+            ),
             Some(3_601_000)
         );
         assert_eq!(
@@ -8621,7 +8399,10 @@ mod tests {
             Some(3_601_000)
         );
         assert_eq!(
-            rate_limit_until(&Error::Upstream("temporary network issue".into()), 1_000,),
+            rate_limit_until(
+                &Error::Upstream("temporary network issue".into()),
+                1_000,
+            ),
             None
         );
     }
@@ -8732,14 +8513,12 @@ mod tests {
             }
         }
         assert!(events.iter().any(|event| {
-            event["type"] == "retry" && event["text"] == "Network hiccup, retrying (1/3)"
+            event["type"] == "retry"
+                && event["text"] == "Network hiccup, retrying (1/3)"
         }));
         let stored = store.state.lock().await;
         assert_eq!(
-            stored.threads[0]
-                .messages
-                .last()
-                .map(|message| message.content.as_str()),
+            stored.threads[0].messages.last().map(|message| message.content.as_str()),
             Some("recovered")
         );
         server.abort();
@@ -8867,10 +8646,7 @@ data: [DONE]
         }));
         assert_eq!(auth_requests.load(Ordering::SeqCst), 2);
         let stored = store.state.lock().await;
-        let partial = stored.threads[0]
-            .messages
-            .last()
-            .expect("partial assistant");
+        let partial = stored.threads[0].messages.last().expect("partial assistant");
         assert_eq!(partial.role, "assistant");
         assert_eq!(partial.tools.len(), 1);
         assert_eq!(partial.tools[0].name, "list_dir");
@@ -8932,10 +8708,7 @@ data: [DONE]
             .expect("thread");
         assert!(thread.run.is_none());
         assert_eq!(
-            thread
-                .messages
-                .last()
-                .map(|message| message.content.as_str()),
+            thread.messages.last().map(|message| message.content.as_str()),
             Some("done")
         );
     }
@@ -8970,12 +8743,7 @@ data: [DONE]
         .await;
         let stored = store.state.lock().await;
         assert_eq!(stored.usage_ledger.len(), 2);
-        assert!(
-            stored
-                .usage_ledger
-                .iter()
-                .all(|mark| mark.at_ms >= now.saturating_sub(8 * 24 * 60 * 60 * 1000))
-        );
+        assert!(stored.usage_ledger.iter().all(|mark| mark.at_ms >= now.saturating_sub(8 * 24 * 60 * 60 * 1000)));
         assert_eq!(stored.usage_ledger.last().map(|mark| mark.tokens), Some(7));
     }
 
@@ -9016,7 +8784,8 @@ data: [DONE]
 
     #[test]
     fn sandbox_cleanup_guard_can_be_disarmed() {
-        let mut cleanup = SandboxContainerCleanup::new("docker".into(), "capri-test".into());
+        let mut cleanup =
+            SandboxContainerCleanup::new("docker".into(), "capri-test".into());
         cleanup.disarm();
         assert!(!cleanup.armed);
     }
@@ -9025,15 +8794,8 @@ data: [DONE]
     fn sandbox_test_disables_network_when_configured() {
         assert_eq!(
             sandbox_test_argv("node:22-bookworm", false),
-            [
-                "run",
-                "--rm",
-                "--network",
-                "none",
-                "node:22-bookworm",
-                "true"
-            ]
-            .map(str::to_owned)
+            ["run", "--rm", "--network", "none", "node:22-bookworm", "true"]
+                .map(str::to_owned)
         );
         assert_eq!(
             sandbox_test_argv("node:22-bookworm", true),
@@ -9044,16 +8806,12 @@ data: [DONE]
     #[test]
     fn cli_provider_toggle_persists_and_controls_route_availability() {
         let mut providers = Vec::new();
-        assert!(
-            update_cli_provider(&mut providers, "cli:claude", Some(false))
-                .is_some_and(|view| !view.enabled)
-        );
+        assert!(update_cli_provider(&mut providers, "cli:claude", Some(false))
+            .is_some_and(|view| !view.enabled));
         assert!(route_provider(&providers, "cli:claude").is_none());
 
-        assert!(
-            update_cli_provider(&mut providers, "cli:claude", Some(true))
-                .is_some_and(|view| view.enabled)
-        );
+        assert!(update_cli_provider(&mut providers, "cli:claude", Some(true))
+            .is_some_and(|view| view.enabled));
         assert_eq!(providers.len(), 1);
         assert!(route_provider(&providers, "cli:claude").is_some());
     }
@@ -9083,8 +8841,7 @@ data: [DONE]
             Some(8192)
         );
         assert_eq!(
-            models_dev_match(&catalog, "provider/model")
-                .and_then(|metadata| metadata.context_length),
+            models_dev_match(&catalog, "provider/model").and_then(|metadata| metadata.context_length),
             Some(4096)
         );
         assert!(models_dev_match(&catalog, "ambiguous").is_none());
@@ -9170,9 +8927,7 @@ data: [DONE]
                     .uri(&path)
                     .header(header::HOST, "localhost")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        json!({"setup":"npm install","run":"npm run dev"}).to_string(),
-                    ))
+                    .body(Body::from(json!({"setup":"npm install","run":"npm run dev"}).to_string()))
                     .expect("save project scripts"),
             )
             .await
@@ -9330,9 +9085,7 @@ data: [DONE]
                     .uri(format!("/api/threads/{}/raw?path=note.txt", thread.id))
                     .header(axum::http::header::HOST, "localhost")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        json!({"content":"stale","expected_etag":"wrong"}).to_string(),
-                    ))
+                    .body(Body::from(json!({"content":"stale","expected_etag":"wrong"}).to_string()))
                     .expect("stale write"),
             )
             .await
@@ -9471,9 +9224,7 @@ data: [DONE]
             "backup".into(),
             BTreeMap::from([(
                 "model".into(),
-                ModelPrice {
-                    input_per_mtok: 10.0,
-                    output_per_mtok: 20.0,
+                ModelPrice { input_per_mtok: 10.0, output_per_mtok: 20.0,
                 },
             )]),
         );
@@ -9494,11 +9245,7 @@ data: [DONE]
             &AppState::test(store),
             &provider,
             "model",
-            Some(Usage {
-                input: 1_000,
-                output: 500,
-                cost: None,
-                billed_input: None,
+            Some(Usage { input: 1_000, output: 500, cost: None, billed_input: None,
             }),
         )
         .await
@@ -9514,9 +9261,7 @@ data: [DONE]
             "provider".into(),
             BTreeMap::from([(
                 "model".into(),
-                ModelPrice {
-                    input_per_mtok: 1.0,
-                    output_per_mtok: 0.0,
+                ModelPrice { input_per_mtok: 1.0, output_per_mtok: 0.0,
                 },
             )]),
         );
@@ -10816,17 +10561,13 @@ data: [DONE]
         assert!(serialized.len() <= TEAM_PAYLOAD_MAX_BYTES);
         assert!(messages.len() <= TEAM_MESSAGE_LIMIT);
         assert_eq!(messages.last().expect("newest")["id"], "message-2199");
-        assert!(
-            messages.last().expect("newest")["content"]
-                .as_str()
-                .expect("content")
-                .ends_with(TEAM_MESSAGE_TRUNCATION)
-        );
-        assert!(
-            messages
-                .iter()
-                .all(|message| { message["content"].as_str().expect("content").len() < 64 * 1024 })
-        );
+        assert!(messages.last().expect("newest")["content"]
+            .as_str()
+            .expect("content")
+            .ends_with(TEAM_MESSAGE_TRUNCATION));
+        assert!(messages.iter().all(|message| {
+            message["content"].as_str().expect("content").len() < 64 * 1024
+        }));
     }
 
     #[derive(Clone)]
@@ -10969,10 +10710,7 @@ data: [DONE]
         assert_eq!(saved["unshared"], 1);
         assert_eq!(saved["shared_count"], 0);
         let stored = store.state.lock().await;
-        assert_eq!(
-            stored.team.as_ref().unwrap().server_url,
-            "https://new.example"
-        );
+        assert_eq!(stored.team.as_ref().unwrap().server_url, "https://new.example");
         assert!(!stored.threads[0].shared);
     }
 
@@ -11040,13 +10778,9 @@ data: [DONE]
         let lock = team_thread_lock(&state, "thread").await;
         let guard = lock.lock().await;
         let mut unshare = tokio::spawn(async move {
-            api_request(
-                app,
-                "PUT",
-                "/api/threads/thread/share",
-                Some(json!({"shared":false})),
+            api_request(app, "PUT", "/api/threads/thread/share", Some(json!({"shared":false})),
             )
-            .await
+                .await
         });
         assert!(
             tokio::time::timeout(Duration::from_millis(20), &mut unshare)
@@ -11054,8 +10788,9 @@ data: [DONE]
                 .is_err()
         );
         let push_state = state.clone();
-        let mut push =
-            tokio::spawn(async move { push_shared_team_thread(&push_state, "thread").await });
+        let mut push = tokio::spawn(async move {
+            push_shared_team_thread(&push_state, "thread").await
+        });
         assert!(
             tokio::time::timeout(Duration::from_millis(20), &mut push)
                 .await

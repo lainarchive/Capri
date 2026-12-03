@@ -7,14 +7,11 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::{
-    fs,
-    sync::{Mutex, broadcast},
-};
+use tokio::{fs, sync::{Mutex, broadcast}};
 use uuid::Uuid;
 
-use crate::provider::ProviderKind;
 use crate::{Result, automation::Automation};
+use crate::provider::ProviderKind;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
@@ -660,11 +657,7 @@ mod tests {
     async fn thread_port_and_project_scripts_persist() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let store = Store::open(directory.path()).await.expect("open store");
-        let mut thread = Thread::new(
-            "worktree".into(),
-            Some("/project/worktree".into()),
-            Vec::new(),
-        );
+        let mut thread = Thread::new("worktree".into(), Some("/project/worktree".into()), Vec::new());
         thread.port = Some(43123);
         {
             let mut state = store.state.lock().await;
