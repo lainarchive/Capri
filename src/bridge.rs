@@ -3629,7 +3629,16 @@ async fn media_read(state: &AppState, request: &Value) -> Result<Value, BridgeEr
             "No permitted local directories are available for this bot.".into(),
         ));
     }
-    let requested = PathBuf::from(raw);
+    let requested = if let Some(relative) = raw.strip_prefix("~/") {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .filter(|home| !home.as_os_str().is_empty())
+            .ok_or(("bad_request", "Could not resolve the media path home directory.".into()))?;
+        home.join(relative)
+    } else {
+        PathBuf::from(raw)
+    };
     let candidates = if requested.is_absolute() {
         vec![requested]
     } else {
@@ -4532,6 +4541,14 @@ mod tests {
             .tempdir_in(env!("CARGO_MANIFEST_DIR"))
             .expect("data directory");
         let project = tempfile::tempdir().expect("project directory");
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .expect("user home");
+        let home_project = tempfile::Builder::new()
+            .prefix("capri-media-home-")
+            .tempdir_in(&home)
+            .expect("home project directory");
         let store = Store::open(directory.path()).await.expect("store");
         {
         let mut stored = store.state.lock().await;
@@ -4557,6 +4574,13 @@ mod tests {
             );
             worktree_thread.agent_id = Some("bot".into());
             stored.threads.push(worktree_thread);
+            let mut home_thread = Thread::new(
+                "Home Project".into(),
+                Some(home_project.path().to_string_lossy().into_owned()),
+                Vec::new(),
+            );
+            home_thread.agent_id = Some("bot".into());
+            stored.threads.push(home_thread);
         }
         let state = AppState::test(store);
         let state_file = directory.path().join("state.json");
@@ -4579,6 +4603,20 @@ mod tests {
         .await
         .expect("read a file in a worktree under the data directory");
         assert_eq!(worktree["data_base64"], "d29ya3RyZWU=");
+        let home_file = home_project.path().join("tilde.txt");
+        std::fs::write(&home_file, "home").expect("write home project file");
+        let home_relative = home_file
+            .strip_prefix(&home)
+            .expect("file inside home")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let home_result = media_read(
+            &state,
+            &json!({"bot":"bot","path":format!("~/{home_relative}")}),
+        )
+        .await
+        .expect("read a path starting with ~/ from the home directory");
+        assert_eq!(home_result["data_base64"], "aG9tZQ==");
         let avatar_path = directory.path().join("avatars/bot");
         std::fs::create_dir_all(avatar_path.parent().expect("avatar directory"))
             .expect("create avatar directory");
