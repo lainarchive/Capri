@@ -5244,7 +5244,7 @@ fn cancel_graph_nodes(run: &mut GraphRun) {
             node.state = "cancelled".into();
             node.summary = Some("Turn cancelled.".into());
             if let Some(attempt) = node.attempts.last_mut()
-                && attempt.outcome == "open"
+                && matches!(attempt.outcome.as_str(), "open" | "blocked")
             {
                 attempt.outcome = "cancelled".into();
                 attempt.ended = Some(now);
@@ -13480,6 +13480,35 @@ data: [DONE]
         assert_eq!(waiting.attempts[0].reason.as_deref(), Some(waiting_summary));
         assert_eq!(waiting.attempts[0].turn_id.as_deref(), Some("graph-turn"));
         assert_eq!(stored.runs[0].nodes[1].state, "done");
+    }
+
+    #[test]
+    fn cancelling_parked_graph_node_closes_blocked_attempt() {
+        let mut run = GraphRun {
+            state: "running".into(),
+            nodes: vec![GraphNode {
+                id: "waiting".into(),
+                state: "parked".into(),
+                attempts: vec![GraphAttempt {
+                    n: 1,
+                    outcome: "blocked".into(),
+                    reason: Some("Needs you: Which greeting?".into()),
+                    ..GraphAttempt::default()
+                }],
+                ..GraphNode::default()
+            }],
+            ..GraphRun::default()
+        };
+
+        cancel_graph_nodes(&mut run);
+
+        assert_eq!(run.nodes[0].state, "cancelled");
+        assert_eq!(run.nodes[0].attempts[0].outcome, "cancelled");
+        assert_eq!(
+            run.nodes[0].attempts[0].reason.as_deref(),
+            Some("Turn cancelled.")
+        );
+        assert!(run.nodes[0].attempts[0].ended.is_some());
     }
 
     #[tokio::test]
