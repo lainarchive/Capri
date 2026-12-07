@@ -3,6 +3,8 @@ use std::{error::Error, net::SocketAddr, path::PathBuf};
 use capri::server;
 use tokio::net::TcpListener;
 
+mod x;
+
 #[tokio::main]
 async fn main() {
     if let Err(error) = run().await {
@@ -13,6 +15,9 @@ async fn main() {
 
 async fn run() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().collect::<Vec<_>>();
+    if args.get(1).is_some_and(|argument| argument == "x") {
+        return x::run(&args[2..]).await;
+    }
     if args.get(1).is_some_and(|argument| argument == "review") {
         capri::review::run(&args[2..]).await?;
         return Ok(());
