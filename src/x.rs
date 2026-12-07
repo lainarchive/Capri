@@ -143,7 +143,7 @@ fn post_id(target: &str) -> Option<String> {
     if !matches!(url.scheme(), "https" | "http")
         || !matches!(
             host.strip_prefix("www.").unwrap_or(host),
-            "x.com" | "twitter.com" | "fxtwitter.com"
+            "x.com" | "twitter.com" | "fxtwitter.com" | "fixupx.com"
         )
     {
         return None;
@@ -483,6 +483,10 @@ mod tests {
         );
         assert_eq!(
             post_id("https://x.com/jack/status/20/photo/1?s=20").as_deref(),
+            Some("20")
+        );
+        assert_eq!(
+            post_id("https://fixupx.com/jack/status/20").as_deref(),
             Some("20")
         );
         assert_eq!(post_id("https://other.test/jack/status/20"), None);
